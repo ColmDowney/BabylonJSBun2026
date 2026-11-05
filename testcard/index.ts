@@ -21,6 +21,6 @@ document.body.appendChild(canvas);
 let eng = new Engine(canvas, true, {}, true);
 let startScene = createStartScene(eng);
 eng.runRenderLoop(() => {
-    startScene.render();
-});     
+startScene.render();
+});
 ShowInspector(startScene);
