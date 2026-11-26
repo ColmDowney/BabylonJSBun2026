@@ -16,6 +16,4 @@ export interface SceneData {
       farmer?:TransformNode;
       farmerWalkAnimation?:AnimationGroup;
       farmerIdleAnimation?:AnimationGroup;
-      
-      
 }
