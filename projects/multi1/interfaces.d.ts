@@ -3,14 +3,31 @@ import {
   Mesh,
   HemisphericLight,
   Camera,
-  PhysicsAggregate,
 } from "@babylonjs/core";
 
+import {
+  AdvancedDynamicTexture,
+  Button,
+} from "@babylonjs/gui";
+
 export interface SceneData {
+      scene:     Scene;
+      light?:    HemisphericLight;
+      ground?:   Mesh;
+      cylinder?: Mesh;
+      sphere?:   Mesh;
+      box?:      Mesh
+      torus?:    Mesh;
+      tube?:     Mesh; 
+      camera?:   Camera;
+}
+
+export interface GuiData {
       scene: Scene;
-      light?: HemisphericLight;
-      ground?: PhysicsAggregate;
+      advancedTexture?: AdvancedDynamicTexture;
+      button1?: Button;
+      button2?: Button;
+      button3?: Button;
+      button4?: Button;
       camera?: Camera;
-      box1?:Mesh;
-      box2?:Mesh;
 }

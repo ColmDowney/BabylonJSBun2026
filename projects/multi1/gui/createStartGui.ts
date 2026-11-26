@@ -51,3 +51,50 @@ function createArcRotateCamera(scene: Scene) {
   camera.attachControl(false);
   return camera;
 }
+
+export default function createStartGui(engine: Engine) {
+  let guiData: GuiData = { scene: new Scene(engine) };
+  guiData.advancedTexture = GUI.AdvancedDynamicTexture.CreateFullscreenUI(
+    "myUI",
+    true,
+  );
+  guiData.button1 = createSceneButton(
+    guiData.scene,
+    "but1",
+    "1",
+    1,
+    "-150px",
+    "120px",
+    guiData.advancedTexture,
+  );
+  guiData.button2 = createSceneButton(
+    guiData.scene,
+    "but2",
+    "2",
+    2,
+    "-50px",
+    "120px",
+    guiData.advancedTexture,
+  );
+  guiData.button3 = createSceneButton(
+    guiData.scene,
+    "but3",
+    "3",
+    3,
+    "50px",
+    "120px",
+    guiData.advancedTexture,
+  );
+  guiData.button4 = createSceneButton(
+    guiData.scene,
+    "but4",
+    "4",
+    4,
+    "150px",
+    "120px",
+    guiData.advancedTexture,
+  );
+  guiData.camera = createArcRotateCamera(guiData.scene);
+
+  return guiData;
+}
