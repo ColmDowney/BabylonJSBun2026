@@ -1,47 +1,54 @@
 <!doctype html>
 <html lang="en">
   <head>
-
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <title>Bootstrap</title>
-    <link href="https://cdn.jsdelivr.net/npm/bootstrap@5.3.8/dist/css/bootstrap.min.css"
-      rel="stylesheet"
-      integrity="sha384-sRIl4kxILFvY47J16cr9ZwB07vP4J8+LH7qKQnuqkuIAvNWLzeN8tE5YBujZqJLB" crossorigin="anonymous"/>
-    <script src="https://cdn.jsdelivr.net/npm/bootstrap@5.3.8/dist/js/bootstrap.bundle.min.js"
-      integrity="sha384-FKyoEForCGlyvwx9Hj09JcYn3nv7wiPVlz7YYwJrWVcXK/BmnVDxM+D2scQbITxI"
-      crossorigin="anonymous"></script>
+    <title>BabylonJS Demonstrator</title>
+    <link rel="stylesheet" href="./public/CSS/bootstrap.min.css">
+    <script src="./public/JS/bootstrap.bundle.min.js"></script>
   </head>
-
   <body>
-    <div class="container-fluid py-5 text-start text-sm-center" style="background-color: #bea5bf;">
+    <div class="container-fluid py-5 text-start text-sm-center" style="background-color: #bfa6bf;">
       <h1 class="display-5 fw-bold">BabylonJS Demonstrator</h1>
-      <p class="col-md-8 fs-4">Five 3D scenes</p>
+      <p class="col-md-8 fs-4 mx-auto">Five 3D scenes</p>
     </div>
-<nav class="navbar bg-body-tertiary" navbar-expand-lg bg-theme="dark"
-border-bottom vorder data-bs-theme="dark"> 
-  <div class="container-fluid">
-    <a class="navbar-brand" href="#">
-      <img src="assets/icon.jpg" alt="Logo" width="30" height="24" class="d-inline-block align-text-top">
-      Bootstrap
-    </a>
-     <button class="navbar-toggler" type="button"data-bs-toggle="collapse" data-bs-target="#navbarNavAltMarkup" 
-      aria-controls="navbarNavAltMarkup" aria-expanded="false" aria-label="Toggle navigation">
-      <span class="navbar-toggler-icon"></span>
-    </button>
-    <div class="collapse navbar-collapse" id="navbarNavAltMarkup">
-      <div class="navbar-nav">
-        <a class="nav-link active" aria-current="page" href="#">Home</a>
-        <a class="nav-link" href="#">Features</a>
-        <a class="nav-link" href="#">Pricing</a>
-        <a class="nav-link disabled" aria-disabled="true">Disabled</a>
-          </div>
 
-          /// Finish Part B, we got 15mins into the video and we are going to finish the rest tonight.
+    <nav class="navbar navbar-expand-lg bg-dark border-bottom border-body" data-bs-theme="dark">
+      <div class="container-fluid">
+        <a class="navbar-brand" href="#">BabylonJS</a>
+        <button class="navbar-toggler" type="button" data-bs-toggle="collapse" data-bs-target="#navbarNavDropdown" aria-controls="navbarNavDropdown" aria-expanded="false" aria-label="Toggle navigation">
+          <span class="navbar-toggler-icon"></span>
+        </button>
+        <div class="collapse navbar-collapse" id="navbarNavDropdown">
+          <ul class="navbar-nav">
+            <li class="nav-item">
+              <a class="nav-link active" aria-current="page" href="#" onclick="loadScene('./public/element1/index.html')">Home</a>
+            </li>
+            <li class="nav-item dropdown">
+              <a class="nav-link dropdown-toggle" href="#" role="button" data-bs-toggle="dropdown" aria-expanded="false">
+                Elements
+              </a>
+              <ul class="dropdown-menu">
+                <li><a class="dropdown-item" href="#" onclick="loadScene('./public/element1/index.html')">Element 1: Lighting & Textures</a></li>
+                <li><a class="dropdown-item" href="#" onclick="loadScene('./public/element2/index.html')">Element 2: Village</a></li>
+                <li><a class="dropdown-item" href="#" onclick="loadScene('./public/element3/index.html')">Element 3: Player</a></li>
+                <li><a class="dropdown-item" href="#" onclick="loadScene('./public/element4/index.html')">Element 4: Multi-Scene</a></li>
+                <li><a class="dropdown-item" href="#" onclick="loadScene('./public/element5/index.html')">Element 5: Testcard</a></li>
+              </ul>
+            </li>
+          </ul>
+        </div>
       </div>
-  </div>
-</nav>
-<body>
-</body>
+    </nav>
 
+    <div class="container my-4">
+      <iframe id="sceneFrame" src="./public/element1/index.html" width="100%" height="600px" style="border:none;"></iframe>
+    </div>
+
+    <script>
+      function loadScene(url) {
+        document.getElementById('sceneFrame').src = url;
+      }
+    </script>
+  </body>
 </html>

@@ -10578,7 +10578,9 @@ function ExtractOperation(expression) {
     }
   }
   if (indexOperator === -1) {
-    return new ShaderDefineIsDefinedOperator(expression);
+    const define = expression.trim();
+    const name = define.substring(1).trim();
+    return define[0] === "!" && RegexMacroName.test(name) ? new ShaderDefineIsDefinedOperator(name, true) : new ShaderDefineIsDefinedOperator(expression);
   }
   const define = expression.substring(0, indexOperator).trim();
   const value = expression.substring(indexOperator + operator.length).trim();
@@ -10718,6 +10720,9 @@ function PreparePreProcessors(options, engine) {
   if (options.processor?.shaderLanguage === 0) {
     preprocessors["GL_ES"] = "true";
   }
+  if (engine?.getCaps().highPrecisionShaderSupported) {
+    preprocessors["GL_FRAGMENT_PRECISION_HIGH"] = "true";
+  }
   preprocessors["__VERSION__"] = options.version;
   preprocessors[options.platformName] = "true";
   _GetGlobalDefines(preprocessors, engine?.isNDCHalfZRange, engine?.useReverseDepthBuffer, engine?.useExactSrgbConversions);
@@ -10854,7 +10859,7 @@ function ProcessIncludes(sourceCode, options, callback) {
     callback(returnValue);
   }
 }
-var RegexSe, RegexSeRevert, RegexShaderInclude, RegexShaderDecl, RegexLightX, RegexX, ReusableMatches, MoveCursorRegex, _FunctionContainer;
+var RegexSe, RegexSeRevert, RegexMacroName, RegexShaderInclude, RegexShaderDecl, RegexLightX, RegexX, ReusableMatches, MoveCursorRegex, _FunctionContainer;
 var init_shaderProcessor = __esm(() => {
   init_shaderCodeConditionNode();
   init_shaderCodeTestNode();
@@ -10867,6 +10872,7 @@ var init_shaderProcessor = __esm(() => {
   init_abstractEngine_functions();
   RegexSe = /defined\s*?\((.+?)\)/g;
   RegexSeRevert = /defined\s*?\[(.+?)\]/g;
+  RegexMacroName = /^[A-Za-z_]\w*$/;
   RegexShaderInclude = /#include\s?<(.+)>(\((.*)\))*(\[(.*)\])*/g;
   RegexShaderDecl = /__decl__/;
   RegexLightX = /light\{X\}.(\w*)/g;
@@ -12692,7 +12698,7 @@ var init_tools_pure = __esm(() => {
   Tools.CustomRequestHeaders = WebRequest.CustomRequestHeaders;
   Tools.GetDOMTextContent = GetDOMTextContent;
   Tools._DefaultCdnUrl = "https://cdn.babylonjs.com";
-  Tools._CdnVersion = "9.33.0";
+  Tools._CdnVersion = "9.36.0";
   Tools._DefaultAssetsUrl = "https://assets.babylonjs.com/core";
   Tools.LoadScript = typeof _native === "undefined" ? _a2._LoadScriptWeb : _a2._LoadScriptNative;
   Tools.GetAbsoluteUrl = typeof document === "object" ? (url) => {
@@ -14436,6 +14442,42 @@ class UniformBuffer {
     this._ownerCount--;
     this._freeSlots.push(idx);
   }
+  _isOwnerSlotEqual(owner, reference) {
+    const idx = this._slotByOwner?.get(owner);
+    const referenceIdx = this._slotByOwner?.get(reference);
+    if (idx === undefined || referenceIdx === undefined) {
+      return false;
+    }
+    if (this._slotGeneration[idx] === this._slotGeneration[referenceIdx]) {
+      return true;
+    }
+    const data = this._buffers[idx][1];
+    const referenceData = this._buffers[referenceIdx][1];
+    if (!data || !referenceData || !this._buffersEqual(data, referenceData)) {
+      return false;
+    }
+    this._slotGeneration[idx] = this._slotGeneration[referenceIdx];
+    return true;
+  }
+  _markOwnerSlotUsed(owner) {
+    const idx = this._slotByOwner?.get(owner);
+    if (idx !== undefined) {
+      this._checkNewFrame();
+      this._slotFrameId[idx] = this._currentFrameId;
+    }
+  }
+  _isOwnerSlotBound(owner) {
+    return this._slotByOwner?.get(owner) === this._bufferIndex;
+  }
+  _isFirstBufferBound() {
+    return this._noUBO || !this._trackUBOsInFrame || this._bufferIndex <= 0;
+  }
+  _markBufferUsed() {
+    if (this._trackUBOsInFrame) {
+      this._checkNewFrame();
+      this._createBufferOnWrite = true;
+    }
+  }
   _removeOwnerBacklink(list) {
     const index = list.indexOf(this);
     if (index !== -1) {
@@ -14952,7 +14994,8 @@ class WebGLPipelineContext {
     let index;
     for (index = 0;index < samplerList.length; index++) {
       const sampler = effect.getUniform(samplerList[index]);
-      if (sampler == null) {
+      if (sampler == null && !engine._gl?.isContextLost()) {
+        delete samplers[samplerList[index]];
         samplerList.splice(index, 1);
         index--;
       }
@@ -15666,6 +15709,7 @@ class Effect {
     this._fragmentSourceCodeBeforeMigration = "";
     this._rawVertexSourceCode = "";
     this._rawFragmentSourceCode = "";
+    this._isShaderCodeProcessingPending = false;
     this._processCodeAfterIncludes = undefined;
     this._processFinalCode = null;
     this._onReleaseEffectsObserver = null;
@@ -15718,6 +15762,7 @@ class Effect {
     this._attributeLocationByName = {};
     this.uniqueId = Effect._UniqueIdSeed++;
     if (!cachedPipeline) {
+      this._isShaderCodeProcessingPending = true;
       this._processShaderCodeAsync(null, false, null, extraInitializationsAsync).catch((error) => {
         const message = error?.message ?? String(error);
         const asyncError = new Error(`Effect async shader preparation failed for "${String(this.name)}": ${message}`);
@@ -15768,6 +15813,7 @@ Caused by: ${error.stack}`;
     _ProcessShaderCode(processorOptions, this.name, this._processFinalCode, (migratedVertexCode, migratedFragmentCode) => {
       this._vertexSourceCode = migratedVertexCode;
       this._fragmentSourceCode = migratedFragmentCode;
+      this._isShaderCodeProcessingPending = false;
       this._prepareEffect(keepExistingPipelineContext);
     }, this._shaderLanguage, this._engine, this);
   }
@@ -15975,7 +16021,16 @@ Caused by: ${error.stack}`;
             this._onRenderingStateCompiled(pipelineContext);
           }
         }
-      }, this._engine.createPipelineContext.bind(this._engine), this._engine._preparePipelineContextAsync.bind(this._engine), this._engine._executeWhenRenderingStateIsCompiled.bind(this._engine));
+      }, this._engine.createPipelineContext.bind(this._engine), (pipelineContext, ...args) => {
+        const preparation = engine._preparePipelineContextAsync(pipelineContext, ...args);
+        if (preparation instanceof Promise) {
+          preparation.catch((e) => {
+            if (this._pipelineContext === pipelineContext && !this._isDisposed) {
+              this._processCompilationErrors(e, previousPipelineContext);
+            }
+          });
+        }
+      }, this._engine._executeWhenRenderingStateIsCompiled.bind(this._engine));
       if (this._pipelineContext.isAsync) {
         this._checkIsReady(previousPipelineContext);
       }
@@ -17469,6 +17524,9 @@ class AbstractEngine {
   _rebuildEffects() {
     for (const key in this._compiledEffects) {
       const effect = this._compiledEffects[key];
+      if (effect._isShaderCodeProcessingPending) {
+        continue;
+      }
       effect._pipelineContext = null;
       effect._prepareEffect();
     }
@@ -17924,10 +17982,10 @@ class AbstractEngine {
     this._name = value;
   }
   static get NpmPackage() {
-    return "babylonjs@9.33.0";
+    return "babylonjs@9.36.0";
   }
   static get Version() {
-    return "9.33.0";
+    return "9.36.0";
   }
   getRenderingCanvas() {
     return this._renderingCanvas;
@@ -18038,6 +18096,8 @@ class AbstractEngine {
     this._onReleaseRenderPassObservable = null;
     this._fps = 60;
     this._deltaTime = 0;
+    this._recordedDrawReferencesEpoch = 0;
+    this._inheritedState = [];
     this._deterministicLockstep = false;
     this._lockstepMaxSteps = 4;
     this._timeStep = 1 / 60;
@@ -18154,6 +18214,82 @@ class AbstractEngine {
   }
   _reportDrawCall(numDrawCalls = 1) {
     this._drawCalls?.addCount(numDrawCalls, false);
+  }
+  get _recordsDraws() {
+    return false;
+  }
+  _replayRecordedDraw(_drawWrapper) {
+    return false;
+  }
+  _canEncodeRecordedDraw(_drawWrapper) {
+    return false;
+  }
+  _canKeepRecordedDraw(_drawWrapper) {
+    return false;
+  }
+  _hasSameDrawValues(_drawWrapper, _reference) {
+    return false;
+  }
+  _keepInheritedState(drawWrapper) {
+    const state = drawWrapper._recordedEngineState ?? (drawWrapper._recordedEngineState = []);
+    const length = this._getInheritedState(state);
+    if (state.length !== length) {
+      state.length = length;
+    }
+  }
+  _hasInheritedState(drawWrapper) {
+    const recorded = drawWrapper._recordedEngineState;
+    if (!recorded) {
+      return false;
+    }
+    const current = this._inheritedState;
+    const length = this._getInheritedState(current);
+    if (length !== recorded.length) {
+      return false;
+    }
+    for (let i = 0;i < length; i++) {
+      if (current[i] !== recorded[i]) {
+        return false;
+      }
+    }
+    return true;
+  }
+  _getInheritedState(target) {
+    target[0] = this.getColorWrite() ? 1 : 0;
+    target[1] = this.getDepthBuffer() ? 1 : 0;
+    target[2] = this.getDepthWrite() ? 1 : 0;
+    target[3] = this.getDepthFunction() ?? 0;
+    target[4] = this.getStencilBuffer() ? 1 : 0;
+    target[5] = this.getStencilFunction();
+    target[6] = this.getStencilFunctionReference();
+    target[7] = this.getStencilFunctionMask();
+    target[8] = this.getStencilMask();
+    target[9] = this.getStencilOperationPass();
+    target[10] = this.getStencilOperationFail();
+    target[11] = this.getStencilOperationDepthFail();
+    target[12] = this.getStencilBackFunction();
+    target[13] = this.getStencilBackOperationPass();
+    target[14] = this.getStencilBackOperationFail();
+    target[15] = this.getStencilBackOperationDepthFail();
+    target[16] = this.cullBackFaces === true ? 1 : this.cullBackFaces === false ? 0 : -1;
+    const alphaState = this._alphaState;
+    let blending = 0;
+    let length = 18;
+    if (alphaState._numTargetEnabled > 0) {
+      for (let i = 0;i < 8; i++) {
+        if (!alphaState._alphaBlend[i]) {
+          continue;
+        }
+        blending |= 1 << i;
+        for (let j = i * 4;j < i * 4 + 4; j++) {
+          target[length++] = alphaState._blendFunctionParameters[j] ?? -1;
+        }
+        target[length++] = alphaState._blendEquationParameters[i * 2] ?? -1;
+        target[length++] = alphaState._blendEquationParameters[i * 2 + 1] ?? -1;
+      }
+    }
+    target[17] = blending;
+    return length;
   }
   getFps() {
     return this._fps;
@@ -18515,7 +18651,7 @@ var init_thinEngine_pure = __esm(() => {
     get _supportsHardwareTextureRescaling() {
       return false;
     }
-    snapshotRenderingReset() {
+    snapshotRenderingReset(_forceFullRecording = false) {
       this.snapshotRendering = false;
     }
     constructor(canvasOrContext, antialias, options, adaptToDeviceRatio) {
@@ -21540,6 +21676,9 @@ class Buffer {
       return;
     }
     if (this._updatable) {
+      if (vertexCount === 0) {
+        return;
+      }
       this._engine.updateDynamicVertexBuffer(this._buffer, data, useBytes ? offset : offset * Float32Array.BYTES_PER_ELEMENT, vertexCount ? vertexCount * this.byteStride : undefined);
       if (offset === 0 && vertexCount === undefined) {
         this._data = data;
@@ -22309,6 +22448,7 @@ class RenderingGroup {
     }
     if (this.onBeforeTransparentRendering) {
       this.onBeforeTransparentRendering();
+      engine._recordedDrawReferencesEpoch++;
     }
     if (renderTransparentMeshes && (customRenderTransparentSubMeshes || this._transparentSubMeshes.length !== 0 || this._scene.useOrderIndependentTransparency)) {
       engine.setStencilBuffer(stencilState);
@@ -22477,7 +22617,8 @@ class RenderingGroup {
       return;
     }
     const activeCamera = this._scene.activeCamera;
-    this._scene.onBeforeParticlesRenderingObservable.notifyObservers(this._scene);
+    this._notifySceneObservers(this._scene.onBeforeParticlesRenderingObservable);
+    let rendered = false;
     for (let particleIndex = 0;particleIndex < this._particleSystems.length; particleIndex++) {
       const particleSystem = this._particleSystems.data[particleIndex];
       if ((activeCamera && activeCamera.layerMask & particleSystem.layerMask) === 0) {
@@ -22486,23 +22627,38 @@ class RenderingGroup {
       const emitter = particleSystem.emitter;
       if (!emitter.position || !activeMeshes || activeMeshes.indexOf(emitter) !== -1) {
         this._scene._activeParticles.addCount(particleSystem.render(), false);
+        rendered = true;
       }
     }
-    this._scene.onAfterParticlesRenderingObservable.notifyObservers(this._scene);
+    if (rendered) {
+      this._scene.getEngine()._recordedDrawReferencesEpoch++;
+    }
+    this._notifySceneObservers(this._scene.onAfterParticlesRenderingObservable);
   }
   _renderSprites() {
     if (!this._scene.spritesEnabled || this._spriteManagers.length === 0) {
       return;
     }
     const activeCamera = this._scene.activeCamera;
-    this._scene.onBeforeSpritesRenderingObservable.notifyObservers(this._scene);
+    this._notifySceneObservers(this._scene.onBeforeSpritesRenderingObservable);
+    let rendered = false;
     for (let id = 0;id < this._spriteManagers.length; id++) {
       const spriteManager = this._spriteManagers.data[id];
       if ((activeCamera && activeCamera.layerMask & spriteManager.layerMask) !== 0) {
         spriteManager.render();
+        rendered = true;
       }
     }
-    this._scene.onAfterSpritesRenderingObservable.notifyObservers(this._scene);
+    if (rendered) {
+      this._scene.getEngine()._recordedDrawReferencesEpoch++;
+    }
+    this._notifySceneObservers(this._scene.onAfterSpritesRenderingObservable);
+  }
+  _notifySceneObservers(observable) {
+    if (observable.hasObservers()) {
+      observable.notifyObservers(this._scene);
+      this._scene.getEngine()._recordedDrawReferencesEpoch++;
+    }
   }
 }
 var init_renderingGroup = __esm(() => {
@@ -22584,6 +22740,12 @@ class RenderingManager {
     this._scene.getEngine().clear(null, false, depth, stencil);
     this._depthStencilBufferAlreadyCleaned = true;
   }
+  _notifyRenderingGroupObservers(observable, info, renderingGroupMask) {
+    if (observable.hasObservers()) {
+      observable.notifyObservers(info, renderingGroupMask);
+      this._scene.getEngine()._recordedDrawReferencesEpoch++;
+    }
+  }
   render(customRenderFunction, activeMeshes, renderParticles, renderSprites, renderDepthOnlyMeshes = true, renderOpaqueMeshes = true, renderAlphaTestMeshes = true, renderTransparentMeshes = true, customRenderTransparentSubMeshes, spriteManagers) {
     const info = this._renderingGroupInfo;
     info.scene = this._scene;
@@ -22604,7 +22766,7 @@ class RenderingManager {
       }
       const renderingGroupMask = 1 << index;
       info.renderingGroupId = index;
-      this._scene.onBeforeRenderingGroupObservable.notifyObservers(info, renderingGroupMask);
+      this._notifyRenderingGroupObservers(this._scene.onBeforeRenderingGroupObservable, info, renderingGroupMask);
       if (RenderingManager.AUTOCLEAR) {
         const autoClear = this._useSceneAutoClearSetup ? this._scene.getAutoClearDepthStencilSetup(index) : this._autoClearDepthStencil[index];
         if (autoClear && autoClear.autoClear) {
@@ -22618,7 +22780,7 @@ class RenderingManager {
       for (const step of this._scene._afterRenderingGroupDrawStage) {
         step.action(index);
       }
-      this._scene.onAfterRenderingGroupObservable.notifyObservers(info, renderingGroupMask);
+      this._notifyRenderingGroupObservers(this._scene.onAfterRenderingGroupObservable, info, renderingGroupMask);
     }
   }
   reset() {
@@ -27721,7 +27883,7 @@ class Scene {
     }
     this.onBeforeDrawPhaseObservable.notifyObservers(this);
     const fastSnapshotMode = engine.snapshotRendering && engine.snapshotRenderingMode === 1;
-    if (fastSnapshotMode) {
+    if (engine.snapshotRendering) {
       this.finalizeSceneUbo();
     }
     this._renderingManager.render(null, null, true, !fastSnapshotMode);
@@ -30663,6 +30825,28 @@ class DrawWrapper {
     this._wasPreviouslyReady = false;
     this._forceRebindOnNextCall = true;
     this._wasPreviouslyUsingInstances = null;
+    this._recordedMaterial = null;
+    this._recordedMaterialVersion = -1;
+    this._recordedTexturesVersion = -1;
+    this._recordedWorldFlag = -1;
+    this._recordedVisibility = -1;
+    this._recordedStart = -1;
+    this._recordedCount = -1;
+    this._recordedVerticesStart = -1;
+    this._recordedVerticesCount = -1;
+    this._recordedMaterialState = -1;
+    this._recordedZOffset = 0;
+    this._recordedZOffsetUnits = 0;
+    this._recordedEngineState = null;
+    this._recordedDomainState = 0;
+    this._recordedFillMode = -1;
+    this._recordedOrientation = -1;
+    this._recordedReverse = false;
+    this._recordedIndexBuffer = null;
+    this._recordedSceneUbo = null;
+    this._recordedVertexBuffers = null;
+    this._recordedInstances = -1;
+    this._recordedLights = null;
     this.effect = null;
     this.defines = null;
     this.drawContext = engine.createDrawContext();
@@ -30878,6 +31062,7 @@ function RegisterAbstractEngineRenderPass() {
           for (let b = 0;b < mesh.subMeshes.length; ++b) {
             const subMesh = mesh.subMeshes[b];
             subMesh._removeDrawWrapper(id);
+            subMesh._indirectDrawBuffers?.delete(id);
           }
         }
       }
@@ -31065,6 +31250,16 @@ class MaterialFlags {
       return;
     }
     this._AmbientTextureEnabled = value;
+    AbstractEngine.MarkAllMaterialsAsDirty(1);
+  }
+  static get BentNormalTextureEnabled() {
+    return this._BentNormalTextureEnabled;
+  }
+  static set BentNormalTextureEnabled(value) {
+    if (this._BentNormalTextureEnabled === value) {
+      return;
+    }
+    this._BentNormalTextureEnabled = value;
     AbstractEngine.MarkAllMaterialsAsDirty(1);
   }
   static get OpacityTextureEnabled() {
@@ -31266,6 +31461,7 @@ var init_materialFlags = __esm(() => {
   MaterialFlags._DetailTextureEnabled = true;
   MaterialFlags._DecalMapEnabled = true;
   MaterialFlags._AmbientTextureEnabled = true;
+  MaterialFlags._BentNormalTextureEnabled = true;
   MaterialFlags._OpacityTextureEnabled = true;
   MaterialFlags._ReflectionTextureEnabled = true;
   MaterialFlags._EmissiveTextureEnabled = true;
@@ -31602,7 +31798,7 @@ function PrepareAttributesForBones(attribs, mesh, defines, fallbacks) {
 }
 function PrepareAttributesForInstances(attribs, defines) {
   if (defines["INSTANCES"] || defines["THIN_INSTANCES"]) {
-    PushAttributesForInstances(attribs, !!defines["PREPASS_VELOCITY"]);
+    PushAttributesForInstances(attribs, !!defines["PREPASS_VELOCITY"] || !!defines["PREPASS_VELOCITY_LINEAR"]);
   }
   if (defines.INSTANCESCOLOR) {
     attribs.push(`instanceColor`);
@@ -32324,6 +32520,163 @@ var init_materialHelper_functions = __esm(() => {
   _BoneUniformBudgetWarnedSkeletons = new WeakSet;
 });
 
+// ../../node_modules/@babylonjs/core/AudioV2/abstractAudio/audioEngineV2.js
+function LastCreatedAudioEngine() {
+  if (Instances.length === 0) {
+    return null;
+  }
+  return Instances[Instances.length - 1];
+}
+
+class AudioEngineV2 {
+  static get Instances() {
+    return Instances;
+  }
+  get onNodeAddedObservable() {
+    return this._onNodeAddedObservable;
+  }
+  get onNodeRemovedObservable() {
+    return this._onNodeRemovedObservable;
+  }
+  get onDisposeObservable() {
+    return this._onDisposeObservable;
+  }
+  constructor(options) {
+    this._mainBuses = new Set;
+    this._sounds = new Set;
+    this._soundsArray = null;
+    this._nodes = new Set;
+    this._defaultMainBus = null;
+    this._parameterRampDuration = 0.01;
+    this._onNodeAddedObservable = new Observable;
+    this._onNodeRemovedObservable = new Observable;
+    this._onDisposeObservable = new Observable;
+    Instances.push(this);
+    if (typeof options.parameterRampDuration === "number") {
+      this.parameterRampDuration = options.parameterRampDuration;
+    }
+  }
+  get defaultMainBus() {
+    if (this._mainBuses.size === 0) {
+      return null;
+    }
+    if (!this._defaultMainBus) {
+      this._defaultMainBus = Array.from(this._mainBuses)[0];
+    }
+    return this._defaultMainBus;
+  }
+  get parameterRampDuration() {
+    return this._parameterRampDuration;
+  }
+  set parameterRampDuration(value) {
+    this._parameterRampDuration = Math.max(0, value);
+  }
+  get sounds() {
+    if (!this._soundsArray) {
+      this._soundsArray = Array.from(this._sounds);
+    }
+    return this._soundsArray;
+  }
+  get nodes() {
+    return this._nodes;
+  }
+  dispose() {
+    if (Instances.includes(this)) {
+      Instances.splice(Instances.indexOf(this), 1);
+    }
+    const nodeIt = this._nodes.values();
+    for (let next = nodeIt.next();!next.done; next = nodeIt.next()) {
+      next.value.dispose();
+    }
+    this._mainBuses.clear();
+    this._nodes.clear();
+    this._sounds.clear();
+    this._disposeSoundsArray();
+    this._defaultMainBus = null;
+    this._onDisposeObservable.notifyObservers(this);
+    this._onDisposeObservable.clear();
+    this._onNodeAddedObservable.clear();
+    this._onNodeRemovedObservable.clear();
+  }
+  unlockAsync() {
+    return this.resumeAsync();
+  }
+  _addMainBus(mainBus) {
+    this._mainBuses.add(mainBus);
+    this._addNode(mainBus);
+  }
+  _removeMainBus(mainBus) {
+    this._mainBuses.delete(mainBus);
+    this._defaultMainBus = null;
+    this._removeNode(mainBus);
+  }
+  _addNode(node) {
+    this._nodes.add(node);
+    this._onNodeAddedObservable.notifyObservers(node);
+  }
+  _removeNode(node) {
+    this._nodes.delete(node);
+    this._onNodeRemovedObservable.notifyObservers(node);
+  }
+  _addSound(sound) {
+    this._disposeSoundsArray();
+    this._sounds.add(sound);
+    this._addNode(sound);
+  }
+  _removeSound(sound) {
+    this._disposeSoundsArray();
+    this._sounds.delete(sound);
+    this._removeNode(sound);
+  }
+  _onSoundPlaybackStateChanged() {}
+  _disposeSoundsArray() {
+    if (this._soundsArray) {
+      this._soundsArray.length = 0;
+      this._soundsArray = null;
+    }
+  }
+}
+function _GetAudioEngine(engine) {
+  if (!engine) {
+    engine = LastCreatedAudioEngine();
+  }
+  if (engine) {
+    return engine;
+  }
+  throw new Error("No audio engine.");
+}
+function CreateSoundAsync(name, source, options = {}, engine = null) {
+  engine = _GetAudioEngine(engine);
+  return engine.createSoundAsync(name, source, options);
+}
+function CreateStreamingSoundAsync(name, source, options = {}, engine = null) {
+  engine = _GetAudioEngine(engine);
+  return engine.createStreamingSoundAsync(name, source, options);
+}
+var Instances, OnAudioEngineV2CreatedObservable;
+var init_audioEngineV2 = __esm(() => {
+  init_observable();
+  Instances = [];
+  OnAudioEngineV2CreatedObservable = new Observable;
+});
+
+// ../../node_modules/@babylonjs/core/AudioV2/abstractAudio/subProperties/abstractSpatialAudioListener.js
+function _HasSpatialAudioListenerOptions(options) {
+  return options.listenerEnabled || options.listenerMinUpdateTime !== undefined || options.listenerPosition !== undefined || options.listenerRotation !== undefined || options.listenerRotationQuaternion !== undefined;
+}
+
+class AbstractSpatialAudioListener {
+}
+var _SpatialAudioListenerDefaults;
+var init_abstractSpatialAudioListener = __esm(() => {
+  init_math_vector_pure();
+  _SpatialAudioListenerDefaults = {
+    position: Vector3.Zero(),
+    rotation: Vector3.Zero(),
+    rotationQuaternion: new Quaternion
+  };
+});
+
 // ../../node_modules/@babylonjs/core/AudioV2/abstractAudio/components/spatialAudioAttacherComponent.js
 class _SpatialAudioAttacherComponent {
   constructor(spatialAudioNode) {
@@ -32389,6 +32742,55 @@ class _SpatialAudioAttacherComponent {
 }
 var init_spatialAudioAttacherComponent = __esm(() => {
   init_math_vector_pure();
+});
+
+// ../../node_modules/@babylonjs/core/AudioV2/abstractAudio/subProperties/spatialAudioListener.js
+var _SpatialAudioListener;
+var init_spatialAudioListener = __esm(() => {
+  init_spatialAudioAttacherComponent();
+  init_abstractSpatialAudioListener();
+  _SpatialAudioListener = class _SpatialAudioListener extends AbstractSpatialAudioListener {
+    constructor() {
+      super();
+      this._attacherComponent = null;
+      this._attacherComponent = new _SpatialAudioAttacherComponent(this);
+    }
+    get isAttached() {
+      return this._attacherComponent !== null && this._attacherComponent.isAttached;
+    }
+    get attachedNode() {
+      return this._attacherComponent?.sceneNode ?? null;
+    }
+    attach(sceneNode, useBoundingBox = false, attachmentType = 3) {
+      if (!this._attacherComponent) {
+        this._attacherComponent = new _SpatialAudioAttacherComponent(this);
+      }
+      this._attacherComponent.attach(sceneNode, useBoundingBox, attachmentType);
+    }
+    detach() {
+      this._attacherComponent?.detach();
+    }
+    dispose() {
+      this._attacherComponent?.dispose();
+      this._attacherComponent = null;
+    }
+    setOptions(options) {
+      if (options.listenerMinUpdateTime !== undefined) {
+        this.minUpdateTime = options.listenerMinUpdateTime;
+      }
+      if (options.listenerPosition) {
+        this.position = options.listenerPosition.clone();
+      }
+      if (options.listenerRotationQuaternion) {
+        this.rotationQuaternion = options.listenerRotationQuaternion.clone();
+      } else if (options.listenerRotation) {
+        this.rotation = options.listenerRotation.clone();
+      } else {
+        this.rotationQuaternion = _SpatialAudioListenerDefaults.rotationQuaternion.clone();
+      }
+      this.update();
+    }
+  };
 });
 
 // ../../node_modules/@babylonjs/core/AudioV2/webAudio/components/spatialWebAudioUpdaterComponent.js
@@ -32570,6 +32972,124 @@ var init_webAudioParameterComponent = __esm(() => {
   init_audioUtils();
 });
 
+// ../../node_modules/@babylonjs/core/AudioV2/webAudio/subProperties/spatialWebAudioListener.js
+function _CreateSpatialAudioListener(engine, autoUpdate, minUpdateTime) {
+  const listener = engine._audioContext.listener;
+  if (listener.forwardX && listener.forwardY && listener.forwardZ && listener.positionX && listener.positionY && listener.positionZ && listener.upX && listener.upY && listener.upZ) {
+    return new _SpatialWebAudioListener(engine, autoUpdate, minUpdateTime);
+  } else {
+    return new _SpatialWebAudioListenerFallback(engine, autoUpdate, minUpdateTime);
+  }
+}
+var TmpMatrix, TmpQuaternion, TmpVector1, TmpVector2, _AbstractSpatialWebAudioListener, _SpatialWebAudioListener, _SpatialWebAudioListenerFallback;
+var init_spatialWebAudioListener = __esm(() => {
+  init_math_vector_pure();
+  init_spatialAudioListener();
+  init_spatialWebAudioUpdaterComponent();
+  init_webAudioParameterComponent();
+  TmpMatrix = Matrix.Zero();
+  TmpQuaternion = new Quaternion;
+  TmpVector1 = Vector3.Zero();
+  TmpVector2 = Vector3.Zero();
+  _AbstractSpatialWebAudioListener = class _AbstractSpatialWebAudioListener extends _SpatialAudioListener {
+    constructor(engine, autoUpdate, minUpdateTime) {
+      super();
+      this._lastPosition = Vector3.Zero();
+      this._lastRotation = Vector3.Zero();
+      this._lastRotationQuaternion = new Quaternion;
+      this.position = Vector3.Zero();
+      this.rotation = Vector3.Zero();
+      this.rotationQuaternion = new Quaternion;
+      this._listener = engine._audioContext.listener;
+      this.engine = engine;
+      this._updaterComponent = new _SpatialWebAudioUpdaterComponent(this, autoUpdate, minUpdateTime);
+    }
+    dispose() {
+      super.dispose();
+      this._updaterComponent.dispose();
+      this._updaterComponent = null;
+    }
+    get minUpdateTime() {
+      return this._updaterComponent.minUpdateTime;
+    }
+    set minUpdateTime(value) {
+      this._updaterComponent.minUpdateTime = value;
+    }
+    update() {
+      if (this.isAttached) {
+        this._attacherComponent?.update();
+      } else {
+        this._updatePosition();
+        this._updateRotation();
+      }
+    }
+    _updatePosition() {
+      if (this._lastPosition.equalsWithEpsilon(this.position)) {
+        return;
+      }
+      this._setWebAudioPosition(this.position);
+      this._lastPosition.copyFrom(this.position);
+    }
+    _updateRotation() {
+      if (!this._lastRotationQuaternion.equalsWithEpsilon(this.rotationQuaternion)) {
+        TmpQuaternion.copyFrom(this.rotationQuaternion);
+        this._lastRotationQuaternion.copyFrom(this.rotationQuaternion);
+      } else if (!this._lastRotation.equalsWithEpsilon(this.rotation)) {
+        Quaternion.FromEulerAnglesToRef(this.rotation.x, this.rotation.y, this.rotation.z, TmpQuaternion);
+        this._lastRotation.copyFrom(this.rotation);
+      } else {
+        return;
+      }
+      Matrix.FromQuaternionToRef(TmpQuaternion, TmpMatrix);
+      Vector3.TransformNormalToRef(Vector3.RightHandedForwardReadOnly, TmpMatrix, TmpVector1);
+      Vector3.TransformNormalToRef(Vector3.Up(), TmpMatrix, TmpVector2);
+      this._setWebAudioOrientation(TmpVector1, TmpVector2);
+    }
+  };
+  _SpatialWebAudioListener = class _SpatialWebAudioListener extends _AbstractSpatialWebAudioListener {
+    constructor(engine, autoUpdate, minUpdateTime) {
+      super(engine, autoUpdate, minUpdateTime);
+      const listener = engine._audioContext.listener;
+      this._forwardX = new _WebAudioParameterComponent(engine, listener.forwardX);
+      this._forwardY = new _WebAudioParameterComponent(engine, listener.forwardY);
+      this._forwardZ = new _WebAudioParameterComponent(engine, listener.forwardZ);
+      this._positionX = new _WebAudioParameterComponent(engine, listener.positionX);
+      this._positionY = new _WebAudioParameterComponent(engine, listener.positionY);
+      this._positionZ = new _WebAudioParameterComponent(engine, listener.positionZ);
+      this._upX = new _WebAudioParameterComponent(engine, listener.upX);
+      this._upY = new _WebAudioParameterComponent(engine, listener.upY);
+      this._upZ = new _WebAudioParameterComponent(engine, listener.upZ);
+    }
+    _setWebAudioPosition(position) {
+      if (this.isAttached && (this._positionX.isRamping || this._positionY.isRamping || this._positionZ.isRamping)) {
+        return;
+      }
+      this._positionX.targetValue = position.x;
+      this._positionY.targetValue = position.y;
+      this._positionZ.targetValue = position.z;
+    }
+    _setWebAudioOrientation(forward, up) {
+      if (this.isAttached && (this._forwardX.isRamping || this._forwardY.isRamping || this._forwardZ.isRamping || this._upX.isRamping || this._upY.isRamping || this._upZ.isRamping)) {
+        return;
+      }
+      this._forwardX.targetValue = forward.x;
+      this._forwardY.targetValue = forward.y;
+      this._forwardZ.targetValue = forward.z;
+      this._upX.targetValue = up.x;
+      this._upY.targetValue = up.y;
+      this._upZ.targetValue = up.z;
+    }
+  };
+  _SpatialWebAudioListenerFallback = class _SpatialWebAudioListenerFallback extends _AbstractSpatialWebAudioListener {
+    _setWebAudioPosition(position) {
+      this._listener.setPosition(position.x, position.y, position.z);
+    }
+    _setWebAudioOrientation(forward, up) {
+      this._listener.setOrientation(forward.x, forward.y, forward.z, up.x, up.y, up.z);
+    }
+  };
+});
+
 // ../../node_modules/@babylonjs/core/AudioV2/abstractAudio/abstractAudioNode.js
 class AbstractAudioNode {
   constructor(engine, nodeType) {
@@ -32668,6 +33188,137 @@ var init_abstractAudioNode = __esm(() => {
       this.onNameChangedObservable.clear();
     }
   };
+});
+
+// ../../node_modules/@babylonjs/core/AudioV2/abstractAudio/mainAudioOut.js
+var _MainAudioOut;
+var init_mainAudioOut = __esm(() => {
+  init_abstractAudioNode();
+  _MainAudioOut = class _MainAudioOut extends AbstractAudioNode {
+    constructor(engine) {
+      super(engine, 1);
+    }
+  };
+});
+
+// ../../node_modules/@babylonjs/core/AudioV2/webAudio/webAudioMainOut.js
+var _WebAudioMainOut;
+var init_webAudioMainOut = __esm(() => {
+  init_mainAudioOut();
+  init_webAudioParameterComponent();
+  _WebAudioMainOut = class _WebAudioMainOut extends _MainAudioOut {
+    constructor(engine) {
+      super(engine);
+      this._setGainNode(new GainNode(engine._audioContext));
+    }
+    dispose() {
+      super.dispose();
+      this._volume.dispose();
+      this._gainNode.disconnect();
+      this._destinationNode.disconnect();
+    }
+    get _inNode() {
+      return this._gainNode;
+    }
+    set _inNode(value) {
+      if (this._gainNode === value) {
+        return;
+      }
+      this._setGainNode(value);
+    }
+    get volume() {
+      return this._volume.targetValue;
+    }
+    set volume(value) {
+      this._volume.targetValue = value;
+    }
+    get _destinationNode() {
+      return this.engine._audioDestination;
+    }
+    getClassName() {
+      return "_WebAudioMainOut";
+    }
+    setVolume(value, options = null) {
+      this._volume.setTargetValue(value, options);
+    }
+    _setGainNode(gainNode) {
+      if (this._gainNode === gainNode) {
+        return;
+      }
+      this._gainNode?.disconnect();
+      gainNode.connect(this._destinationNode);
+      this._volume = new _WebAudioParameterComponent(this.engine, gainNode.gain);
+      this._gainNode = gainNode;
+    }
+  };
+});
+
+// ../../node_modules/@babylonjs/core/AudioV2/webAudio/webAudioUnmuteUI.js
+class _WebAudioUnmuteUI {
+  constructor(engine, parentElement) {
+    this._button = null;
+    this._enabled = true;
+    this._style = null;
+    this._onStateChanged = () => {
+      if (!this._button) {
+        return;
+      }
+      if (this._engine.state === "running") {
+        this._hide();
+      } else {
+        this._show();
+      }
+    };
+    this._engine = engine;
+    const parent = parentElement || EngineStore.LastCreatedEngine?.getInputElement()?.parentElement || document.body;
+    const top = (parent?.offsetTop || 0) + 20;
+    this._style = document.createElement("style");
+    this._style.appendChild(document.createTextNode(`.babylonUnmute{position:absolute;top:${top}px;margin-left:20px;height:40px;width:60px;background-color:rgba(51,51,51,0.7);background-image:url("data:image/svg+xml;charset=UTF-8,%3Csvg%20version%3D%221.1%22%20xmlns%3D%22http%3A%2F%2Fwww.w3.org%2F2000%2Fsvg%22%20width%3D%2239%22%20height%3D%2232%22%20viewBox%3D%220%200%2039%2032%22%3E%3Cpath%20fill%3D%22white%22%20d%3D%22M9.625%2018.938l-0.031%200.016h-4.953q-0.016%200-0.031-0.016v-12.453q0-0.016%200.031-0.016h4.953q0.031%200%200.031%200.016v12.453zM12.125%207.688l8.719-8.703v27.453l-8.719-8.719-0.016-0.047v-9.938zM23.359%207.875l1.406-1.406%204.219%204.203%204.203-4.203%201.422%201.406-4.219%204.219%204.219%204.203-1.484%201.359-4.141-4.156-4.219%204.219-1.406-1.422%204.219-4.203z%22%3E%3C%2Fpath%3E%3C%2Fsvg%3E");background-size:80%;background-repeat:no-repeat;background-position:center;background-position-y:4px;border:none;outline:none;transition:transform 0.125s ease-out;cursor:pointer;z-index:9999;}.babylonUnmute:hover{transform:scale(1.05)}`));
+    document.head.appendChild(this._style);
+    this._button = document.createElement("button");
+    this._button.className = "babylonUnmute";
+    this._button.id = "babylonUnmuteButton";
+    this._button.addEventListener("click", () => {
+      this._engine.unlockAsync();
+    });
+    parent.appendChild(this._button);
+    this._engine.stateChangedObservable.add(this._onStateChanged);
+  }
+  dispose() {
+    this._button?.remove();
+    this._button = null;
+    this._style?.remove();
+    this._style = null;
+    this._engine.stateChangedObservable.removeCallback(this._onStateChanged);
+  }
+  get enabled() {
+    return this._enabled;
+  }
+  set enabled(value) {
+    this._enabled = value;
+    if (value) {
+      if (this._engine.state !== "running") {
+        this._show();
+      }
+    } else {
+      this._hide();
+    }
+  }
+  _show() {
+    if (!this._button || !this._enabled) {
+      return;
+    }
+    this._button.style.display = "block";
+  }
+  _hide() {
+    if (!this._button) {
+      return;
+    }
+    this._button.style.display = "none";
+  }
+}
+var init_webAudioUnmuteUI = __esm(() => {
+  init_engineStore();
 });
 
 // ../../node_modules/@babylonjs/core/AudioV2/abstractAudio/subNodes/abstractAudioSubNode.js
@@ -35603,6 +36254,344 @@ var init_webAudioStreamingSound = __esm(() => {
   };
 });
 
+// ../../node_modules/@babylonjs/core/AudioV2/webAudio/webAudioEngine.js
+async function CreateAudioEngineAsync(options = {}) {
+  const engine = new _WebAudioEngine(options);
+  await engine._initAsync(options);
+  OnAudioEngineV2CreatedObservable.notifyObservers(engine);
+  return engine;
+}
+var FormatMimeTypes, _WebAudioEngine;
+var init_webAudioEngine = __esm(() => {
+  init_observable();
+  init_audioEngineV2();
+  init_abstractSpatialAudioListener();
+  init_spatialWebAudioListener();
+  init_webAudioMainOut();
+  init_webAudioUnmuteUI();
+  FormatMimeTypes = {
+    aac: "audio/aac",
+    ac3: "audio/ac3",
+    flac: "audio/flac",
+    m4a: "audio/mp4",
+    mp3: 'audio/mpeg; codecs="mp3"',
+    mp4: "audio/mp4",
+    ogg: 'audio/ogg; codecs="vorbis"',
+    wav: "audio/wav",
+    webm: 'audio/webm; codecs="vorbis"'
+  };
+  _WebAudioEngine = class _WebAudioEngine extends AudioEngineV2 {
+    constructor(options = {}) {
+      super(options);
+      this._audioContextStarted = false;
+      this._destinationNode = null;
+      this._invalidFormats = new Set;
+      this._isUpdating = false;
+      this._listener = null;
+      this._listenerAutoUpdate = true;
+      this._listenerMinUpdateTime = 0;
+      this._pauseCalled = false;
+      this._resumeOnInteraction = true;
+      this._resumeOnPause = true;
+      this._resumeOnPauseRetryInterval = 1000;
+      this._resumeOnPauseTimerId = null;
+      this._resumePromise = null;
+      this._silentHtmlAudio = null;
+      this._unmuteUI = null;
+      this._updateObservable = null;
+      this._validFormats = new Set;
+      this._volume = 1;
+      this._isUsingOfflineAudioContext = false;
+      this.isReadyPromise = new Promise((resolve) => {
+        this._resolveIsReadyPromise = resolve;
+      });
+      this.stateChangedObservable = new Observable;
+      this.userGestureObservable = new Observable;
+      this._initAudioContextAsync = async () => {
+        this._audioContext.addEventListener("statechange", this._onAudioContextStateChange);
+        this._mainOut = new _WebAudioMainOut(this);
+        this._mainOut.volume = this._volume;
+        await this.createMainBusAsync("default");
+      };
+      this._onAudioContextStateChange = () => {
+        if (this.state === "running") {
+          clearInterval(this._resumeOnPauseTimerId);
+          this._audioContextStarted = true;
+          this._resumePromise = null;
+        }
+        if (this.state === "suspended" || this.state === "interrupted") {
+          if (this._audioContextStarted && this._resumeOnPause && !this._pauseCalled) {
+            clearInterval(this._resumeOnPauseTimerId);
+            this._resumeOnPauseTimerId = setInterval(() => {
+              this.resumeAsync();
+            }, this._resumeOnPauseRetryInterval);
+          }
+        }
+        this.stateChangedObservable.notifyObservers(this.state);
+      };
+      this._onUserGestureAsync = async () => {
+        if (this._resumeOnInteraction) {
+          await this._audioContext.resume();
+        }
+        if (!this._disableIOSRingerSwitchWorkaround && !this._silentHtmlAudio) {
+          this._silentHtmlAudio = document.createElement("audio");
+          const audio = this._silentHtmlAudio;
+          audio.controls = false;
+          audio.preload = "auto";
+          audio.loop = true;
+          audio.src = "data:audio/wav;base64,UklGRjAAAABXQVZFZm10IBAAAAABAAEAgLsAAAB3AQACABAAZGF0YQwAAAAAAAEA/v8CAP//AQA=";
+          audio.play().then(() => audio.pause(), () => {});
+        }
+        this.userGestureObservable.notifyObservers();
+      };
+      this._startUpdating = () => {
+        if (this._isUpdating) {
+          return;
+        }
+        this._isUpdating = true;
+        if (this.state === "running") {
+          this._update();
+        } else {
+          const callback = () => {
+            if (this.state === "running") {
+              this._update();
+              this.stateChangedObservable.removeCallback(callback);
+            }
+          };
+          this.stateChangedObservable.add(callback);
+        }
+      };
+      this._update = () => {
+        if (this._updateObservable?.hasObservers()) {
+          this._updateObservable.notifyObservers();
+          requestAnimationFrame(this._update);
+        } else {
+          this._isUpdating = false;
+        }
+      };
+      if (typeof options.listenerAutoUpdate === "boolean") {
+        this._listenerAutoUpdate = options.listenerAutoUpdate;
+      }
+      if (typeof options.listenerMinUpdateTime === "number") {
+        this._listenerMinUpdateTime = options.listenerMinUpdateTime;
+      }
+      this._disableIOSRingerSwitchWorkaround = options.disableIOSRingerSwitchWorkaround ?? false;
+      this._volume = options.volume ?? 1;
+      if (options.audioContext) {
+        this._isUsingOfflineAudioContext = options.audioContext instanceof OfflineAudioContext;
+        this._audioContext = options.audioContext;
+      } else {
+        this._audioContext = new AudioContext;
+      }
+      if (!options.disableDefaultUI) {
+        this._unmuteUI = new _WebAudioUnmuteUI(this, options.defaultUIParentElement);
+      }
+    }
+    async _initAsync(options) {
+      this._resumeOnInteraction = typeof options.resumeOnInteraction === "boolean" ? options.resumeOnInteraction : true;
+      this._resumeOnPause = typeof options.resumeOnPause === "boolean" ? options.resumeOnPause : true;
+      this._resumeOnPauseRetryInterval = options.resumeOnPauseRetryInterval ?? 1000;
+      document.addEventListener("click", this._onUserGestureAsync);
+      await this._initAudioContextAsync();
+      if (_HasSpatialAudioListenerOptions(options)) {
+        this._listener = _CreateSpatialAudioListener(this, this._listenerAutoUpdate, this._listenerMinUpdateTime);
+        this._listener.setOptions(options);
+      }
+      this._resolveIsReadyPromise();
+    }
+    get currentTime() {
+      return this._audioContext.currentTime ?? 0;
+    }
+    get _inNode() {
+      return this._audioContext.destination;
+    }
+    get mainOut() {
+      return this._mainOut;
+    }
+    get listener() {
+      return this._listener ?? (this._listener = _CreateSpatialAudioListener(this, this._listenerAutoUpdate, this._listenerMinUpdateTime));
+    }
+    get state() {
+      return this._isUsingOfflineAudioContext ? "running" : this._audioContext.state;
+    }
+    get volume() {
+      return this._volume;
+    }
+    set volume(value) {
+      if (this._volume === value) {
+        return;
+      }
+      this._volume = value;
+      if (this._mainOut) {
+        this._mainOut.volume = value;
+      }
+    }
+    get _audioDestination() {
+      return this._destinationNode ? this._destinationNode : this._destinationNode = this._audioContext.destination;
+    }
+    set _audioDestination(value) {
+      this._destinationNode = value;
+    }
+    get _unmuteUIEnabled() {
+      return this._unmuteUI ? this._unmuteUI.enabled : false;
+    }
+    set _unmuteUIEnabled(value) {
+      if (this._unmuteUI) {
+        this._unmuteUI.enabled = value;
+      }
+    }
+    async createBusAsync(name, options = {}) {
+      const module = await Promise.resolve().then(() => (init_webAudioBus(), {}));
+      const bus = new _WebAudioBus(name, this, options);
+      await bus._initAsync(options);
+      return bus;
+    }
+    async createMainBusAsync(name, options = {}) {
+      const module = await Promise.resolve().then(() => (init_webAudioMainBus(), {}));
+      const bus = new _WebAudioMainBus(name, this);
+      await bus._initAsync(options);
+      return bus;
+    }
+    async createMicrophoneSoundSourceAsync(name, options) {
+      let mediaStream;
+      try {
+        mediaStream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      } catch (e) {
+        throw new Error("Unable to access microphone: " + e, { cause: e });
+      }
+      return await this.createSoundSourceAsync(name, new MediaStreamAudioSourceNode(this._audioContext, { mediaStream }), {
+        outBusAutoDefault: false,
+        mediaStreamSinkEnabled: false,
+        stopMediaStreamTracksOnDispose: true,
+        ...options
+      });
+    }
+    async createSoundAsync(name, source, options = {}) {
+      const module = await Promise.resolve().then(() => (init_webAudioStaticSound(), {}));
+      const sound = new _WebAudioStaticSound(name, this, options);
+      await sound._initAsync(source, options);
+      return sound;
+    }
+    async createSoundBufferAsync(source, options = {}) {
+      const module = await Promise.resolve().then(() => (init_webAudioStaticSound(), {}));
+      const soundBuffer = new _WebAudioStaticSoundBuffer(this);
+      await soundBuffer._initAsync(source, options);
+      return soundBuffer;
+    }
+    async createSoundSourceAsync(name, source, options = {}) {
+      const module = await Promise.resolve().then(() => (init_webAudioSoundSource(), {}));
+      const soundSource = new _WebAudioSoundSource(name, source, this, options);
+      await soundSource._initAsync(options);
+      return soundSource;
+    }
+    async createStreamingSoundAsync(name, source, options = {}) {
+      const module = await Promise.resolve().then(() => (init_webAudioStreamingSound(), {}));
+      const sound = new _WebAudioStreamingSound(name, this, options);
+      await sound._initAsync(source, options);
+      return sound;
+    }
+    dispose() {
+      super.dispose();
+      this._listener?.dispose();
+      this._listener = null;
+      if (this._audioContext.state !== "closed" && !this._isUsingOfflineAudioContext) {
+        this._audioContext.close();
+      }
+      document.removeEventListener("click", this._onUserGestureAsync);
+      this._audioContext.removeEventListener("statechange", this._onAudioContextStateChange);
+      this._silentHtmlAudio?.remove();
+      this._updateObservable?.clear();
+      this._updateObservable = null;
+      this._unmuteUI?.dispose();
+      this._unmuteUI = null;
+      this.stateChangedObservable.clear();
+    }
+    flagInvalidFormat(format) {
+      this._invalidFormats.add(format);
+    }
+    isFormatValid(format) {
+      if (this._validFormats.has(format)) {
+        return true;
+      }
+      if (this._invalidFormats.has(format)) {
+        return false;
+      }
+      const mimeType = FormatMimeTypes[format];
+      if (mimeType === undefined) {
+        return false;
+      }
+      const audio = new Audio;
+      if (audio.canPlayType(mimeType) === "") {
+        this._invalidFormats.add(format);
+        return false;
+      }
+      this._validFormats.add(format);
+      return true;
+    }
+    async pauseAsync() {
+      await this._audioContext.suspend();
+      this._pauseCalled = true;
+    }
+    resumeAsync() {
+      this._pauseCalled = false;
+      if (this._resumePromise) {
+        return this._resumePromise;
+      }
+      this._resumePromise = this._audioContext.resume();
+      this.stateChangedObservable.notifyObservers(this.state);
+      return this._resumePromise;
+    }
+    setVolume(value, options = null) {
+      if (this._mainOut) {
+        this._mainOut.setVolume(value, options);
+      } else {
+        throw new Error("Main output not initialized yet.");
+      }
+    }
+    _addMainBus(mainBus) {
+      super._addMainBus(mainBus);
+    }
+    _removeMainBus(mainBus) {
+      super._removeMainBus(mainBus);
+    }
+    _addNode(node) {
+      super._addNode(node);
+    }
+    _removeNode(node) {
+      super._removeNode(node);
+    }
+    _addSound(sound) {
+      super._addSound(sound);
+    }
+    _removeSound(sound) {
+      super._removeSound(sound);
+    }
+    _onSoundPlaybackStateChanged() {
+      if (!this._silentHtmlAudio) {
+        return;
+      }
+      const hasActiveSounds = this.sounds.some((s) => s.state === 3 || s.state === 2 || s.state === 0);
+      if (hasActiveSounds && this._silentHtmlAudio.paused) {
+        this._silentHtmlAudio.play().catch(() => {});
+      } else if (!hasActiveSounds && !this._silentHtmlAudio.paused) {
+        this._silentHtmlAudio.pause();
+      }
+    }
+    _addUpdateObserver(callback) {
+      if (!this._updateObservable) {
+        this._updateObservable = new Observable;
+      }
+      this._updateObservable.add(callback);
+      this._startUpdating();
+    }
+    _removeUpdateObserver(callback) {
+      if (this._updateObservable) {
+        this._updateObservable.removeCallback(callback);
+      }
+    }
+  };
+});
+
 // ../../node_modules/@babylonjs/core/Materials/Textures/thinTexture.js
 class ThinTexture {
   get wrapU() {
@@ -36459,6 +37448,24 @@ async function GenerateBase64StringFromTextureAsync(texture, faceIndex = 0, leve
 var init_copyTools = () => {};
 
 // ../../node_modules/@babylonjs/core/Materials/Textures/texture.pure.js
+function IsLoadedImage(texture) {
+  return !!texture && texture.isReady && texture.source === 1 && !texture.isCube && !texture.is3D && !texture.is2DArray;
+}
+function NameFrom(root, url) {
+  if (root && !root.endsWith("/")) {
+    return null;
+  }
+  if (url.startsWith(root)) {
+    return url.slice(root.length);
+  }
+  if (url.indexOf("://") > 0 || url.startsWith("data:")) {
+    return url;
+  }
+  if (url[0] !== "/" && root[0] !== "/" && root.indexOf("://") < 0 && !/(^|\/)\.\.?\//.test(root)) {
+    return "../".repeat(root.split("/").length - 1) + url;
+  }
+  return null;
+}
 function RegisterTexture() {
   if (_Registered24) {
     return;
@@ -36592,6 +37599,7 @@ var init_texture_pure = __esm(() => {
         this._delayedOnError = null;
         this.onLoadObservable = new Observable;
         this._isBlocking = true;
+        this._onImageReplacedObservable = null;
         this.name = url || "";
         this.url = url;
         let noMipmap;
@@ -36735,6 +37743,90 @@ var init_texture_pure = __esm(() => {
         };
         this._delayedOnLoad = load;
         this.delayLoad();
+      }
+      get _onImageReplaced() {
+        return this._onImageReplacedObservable ?? (this._onImageReplacedObservable = new Observable);
+      }
+      replaceImage(source) {
+        if (source === this) {
+          return true;
+        }
+        const scene = this.getScene();
+        const image = source._texture;
+        const own = this._texture;
+        if (!scene || Object.getPrototypeOf(this) !== _a.prototype || Object.getPrototypeOf(source) !== _a.prototype || !IsLoadedImage(image) || !IsLoadedImage(own) || image.getEngine() !== own.getEngine() || !source.url && !source._buffer || source._invertY !== this._invertY || !!image._invertVScale !== !!own._invertVScale) {
+          return false;
+        }
+        const loadedUrl = own.url || this.url || "";
+        let root = this._nameRoot;
+        if (root === undefined || NameFrom(root, loadedUrl) !== this.name) {
+          root = this.name && loadedUrl.endsWith(this.name) ? loadedUrl.slice(0, loadedUrl.length - this.name.length) : null;
+        }
+        const sourceUrl = image.url || source.url;
+        const gammaSpace = (own._gammaSpace ?? this._gammaSpace) && !own._useSRGBBuffer;
+        const isRGBD = this.isRGBD;
+        const linearSpecularLOD = this.linearSpecularLOD;
+        const irradianceTexture = this.irradianceTexture;
+        const size = this.getSize();
+        const width = size.width;
+        const height = size.height;
+        const lodGenerationOffset = this.lodGenerationOffset;
+        const lodGenerationScale = this.lodGenerationScale;
+        const lodTextureHigh = this._lodTextureHigh;
+        const lodTextureMid = this._lodTextureMid;
+        const lodTextureLow = this._lodTextureLow;
+        if (image._gammaSpace === null) {
+          image._gammaSpace = source._gammaSpace;
+        }
+        if (image !== own) {
+          image.incrementReferences();
+          this.releaseInternalTexture();
+          this._texture = image;
+        }
+        if (root !== null && sourceUrl) {
+          const name = NameFrom(root, sourceUrl);
+          if (name !== null) {
+            this.name = name;
+            this._nameRoot = root;
+          }
+        }
+        this.url = source.url;
+        this._buffer = source._buffer;
+        this._noMipmap = source._noMipmap;
+        this._initialSamplingMode = image.samplingMode;
+        this._format = source._format;
+        this._forcedExtension = source._forcedExtension;
+        this._mimeType = source._mimeType;
+        this._loaderOptions = source._loaderOptions;
+        this._creationFlags = source._creationFlags;
+        this._useSRGBBuffer = source._useSRGBBuffer;
+        this._gammaSpace = source._gammaSpace;
+        this.delayLoadState = 1;
+        const gammaChanged = this.gammaSpace !== gammaSpace;
+        const definesChanged = gammaChanged || this.isRGBD !== isRGBD || this.linearSpecularLOD !== linearSpecularLOD || this.irradianceTexture !== irradianceTexture;
+        const newSize = this.getSize();
+        const uniformsChanged = newSize.width !== width || newSize.height !== height || this.lodGenerationOffset !== lodGenerationOffset || this.lodGenerationScale !== lodGenerationScale || this._lodTextureHigh !== lodTextureHigh || this._lodTextureMid !== lodTextureMid || this._lodTextureLow !== lodTextureLow;
+        if (definesChanged || uniformsChanged) {
+          const environment = scene.environmentTexture === this;
+          for (const material of scene.materials) {
+            if (!definesChanged && !material.isFrozen || !environment && !material.hasTexture(this)) {
+              continue;
+            }
+            if (material.isFrozen) {
+              material.markDirty(true);
+            } else {
+              material.markAsDirty(gammaChanged ? 1 | 64 : 1);
+            }
+          }
+        }
+        const engine = scene.getEngine();
+        if ((image !== own || definesChanged) && engine.snapshotRendering) {
+          engine.snapshotRenderingReset();
+        }
+        if (image !== own) {
+          this._onImageReplacedObservable?.notifyObservers(this);
+        }
+        return true;
       }
       delayLoad() {
         if (this.delayLoadState !== 4) {
@@ -36901,7 +37993,9 @@ var init_texture_pure = __esm(() => {
           useSRGBBuffer: this._useSRGBBuffer
         };
         return SerializationHelper.Clone(() => {
-          return new _a(this._texture ? this._texture.url : null, this.getScene(), options);
+          const texture = new _a(this._texture ? this._texture.url : null, this.getScene(), options);
+          texture._nameRoot = this._nameRoot;
+          return texture;
         }, this);
       }
       serialize() {
@@ -36947,6 +38041,7 @@ var init_texture_pure = __esm(() => {
       dispose() {
         super.dispose();
         this.onLoadObservable.clear();
+        this._onImageReplacedObservable?.clear();
         this._delayedOnLoad = null;
         this._delayedOnError = null;
         this._buffer = null;
@@ -40048,19 +41143,220 @@ var init_passPostProcess_pure = __esm(() => {
   })();
 });
 
+// ../../node_modules/@babylonjs/core/Misc/textureFormat.functions.js
+function MapSRGBToLinear(format) {
+  switch (format) {
+    case 35916:
+      return 33776;
+    case 35918:
+      return 33778;
+    case 35919:
+      return 33779;
+    case 37493:
+      return 37492;
+    case 37497:
+      return 37496;
+    case 37495:
+      return 37494;
+    case 37840:
+      return 37808;
+    case 37841:
+      return 37809;
+    case 37842:
+      return 37810;
+    case 37843:
+      return 37811;
+    case 37844:
+      return 37812;
+    case 37845:
+      return 37813;
+    case 37846:
+      return 37814;
+    case 37847:
+      return 37815;
+    case 37848:
+      return 37816;
+    case 37849:
+      return 37817;
+    case 37850:
+      return 37818;
+    case 37851:
+      return 37819;
+    case 37852:
+      return 37820;
+    case 37853:
+      return 37821;
+    case 36493:
+      return 36492;
+    default:
+      return null;
+  }
+}
+
+// ../../node_modules/@babylonjs/core/Shaders/ShadersInclude/helperFunctions.js
+var exports_helperFunctions = {};
+__export(exports_helperFunctions, {
+  helperFunctions: () => helperFunctions
+});
+var name7 = "helperFunctions", shader7 = `const float PI=3.1415926535897932384626433832795;const float TWO_PI=6.283185307179586;const float HALF_PI=1.5707963267948966;const float RECIPROCAL_PI=0.3183098861837907;const float RECIPROCAL_PI2=0.15915494309189535;const float RECIPROCAL_PI4=0.07957747154594767;const float HALF_MIN=5.96046448e-08; 
+const float LinearEncodePowerApprox=2.2;const float GammaEncodePowerApprox=1.0/LinearEncodePowerApprox;const vec3 LuminanceEncodeApprox=vec3(0.2126,0.7152,0.0722);const float Epsilon=0.0000001;
+#define saturate(x) clamp(x,0.0,1.0)
+#define absEps(x) abs(x)+Epsilon
+#define maxEps(x) max(x,Epsilon)
+#define saturateEps(x) clamp(x,Epsilon,1.0)
+mat3 transposeMat3(mat3 inMatrix) {vec3 i0=inMatrix[0];vec3 i1=inMatrix[1];vec3 i2=inMatrix[2];mat3 outMatrix=mat3(
+vec3(i0.x,i1.x,i2.x),
+vec3(i0.y,i1.y,i2.y),
+vec3(i0.z,i1.z,i2.z)
+);return outMatrix;}
+mat3 inverseMat3(mat3 inMatrix) {float a00=inMatrix[0][0],a01=inMatrix[0][1],a02=inMatrix[0][2];float a10=inMatrix[1][0],a11=inMatrix[1][1],a12=inMatrix[1][2];float a20=inMatrix[2][0],a21=inMatrix[2][1],a22=inMatrix[2][2];float b01=a22*a11-a12*a21;float b11=-a22*a10+a12*a20;float b21=a21*a10-a11*a20;float det=a00*b01+a01*b11+a02*b21;return mat3(b01,(-a22*a01+a02*a21),(a12*a01-a02*a11),
+b11,(a22*a00-a02*a20),(-a12*a00+a02*a10),
+b21,(-a21*a00+a01*a20),(a11*a00-a01*a10))/det;}
+#if USE_EXACT_SRGB_CONVERSIONS
+vec3 toLinearSpaceExact(vec3 color)
+{vec3 nearZeroSection=0.0773993808*color;vec3 remainingSection=pow(0.947867299*(color+vec3(0.055)),vec3(2.4));
+#if defined(WEBGL2) || defined(WEBGPU) || defined(NATIVE)
+return mix(remainingSection,nearZeroSection,lessThanEqual(color,vec3(0.04045)));
+#else
+return
+vec3(
+color.r<=0.04045 ? nearZeroSection.r : remainingSection.r,
+color.g<=0.04045 ? nearZeroSection.g : remainingSection.g,
+color.b<=0.04045 ? nearZeroSection.b : remainingSection.b);
+#endif
+}
+vec3 toGammaSpaceExact(vec3 color)
+{vec3 nearZeroSection=12.92*color;vec3 remainingSection=1.055*pow(color,vec3(0.41666))-vec3(0.055);
+#if defined(WEBGL2) || defined(WEBGPU) || defined(NATIVE)
+return mix(remainingSection,nearZeroSection,lessThanEqual(color,vec3(0.0031308)));
+#else
+return
+vec3(
+color.r<=0.0031308 ? nearZeroSection.r : remainingSection.r,
+color.g<=0.0031308 ? nearZeroSection.g : remainingSection.g,
+color.b<=0.0031308 ? nearZeroSection.b : remainingSection.b);
+#endif
+}
+#endif
+float toLinearSpace(float color)
+{
+#if USE_EXACT_SRGB_CONVERSIONS
+float nearZeroSection=0.0773993808*color;float remainingSection=pow(0.947867299*(color+0.055),2.4);return color<=0.04045 ? nearZeroSection : remainingSection;
+#else
+return pow(color,LinearEncodePowerApprox);
+#endif
+}
+vec3 toLinearSpace(vec3 color)
+{
+#if USE_EXACT_SRGB_CONVERSIONS
+return toLinearSpaceExact(color);
+#else
+return pow(color,vec3(LinearEncodePowerApprox));
+#endif
+}
+vec4 toLinearSpace(vec4 color)
+{
+#if USE_EXACT_SRGB_CONVERSIONS
+return vec4(toLinearSpaceExact(color.rgb),color.a);
+#else
+return vec4(pow(color.rgb,vec3(LinearEncodePowerApprox)),color.a);
+#endif
+}
+float toGammaSpace(float color)
+{
+#if USE_EXACT_SRGB_CONVERSIONS
+float nearZeroSection=12.92*color;float remainingSection=1.055*pow(color,0.41666)-0.055;return color<=0.0031308 ? nearZeroSection : remainingSection;
+#else
+return pow(color,GammaEncodePowerApprox);
+#endif
+}
+vec3 toGammaSpace(vec3 color)
+{
+#if USE_EXACT_SRGB_CONVERSIONS
+return toGammaSpaceExact(color);
+#else
+return pow(color,vec3(GammaEncodePowerApprox));
+#endif
+}
+vec4 toGammaSpace(vec4 color)
+{
+#if USE_EXACT_SRGB_CONVERSIONS
+return vec4(toGammaSpaceExact(color.rgb),color.a);
+#else
+return vec4(pow(color.rgb,vec3(GammaEncodePowerApprox)),color.a);
+#endif
+}
+float square(float value)
+{return value*value;}
+vec3 square(vec3 value)
+{return value*value;}
+float pow5(float value) {float sq=value*value;return sq*sq*value;}
+vec3 double_refract(vec3 I,vec3 N,float eta) {vec3 Tfront=refract(I,N,1.0/eta);vec3 Nback=normalize(reflect(N,Tfront));return refract(Tfront,-Nback,eta);}
+float getLuminanceUnclamped(vec3 color)
+{return dot(color,LuminanceEncodeApprox);}
+float getLuminance(vec3 color)
+{return saturate(getLuminanceUnclamped(color));}
+float getRand(vec2 seed) {return fract(sin(dot(seed.xy ,vec2(12.9898,78.233)))*43758.5453);}
+float dither(vec2 seed,float varianceAmount) {float rand=getRand(seed);float normVariance=varianceAmount/255.0;float dither=mix(-normVariance,normVariance,rand);return dither;}
+const float rgbdMaxRange=255.;vec4 toRGBD(vec3 color) {float maxRGB=maxEps(max(color.r,max(color.g,color.b)));float D =max(rgbdMaxRange/maxRGB,1.);D =saturate(floor(D)/255.);vec3 rgb=color.rgb*D;rgb=toGammaSpace(rgb);return vec4(saturate(rgb),D);}
+vec3 fromRGBD(vec4 rgbd) {rgbd.rgb=toLinearSpace(rgbd.rgb);return rgbd.rgb/rgbd.a;}
+vec3 parallaxCorrectNormal( vec3 vertexPos,vec3 origVec,vec3 cubeSize,vec3 cubePos ) {vec3 invOrigVec=vec3(1.)/origVec;vec3 halfSize=cubeSize*0.5;vec3 intersecAtMaxPlane=(cubePos+halfSize-vertexPos)*invOrigVec;vec3 intersecAtMinPlane=(cubePos-halfSize-vertexPos)*invOrigVec;vec3 largestIntersec=max(intersecAtMaxPlane,intersecAtMinPlane);float distance=min(min(largestIntersec.x,largestIntersec.y),largestIntersec.z);vec3 intersectPositionWS=vertexPos+origVec*distance;return intersectPositionWS-cubePos;}
+vec3 equirectangularToCubemapDirection(vec2 uv) {float longitude=uv.x*TWO_PI-PI;float latitude=HALF_PI-uv.y*PI;vec3 direction;direction.x=cos(latitude)*sin(longitude);direction.y=sin(latitude);direction.z=cos(latitude)*cos(longitude);return direction;}
+float sqrtClamped(float value) {return sqrt(max(value,0.));}
+float avg(vec3 value) {return dot(value,vec3(0.333333333));}
+#if defined(WEBGL2) || defined(WEBGPU) || defined(NATIVE)
+precision highp int;uint extractBits(uint value,int offset,int width) {return (value>>offset) & ((1u<<width)-1u);}
+int onlyBitPosition(uint value) {return (floatBitsToInt(float(value))>>23)-0x7f;}
+vec3 singleScatterToMultiScatterAlbedo(vec3 rho_ss) {vec3 s=sqrt(max(vec3(1.0)-rho_ss,vec3(0.0)));return (vec3(1.0)-s)*(vec3(1.0)-vec3(0.139)*s)/(vec3(1.0)+vec3(1.17)*s);}
+vec3 multiScatterToSingleScatterAlbedo(vec3 rho_ms) {vec3 s=4.09712+4.20863*rho_ms-sqrt(9.59217+41.6808*rho_ms+17.7126*rho_ms*rho_ms);s=mix(s,vec3(1.0),vec3(lessThanEqual(rho_ms,vec3(0.0))));return 1.0-s*s;}
+vec3 multiScatterToSingleScatterAlbedo(vec3 rho_ms,float aniso) {vec3 s=4.09712+4.20863*rho_ms-sqrt(9.59217+41.6808*rho_ms+17.7126*rho_ms*rho_ms);s=mix(s,vec3(1.0),vec3(lessThanEqual(rho_ms,vec3(0.0))));return (1.0-s*s)/maxEps(1.0-aniso*s*s);}
+float min3(vec3 v) {return min(v.x,min(v.y,v.z));}
+float max3(vec3 v) {return max(v.x,max(v.y,v.z));}
+float uint2float(uint i) {return uintBitsToFloat(0x3F800000u | (i>>9u))-1.0;}
+vec2 plasticSequence(const uint rstate) {return vec2(uint2float(rstate*3242174889u),
+uint2float(rstate*2447445414u));}
+#endif
+`, helperFunctions;
+var init_helperFunctions = __esm(() => {
+  init_shaderStore();
+  if (!ShaderStore.IncludesShadersStore[name7]) {
+    ShaderStore.IncludesShadersStore[name7] = shader7;
+  }
+  helperFunctions = { name: name7, shader: shader7 };
+});
+
 // ../../node_modules/@babylonjs/core/Shaders/lod3D.fragment.js
-var name7 = "lod3DPixelShader", shader7 = `precision highp float;precision highp sampler3D;const float GammaEncodePowerApprox=1.0/2.2;varying vec2 vUV;uniform sampler3D textureSampler;uniform float lod;uniform float slice;uniform int gamma;void main(void)
-{ivec3 textureCoordinates=ivec3(vUV*vec2(textureSize(textureSampler,0).xy),int(slice));gl_FragColor=texelFetch(textureSampler,textureCoordinates,int(lod));if (gamma==0) {gl_FragColor.rgb=pow(gl_FragColor.rgb,vec3(GammaEncodePowerApprox));}}
-`;
+var name8 = "lod3DPixelShader", shader8 = `precision highp float;precision highp sampler3D;
+#ifndef USE_EXACT_SRGB_CONVERSIONS
+#define USE_EXACT_SRGB_CONVERSIONS
+#endif
+#include<helperFunctions>
+varying vec2 vUV;uniform sampler3D textureSampler;uniform float lod;uniform float slice;uniform int gamma; 
+void main(void)
+{ivec3 textureCoordinates=ivec3(vUV*vec2(textureSize(textureSampler,0).xy),int(slice));gl_FragColor=texelFetch(textureSampler,textureCoordinates,int(lod));if (gamma==0) {gl_FragColor.rgb=pow(gl_FragColor.rgb,vec3(GammaEncodePowerApprox));} else if (gamma==2) {gl_FragColor.rgb=toGammaSpaceExact(gl_FragColor.rgb);}}
+`, includes;
 var init_lod3D_fragment = __esm(() => {
   init_shaderStore();
-  if (!ShaderStore.ShadersStore[name7]) {
-    ShaderStore.ShadersStore[name7] = shader7;
+  init_helperFunctions();
+  if (!ShaderStore.ShadersStore[name8]) {
+    ShaderStore.ShadersStore[name8] = shader8;
+  }
+  includes = [helperFunctions];
+  for (const inc of includes) {
+    if (!ShaderStore.IncludesShadersStore[inc.name]) {
+      ShaderStore.IncludesShadersStore[inc.name] = inc.shader;
+    }
   }
 });
 
 // ../../node_modules/@babylonjs/core/Shaders/lodCube.fragment.js
-var name8 = "lodCubePixelShader", shader8 = `precision highp float;const float GammaEncodePowerApprox=1.0/2.2;varying vec2 vUV;uniform samplerCube textureSampler;uniform float lod;uniform int gamma;void main(void)
+var name9 = "lodCubePixelShader", shader9 = `precision highp float;
+#ifndef USE_EXACT_SRGB_CONVERSIONS
+#define USE_EXACT_SRGB_CONVERSIONS
+#endif
+#include<helperFunctions>
+varying vec2 vUV;uniform samplerCube textureSampler;uniform float lod;uniform int gamma; 
+void main(void)
 {vec2 uv=vUV*2.0-1.0;
 #ifdef POSITIVEX
 gl_FragColor=textureCube(textureSampler,vec3(1.001,uv.y,uv.x),lod);
@@ -40080,39 +41376,176 @@ gl_FragColor=textureCube(textureSampler,vec3(uv,1.001),lod);
 #ifdef NEGATIVEZ
 gl_FragColor=textureCube(textureSampler,vec3(uv,-1.001),lod);
 #endif
-if (gamma==0) {gl_FragColor.rgb=pow(gl_FragColor.rgb,vec3(GammaEncodePowerApprox));}}
-`;
+if (gamma==0) {gl_FragColor.rgb=pow(gl_FragColor.rgb,vec3(GammaEncodePowerApprox));} else if (gamma==2) {gl_FragColor.rgb=toGammaSpaceExact(gl_FragColor.rgb);}}
+`, includes2;
 var init_lodCube_fragment = __esm(() => {
   init_shaderStore();
-  if (!ShaderStore.ShadersStore[name8]) {
-    ShaderStore.ShadersStore[name8] = shader8;
+  init_helperFunctions();
+  if (!ShaderStore.ShadersStore[name9]) {
+    ShaderStore.ShadersStore[name9] = shader9;
+  }
+  includes2 = [helperFunctions];
+  for (const inc of includes2) {
+    if (!ShaderStore.IncludesShadersStore[inc.name]) {
+      ShaderStore.IncludesShadersStore[inc.name] = inc.shader;
+    }
   }
 });
 
 // ../../node_modules/@babylonjs/core/Shaders/lod.fragment.js
-var name9 = "lodPixelShader", shader9 = `precision highp float;const float GammaEncodePowerApprox=1.0/2.2;varying vec2 vUV;uniform sampler2D textureSampler;uniform float lod;uniform vec2 texSize;uniform int gamma;void main(void)
-{ivec2 textureDimensions=textureSize(textureSampler,0);gl_FragColor=texelFetch(textureSampler,ivec2(vUV*vec2(textureDimensions)),int(lod));if (gamma==0) {gl_FragColor.rgb=pow(gl_FragColor.rgb,vec3(GammaEncodePowerApprox));}}
-`;
+var name10 = "lodPixelShader", shader10 = `precision highp float;
+#ifndef USE_EXACT_SRGB_CONVERSIONS
+#define USE_EXACT_SRGB_CONVERSIONS
+#endif
+#include<helperFunctions>
+varying vec2 vUV;uniform sampler2D textureSampler;uniform float lod;uniform vec2 texSize;uniform int gamma; 
+void main(void)
+{ivec2 textureDimensions=textureSize(textureSampler,0);gl_FragColor=texelFetch(textureSampler,ivec2(vUV*vec2(textureDimensions)),int(lod));if (gamma==0) {gl_FragColor.rgb=pow(gl_FragColor.rgb,vec3(GammaEncodePowerApprox));} else if (gamma==2) {gl_FragColor.rgb=toGammaSpaceExact(gl_FragColor.rgb);}}
+`, includes3;
 var init_lod_fragment = __esm(() => {
   init_shaderStore();
-  if (!ShaderStore.ShadersStore[name9]) {
-    ShaderStore.ShadersStore[name9] = shader9;
+  init_helperFunctions();
+  if (!ShaderStore.ShadersStore[name10]) {
+    ShaderStore.ShadersStore[name10] = shader10;
+  }
+  includes3 = [helperFunctions];
+  for (const inc of includes3) {
+    if (!ShaderStore.IncludesShadersStore[inc.name]) {
+      ShaderStore.IncludesShadersStore[inc.name] = inc.shader;
+    }
   }
 });
 
+// ../../node_modules/@babylonjs/core/ShadersWGSL/ShadersInclude/helperFunctions.js
+var exports_helperFunctions2 = {};
+__export(exports_helperFunctions2, {
+  helperFunctionsWGSL: () => helperFunctionsWGSL
+});
+var name11 = "helperFunctions", shader11 = `const PI: f32=3.1415926535897932384626433832795;const TWO_PI: f32=6.283185307179586;const HALF_PI: f32=1.5707963267948966;const RECIPROCAL_PI: f32=0.3183098861837907;const RECIPROCAL_PI2: f32=0.15915494309189535;const RECIPROCAL_PI4: f32=0.07957747154594767;const HALF_MIN: f32=5.96046448e-08; 
+const LinearEncodePowerApprox: f32=2.2;const GammaEncodePowerApprox: f32=1.0/LinearEncodePowerApprox;const LuminanceEncodeApprox: vec3f=vec3f(0.2126,0.7152,0.0722);const Epsilon:f32=0.0000001;fn square(x: f32)->f32 {return x*x;}
+fn saturate(x: f32)->f32 {return clamp(x,0.0,1.0);}
+fn saturateVec3(x: vec3f)->vec3f {return clamp(x,vec3f(),vec3f(1.0));}
+fn saturateEps(x: f32)->f32 {return clamp(x,Epsilon,1.0);}
+fn maxEps(x: f32)->f32 {return max(x,Epsilon);}
+fn maxEpsVec3(x: vec3f)->vec3f {return max(x,vec3f(Epsilon));}
+fn absEps(x: f32)->f32 {return abs(x)+Epsilon;}
+fn transposeMat3(inMatrix: mat3x3f)->mat3x3f {let i0: vec3f=inMatrix[0];let i1: vec3f=inMatrix[1];let i2: vec3f=inMatrix[2];let outMatrix:mat3x3f=mat3x3f(
+vec3(i0.x,i1.x,i2.x),
+vec3(i0.y,i1.y,i2.y),
+vec3(i0.z,i1.z,i2.z)
+);return outMatrix;}
+fn inverseMat3(inMatrix: mat3x3f)->mat3x3f {let a00: f32=inMatrix[0][0];let a01: f32=inMatrix[0][1];let a02: f32=inMatrix[0][2];let a10: f32=inMatrix[1][0];let a11: f32=inMatrix[1][1];let a12: f32=inMatrix[1][2];let a20: f32=inMatrix[2][0];let a21: f32=inMatrix[2][1];let a22: f32=inMatrix[2][2];let b01: f32=a22*a11-a12*a21;let b11: f32=-a22*a10+a12*a20;let b21: f32=a21*a10-a11*a20;let det: f32=a00*b01+a01*b11+a02*b21;return mat3x3f(b01/det,(-a22*a01+a02*a21)/det,(a12*a01-a02*a11)/det,
+b11/det,(a22*a00-a02*a20)/det,(-a12*a00+a02*a10)/det,
+b21/det,(-a21*a00+a01*a20)/det,(a11*a00-a01*a10)/det);}
+#if USE_EXACT_SRGB_CONVERSIONS
+fn toLinearSpaceExact(color: vec3f)->vec3f
+{let nearZeroSection: vec3f=0.0773993808*color;let remainingSection: vec3f=pow(0.947867299*(color+vec3f(0.055)),vec3f(2.4));return select(remainingSection,nearZeroSection,color<=vec3f(0.04045));}
+fn toGammaSpaceExact(color: vec3f)->vec3f
+{let nearZeroSection: vec3f=12.92*color;let remainingSection: vec3f=1.055*pow(color,vec3f(0.41666))-vec3f(0.055);return select(remainingSection,nearZeroSection,color<=vec3f(0.0031308));}
+#endif
+fn toLinearSpace(color: f32)->f32
+{
+#if USE_EXACT_SRGB_CONVERSIONS
+var nearZeroSection=0.0773993808*color;var remainingSection=pow(0.947867299*(color+0.055),2.4);return select(remainingSection,nearZeroSection,color<=0.04045);
+#else
+return pow(color,LinearEncodePowerApprox);
+#endif
+}
+fn toLinearSpaceVec3(color: vec3f)->vec3f
+{
+#if USE_EXACT_SRGB_CONVERSIONS
+return toLinearSpaceExact(color);
+#else
+return pow(color,vec3f(LinearEncodePowerApprox));
+#endif
+}
+fn toLinearSpaceVec4(color: vec4<f32>)->vec4<f32>
+{
+#if USE_EXACT_SRGB_CONVERSIONS
+return vec4f(toLinearSpaceExact(color.rgb),color.a);
+#else
+return vec4f(pow(color.rgb,vec3f(LinearEncodePowerApprox)),color.a);
+#endif
+}
+fn toGammaSpace(color: vec4<f32>)->vec4<f32>
+{
+#if USE_EXACT_SRGB_CONVERSIONS
+return vec4<f32>(toGammaSpaceExact(color.rgb),color.a);
+#else
+return vec4<f32>(pow(color.rgb,vec3f(GammaEncodePowerApprox)),color.a);
+#endif
+}
+fn toGammaSpaceVec3(color: vec3f)->vec3f
+{
+#if USE_EXACT_SRGB_CONVERSIONS
+return toGammaSpaceExact(color);
+#else
+return pow(color,vec3f(GammaEncodePowerApprox));
+#endif
+}
+fn squareVec3(value: vec3f)->vec3f
+{return value*value;}
+fn pow5(value: f32)->f32 {let sq: f32=value*value;return sq*sq*value;}
+fn double_refract(I: vec3f,N: vec3f,eta: f32)->vec3f {let Tfront: vec3f=refract(I,N,1.0/eta);let Nback: vec3f=normalize(reflect(N,Tfront));return refract(Tfront,-Nback,eta);}
+fn getLuminanceUnclamped(color: vec3f)->f32
+{return dot(color,LuminanceEncodeApprox);}
+fn getLuminance(color: vec3f)->f32
+{return saturate(getLuminanceUnclamped(color));}
+fn getRand(seed: vec2<f32>)->f32 {return fract(sin(dot(seed.xy ,vec2<f32>(12.9898,78.233)))*43758.5453);}
+fn dither(seed: vec2<f32>,varianceAmount: f32)->f32 {let rand: f32=getRand(seed);let normVariance: f32=varianceAmount/255.0;let dither: f32=mix(-normVariance,normVariance,rand);return dither;}
+const rgbdMaxRange: f32=255.0;fn toRGBD(color: vec3f)->vec4<f32> {let maxRGB: f32=max(max(color.r,max(color.g,color.b)),Epsilon);var D: f32 =max(rgbdMaxRange/maxRGB,1.);D =clamp(floor(D)/255.0,0.,1.);var rgb: vec3f =color.rgb*D;rgb=toGammaSpaceVec3(rgb);return vec4<f32>(saturateVec3(rgb),D);}
+fn fromRGBD(rgbd: vec4<f32>)->vec3f {let rgb=toLinearSpaceVec3(rgbd.rgb);return rgb/rgbd.a;}
+fn parallaxCorrectNormal(vertexPos: vec3f,origVec: vec3f,cubeSize: vec3f,cubePos: vec3f)->vec3f {let invOrigVec: vec3f=vec3f(1.)/origVec;let halfSize: vec3f=cubeSize*0.5;let intersecAtMaxPlane: vec3f=(cubePos+halfSize-vertexPos)*invOrigVec;let intersecAtMinPlane: vec3f=(cubePos-halfSize-vertexPos)*invOrigVec;let largestIntersec: vec3f=max(intersecAtMaxPlane,intersecAtMinPlane);let distance: f32=min(min(largestIntersec.x,largestIntersec.y),largestIntersec.z);let intersectPositionWS: vec3f=vertexPos+origVec*distance;return intersectPositionWS-cubePos;}
+fn equirectangularToCubemapDirection(uv : vec2f)->vec3f {var longitude : f32=uv.x*TWO_PI-PI;var latitude : f32=HALF_PI-uv.y*PI;var direction : vec3f;direction.x=cos(latitude)*sin(longitude);direction.y=sin(latitude);direction.z=cos(latitude)*cos(longitude);return direction;}
+fn sqrtClamped(value: f32)->f32 {return sqrt(max(value,0.));}
+fn avg(value: vec3f)->f32 {return dot(value,vec3f(0.333333333));}
+fn singleScatterToMultiScatterAlbedo(rho_ss: vec3f)->vec3f {let s: vec3f=sqrt(max(vec3f(1.0)-rho_ss,vec3f(0.0)));return (vec3f(1.0)-s)*(vec3f(1.0)-vec3f(0.139)*s)/(vec3f(1.0)+vec3f(1.17)*s);}
+fn multiScatterToSingleScatterAlbedo(rho_ms: vec3f)->vec3f {var s: vec3f=4.09712f+4.20863f*rho_ms-sqrt(9.59217f+41.6808f*rho_ms+17.7126f*rho_ms*rho_ms);s=select(s,vec3f(1.0f),rho_ms<=vec3f(0.0f));return 1.0f-s*s;}
+fn multiScatterToSingleScatterAlbedoWithAniso(rho_ms: vec3f,aniso: f32)->vec3f {var s: vec3f=4.09712+4.20863f*rho_ms-sqrt(9.59217f+41.6808f*rho_ms+17.7126f*rho_ms*rho_ms);s=select(s,vec3f(1.0f),rho_ms<=vec3f(0.0f));return (vec3f(1.0f)-s*s)/maxEpsVec3(vec3f(1.0f)-vec3f(aniso)*s*s);}
+fn min3(v: vec3f)->f32 {return min(v.x,min(v.y,v.z));}
+fn max3(v: vec3f)->f32 {return max(v.x,max(v.y,v.z));}
+fn uint2float(i: u32)->f32 {return bitcast<f32>(0x3F800000u | (i>>9u))-1.0;}
+fn plasticSequence(rstate: u32)->vec2f {return vec2f(uint2float(rstate*3242174889u),
+uint2float(rstate*2447445414u));}
+`, helperFunctionsWGSL;
+var init_helperFunctions2 = __esm(() => {
+  init_shaderStore();
+  if (!ShaderStore.IncludesShadersStoreWGSL[name11]) {
+    ShaderStore.IncludesShadersStoreWGSL[name11] = shader11;
+  }
+  helperFunctionsWGSL = { name: name11, shader: shader11 };
+});
+
 // ../../node_modules/@babylonjs/core/ShadersWGSL/lod3D.fragment.js
-var name10 = "lod3DPixelShader", shader10 = `const GammaEncodePowerApprox=1.0/2.2;varying vUV: vec2f;var textureSampler: texture_3d<f32>;uniform lod: f32;uniform slice: f32;uniform gamma: i32;@fragment
-fn main(input: FragmentInputs)->FragmentOutputs {let textureSize=textureDimensions(textureSampler,0);let textureCoordinates=vec3i(vec2i(fragmentInputs.vUV*vec2f(textureSize.xy)),i32(uniforms.slice));fragmentOutputs.color=textureLoad(textureSampler,textureCoordinates,i32(uniforms.lod));if (uniforms.gamma==0) {fragmentOutputs.color=vec4f(pow(fragmentOutputs.color.rgb,vec3f(GammaEncodePowerApprox)),fragmentOutputs.color.a);}}
-`;
+var name12 = "lod3DPixelShader", shader12 = `#ifndef USE_EXACT_SRGB_CONVERSIONS
+#define USE_EXACT_SRGB_CONVERSIONS
+#endif
+#include<helperFunctions>
+varying vUV: vec2f;var textureSampler: texture_3d<f32>;uniform lod: f32;uniform slice: f32;uniform gamma: i32; 
+@fragment
+fn main(input: FragmentInputs)->FragmentOutputs {let textureSize=textureDimensions(textureSampler,0);let textureCoordinates=vec3i(vec2i(fragmentInputs.vUV*vec2f(textureSize.xy)),i32(uniforms.slice));fragmentOutputs.color=textureLoad(textureSampler,textureCoordinates,i32(uniforms.lod));if (uniforms.gamma==0) {fragmentOutputs.color=vec4f(pow(fragmentOutputs.color.rgb,vec3f(GammaEncodePowerApprox)),fragmentOutputs.color.a);} else if (uniforms.gamma==2) {fragmentOutputs.color=vec4f(toGammaSpaceExact(fragmentOutputs.color.rgb),fragmentOutputs.color.a);}}
+`, includes4;
 var init_lod3D_fragment2 = __esm(() => {
   init_shaderStore();
-  if (!ShaderStore.ShadersStoreWGSL[name10]) {
-    ShaderStore.ShadersStoreWGSL[name10] = shader10;
+  init_helperFunctions2();
+  if (!ShaderStore.ShadersStoreWGSL[name12]) {
+    ShaderStore.ShadersStoreWGSL[name12] = shader12;
+  }
+  includes4 = [helperFunctionsWGSL];
+  for (const inc of includes4) {
+    if (!ShaderStore.IncludesShadersStoreWGSL[inc.name]) {
+      ShaderStore.IncludesShadersStoreWGSL[inc.name] = inc.shader;
+    }
   }
 });
 
 // ../../node_modules/@babylonjs/core/ShadersWGSL/lodCube.fragment.js
-var name11 = "lodCubePixelShader", shader11 = `const GammaEncodePowerApprox=1.0/2.2;varying vUV: vec2f;var textureSamplerSampler: sampler;var textureSampler: texture_cube<f32>;uniform lod: f32;uniform gamma: i32;@fragment
+var name13 = "lodCubePixelShader", shader13 = `#ifndef USE_EXACT_SRGB_CONVERSIONS
+#define USE_EXACT_SRGB_CONVERSIONS
+#endif
+#include<helperFunctions>
+varying vUV: vec2f;var textureSamplerSampler: sampler;var textureSampler: texture_cube<f32>;uniform lod: f32;uniform gamma: i32; 
+@fragment
 fn main(input: FragmentInputs)->FragmentOutputs {let uv=fragmentInputs.vUV*2.0-1.0;
 #ifdef POSITIVEX
 fragmentOutputs.color=textureSampleLevel(textureSampler,textureSamplerSampler,vec3f(1.001,uv.y,uv.x),uniforms.lod);
@@ -40132,23 +41565,42 @@ fragmentOutputs.color=textureSampleLevel(textureSampler,textureSamplerSampler,ve
 #ifdef NEGATIVEZ
 fragmentOutputs.color=textureSampleLevel(textureSampler,textureSamplerSampler,vec3f(uv,-1.001),uniforms.lod);
 #endif
-if (uniforms.gamma==0) {fragmentOutputs.color=vec4f(pow(fragmentOutputs.color.rgb,vec3f(GammaEncodePowerApprox)),fragmentOutputs.color.a);}}
-`;
+if (uniforms.gamma==0) {fragmentOutputs.color=vec4f(pow(fragmentOutputs.color.rgb,vec3f(GammaEncodePowerApprox)),fragmentOutputs.color.a);} else if (uniforms.gamma==2) {fragmentOutputs.color=vec4f(toGammaSpaceExact(fragmentOutputs.color.rgb),fragmentOutputs.color.a);}}
+`, includes5;
 var init_lodCube_fragment2 = __esm(() => {
   init_shaderStore();
-  if (!ShaderStore.ShadersStoreWGSL[name11]) {
-    ShaderStore.ShadersStoreWGSL[name11] = shader11;
+  init_helperFunctions2();
+  if (!ShaderStore.ShadersStoreWGSL[name13]) {
+    ShaderStore.ShadersStoreWGSL[name13] = shader13;
+  }
+  includes5 = [helperFunctionsWGSL];
+  for (const inc of includes5) {
+    if (!ShaderStore.IncludesShadersStoreWGSL[inc.name]) {
+      ShaderStore.IncludesShadersStoreWGSL[inc.name] = inc.shader;
+    }
   }
 });
 
 // ../../node_modules/@babylonjs/core/ShadersWGSL/lod.fragment.js
-var name12 = "lodPixelShader", shader12 = `const GammaEncodePowerApprox=1.0/2.2;varying vUV: vec2f;var textureSampler: texture_2d<f32>;uniform lod: f32;uniform gamma: i32;@fragment
-fn main(input: FragmentInputs)->FragmentOutputs {let textureSize=textureDimensions(textureSampler);fragmentOutputs.color=textureLoad(textureSampler,vec2u(fragmentInputs.vUV*vec2f(textureSize)),u32(uniforms.lod));if (uniforms.gamma==0) {fragmentOutputs.color=vec4f(pow(fragmentOutputs.color.rgb,vec3f(GammaEncodePowerApprox)),fragmentOutputs.color.a);}}
-`;
+var name14 = "lodPixelShader", shader14 = `#ifndef USE_EXACT_SRGB_CONVERSIONS
+#define USE_EXACT_SRGB_CONVERSIONS
+#endif
+#include<helperFunctions>
+varying vUV: vec2f;var textureSampler: texture_2d<f32>;uniform lod: f32;uniform gamma: i32; 
+@fragment
+fn main(input: FragmentInputs)->FragmentOutputs {let textureSize=textureDimensions(textureSampler);fragmentOutputs.color=textureLoad(textureSampler,vec2u(fragmentInputs.vUV*vec2f(textureSize)),u32(uniforms.lod));if (uniforms.gamma==0) {fragmentOutputs.color=vec4f(pow(fragmentOutputs.color.rgb,vec3f(GammaEncodePowerApprox)),fragmentOutputs.color.a);} else if (uniforms.gamma==2) {fragmentOutputs.color=vec4f(toGammaSpaceExact(fragmentOutputs.color.rgb),fragmentOutputs.color.a);}}
+`, includes6;
 var init_lod_fragment2 = __esm(() => {
   init_shaderStore();
-  if (!ShaderStore.ShadersStoreWGSL[name12]) {
-    ShaderStore.ShadersStoreWGSL[name12] = shader12;
+  init_helperFunctions2();
+  if (!ShaderStore.ShadersStoreWGSL[name14]) {
+    ShaderStore.ShadersStoreWGSL[name14] = shader14;
+  }
+  includes6 = [helperFunctionsWGSL];
+  for (const inc of includes6) {
+    if (!ShaderStore.IncludesShadersStoreWGSL[inc.name]) {
+      ShaderStore.IncludesShadersStoreWGSL[inc.name] = inc.shader;
+    }
   }
 });
 
@@ -40234,8 +41686,10 @@ function ApplyPostProcess(postProcessName, internalTexture, scene, type, samplin
     });
   });
 }
-function IsCompressedTextureFormat(format) {
+function _IsCompressedTextureFormat(format) {
   switch (format) {
+    case 35840:
+    case 35842:
     case 36492:
     case 36493:
     case 36495:
@@ -40288,24 +41742,51 @@ function IsCompressedTextureFormat(format) {
       return false;
   }
 }
-async function WhenTextureReadyAsync(texture) {
+async function WhenTextureReadyAsync(texture, signal) {
+  signal?.throwIfAborted();
   if (texture.isReady()) {
     return;
   }
-  if (texture.loadingError) {
-    throw new Error(texture.errorObject?.message || `Texture ${texture.name} errored while loading.`);
+  const internalTexture = texture.getInternalTexture();
+  if (texture.loadingError || internalTexture?._loadError) {
+    throw new Error(texture.errorObject?.message || internalTexture?._loadError?.message || `Texture ${texture.name} errored while loading.`);
   }
-  const onLoadObservable = texture.onLoadObservable;
-  if (onLoadObservable) {
-    return await new Promise((res) => onLoadObservable.addOnce(() => res()));
+  const onLoadObservable = texture.onLoadObservable ?? texture._texture?.onLoadedObservable;
+  if (!onLoadObservable) {
+    throw new Error(`Cannot determine readiness of texture ${texture.name}.`);
   }
-  const onLoadedObservable = texture._texture?.onLoadedObservable;
-  if (onLoadedObservable) {
-    return await new Promise((res) => onLoadedObservable.addOnce(() => res()));
-  }
-  throw new Error(`Cannot determine readiness of texture ${texture.name}.`);
+  await new Promise((resolve, reject) => {
+    const cleanup = () => {
+      onLoadObservable.removeCallback(onLoad);
+      Texture.OnTextureLoadErrorObservable.remove(onError);
+      internalTexture?.onErrorObservable.remove(onInternalError ?? null);
+      signal?.removeEventListener("abort", onAbort);
+      texture.onDisposeObservable.remove(onDispose);
+    };
+    const fail = (error) => {
+      cleanup();
+      reject(error);
+    };
+    const onLoad = () => {
+      cleanup();
+      resolve();
+    };
+    const onAbort = () => fail(signal.reason);
+    const onError = Texture.OnTextureLoadErrorObservable.add((failedTexture) => {
+      if (failedTexture === texture) {
+        fail(new Error(texture.errorObject?.message || `Texture ${texture.name} errored while loading.`));
+      }
+    });
+    const onInternalError = internalTexture?.onErrorObservable.add((error) => fail(new Error(error.message || `Texture ${texture.name} errored while loading.`)));
+    const onDispose = texture.onDisposeObservable.add(() => fail(new Error(`Texture ${texture.name} was disposed while waiting for readiness.`)));
+    onLoadObservable.addOnce(onLoad);
+    signal?.addEventListener("abort", onAbort, { once: true });
+    if (signal?.aborted) {
+      onAbort();
+    }
+  });
 }
-async function ReadPixelsUsingRTT(texture, width, height, face, lod, slice = 0) {
+async function ReadPixelsUsingRTT(texture, width, height, face, lod, slice, applyGammaCorrection) {
   const scene = texture.getScene();
   const engine = scene.getEngine();
   const sourceInternalTexture = texture.getInternalTexture();
@@ -40352,23 +41833,42 @@ async function ReadPixelsUsingRTT(texture, width, height, face, lod, slice = 0) 
       shaderLanguage: engine.isWebGPU ? 1 : 0
     });
   }
-  await new Promise((resolve) => {
-    lodPostProcess.onEffectCreatedObservable.addOnce((e) => {
-      e.executeWhenCompiled(() => {
-        resolve(0);
+  let rtt;
+  try {
+    await new Promise((resolve, reject) => {
+      lodPostProcess.onEffectCreatedObservable.addOnce((effect) => {
+        const cleanup = () => {
+          effect.onCompileObservable.remove(onCompile);
+          effect.onErrorObservable.remove(onError);
+        };
+        const onCompile = effect.onCompileObservable.addOnce(() => {
+          cleanup();
+          resolve();
+        });
+        const onError = effect.onErrorObservable.addOnce(() => {
+          cleanup();
+          reject(new Error(effect.getCompilationError() || "Texture readback shader compilation failed."));
+        });
+        const compilationError = effect.getCompilationError();
+        if (compilationError) {
+          cleanup();
+          reject(new Error(compilationError));
+        } else if (effect.isReady()) {
+          cleanup();
+          resolve();
+        }
       });
     });
-  });
-  const rtt = new RenderTargetTexture("temp", { width, height }, scene, false);
-  lodPostProcess.onApply = function(effect) {
-    effect.setTexture("textureSampler", texture);
-    effect.setFloat("lod", lod);
-    effect.setInt("gamma", texture.gammaSpace ? 1 : 0);
-    if (is3DTexture) {
-      effect.setFloat("slice", slice);
-    }
-  };
-  try {
+    rtt = new RenderTargetTexture("temp", { width, height }, scene, false);
+    lodPostProcess.onApply = function(effect) {
+      effect.setTexture("textureSampler", texture);
+      effect.setFloat("lod", lod);
+      const hardwareSRGB = sourceInternalTexture?._useSRGBBuffer || MapSRGBToLinear(texture.textureFormat) !== null || texture.textureFormat === 35917;
+      effect.setInt("gamma", hardwareSRGB ? RestoreHardwareSRGB : !applyGammaCorrection || texture.gammaSpace ? PreserveChannels : DisplayGamma);
+      if (is3DTexture) {
+        effect.setFloat("slice", slice);
+      }
+    };
     if (rtt.renderTarget && sourceInternalTexture) {
       const samplingMode = sourceInternalTexture.samplingMode;
       if (lod !== 0) {
@@ -40386,22 +41886,22 @@ async function ReadPixelsUsingRTT(texture, width, height, face, lod, slice = 0) 
       throw Error("Render to texture failed.");
     }
   } finally {
-    rtt.dispose();
+    rtt?.dispose();
     lodPostProcess.dispose();
   }
 }
-async function GetTextureDataAsync(texture, width, height, face = 0, lod = 0, forceRTT = false, slice = 0) {
+async function GetTextureDataAsync(texture, width, height, face = 0, lod = 0, forceRTT = false, slice = 0, applyGammaCorrection = true) {
   await WhenTextureReadyAsync(texture);
   const internalTexture = texture.getInternalTexture();
   const is3DTexture = texture.is3D || !!internalTexture?.is3D;
   const { width: textureWidth, height: textureHeight } = texture.getSize();
   const targetWidth = width ?? textureWidth;
   const targetHeight = height ?? textureHeight;
-  if (forceRTT || is3DTexture || IsCompressedTextureFormat(texture.textureFormat) || targetWidth !== textureWidth || targetHeight !== textureHeight) {
+  if (forceRTT || is3DTexture || _IsCompressedTextureFormat(texture.textureFormat) || targetWidth !== textureWidth || targetHeight !== textureHeight) {
     if (texture.is2DArray) {
       throw new Error(`Reading pixels from 2D array textures with ${forceRTT ? "RTT" : "compression"} is not supported.`);
     }
-    return await ReadPixelsUsingRTT(texture, targetWidth, targetHeight, face, lod, slice);
+    return await ReadPixelsUsingRTT(texture, targetWidth, targetHeight, face, lod, slice, applyGammaCorrection);
   }
   let data = await texture.readPixels(face, lod);
   if (!data) {
@@ -40425,18 +41925,21 @@ async function GetTextureDataAsync(texture, width, height, face = 0, lod = 0, fo
       for (let pixel = 0, src = 0, dst = 0;pixel < pixelCount; pixel++, dst += 4) {
         const c0 = data[src++];
         if (componentCount === 1) {
-          normalizedData[dst] = c0;
-          normalizedData[dst + 1] = c0;
-          normalizedData[dst + 2] = c0;
-          normalizedData[dst + 3] = 255;
+          const alphaOnly = !applyGammaCorrection && texture.textureFormat === 0;
+          const redOnly = !applyGammaCorrection && (texture.textureFormat === 6 || texture.textureFormat === 8);
+          normalizedData[dst] = alphaOnly ? 0 : c0;
+          normalizedData[dst + 1] = alphaOnly || redOnly ? 0 : c0;
+          normalizedData[dst + 2] = alphaOnly || redOnly ? 0 : c0;
+          normalizedData[dst + 3] = alphaOnly ? c0 : 255;
           continue;
         }
         const c1 = data[src++];
         if (componentCount === 2) {
+          const luminanceAlpha = !applyGammaCorrection && texture.textureFormat === 2;
           normalizedData[dst] = c0;
-          normalizedData[dst + 1] = c1;
-          normalizedData[dst + 2] = 0;
-          normalizedData[dst + 3] = 255;
+          normalizedData[dst + 1] = luminanceAlpha ? c0 : c1;
+          normalizedData[dst + 2] = luminanceAlpha ? c0 : 0;
+          normalizedData[dst + 3] = luminanceAlpha ? c1 : 255;
           continue;
         }
         normalizedData[dst] = c0;
@@ -40449,7 +41952,7 @@ async function GetTextureDataAsync(texture, width, height, face = 0, lod = 0, fo
   }
   return data;
 }
-var TextureTools;
+var DisplayGamma = 0, PreserveChannels = 1, RestoreHardwareSRGB = 2, TextureTools;
 var init_textureTools = __esm(() => {
   init_texture_pure();
   init_renderTargetTexture_pure();
@@ -40469,7 +41972,7 @@ var exports_bonesDeclaration = {};
 __export(exports_bonesDeclaration, {
   bonesDeclarationWGSL: () => bonesDeclarationWGSL
 });
-var name13 = "bonesDeclaration", shader13 = `#if NUM_BONE_INFLUENCERS>0
+var name15 = "bonesDeclaration", shader15 = `#if NUM_BONE_INFLUENCERS>0
 #ifndef USE_VERTEX_PULLING
 attribute matricesIndices : vec4f;attribute matricesWeights : vec4f;
 #if NUM_BONE_INFLUENCERS>4
@@ -40495,14 +41998,14 @@ let textureWidth=i32(uniforms.boneTextureInfo.x);let y=offset/textureWidth;let x
 `, bonesDeclarationWGSL;
 var init_bonesDeclaration = __esm(() => {
   init_shaderStore();
-  if (!ShaderStore.IncludesShadersStoreWGSL[name13]) {
-    ShaderStore.IncludesShadersStoreWGSL[name13] = shader13;
+  if (!ShaderStore.IncludesShadersStoreWGSL[name15]) {
+    ShaderStore.IncludesShadersStoreWGSL[name15] = shader15;
   }
-  bonesDeclarationWGSL = { name: name13, shader: shader13 };
+  bonesDeclarationWGSL = { name: name15, shader: shader15 };
 });
 
 // ../../node_modules/@babylonjs/core/ShadersWGSL/ShadersInclude/bakedVertexAnimationDeclaration.js
-var name14 = "bakedVertexAnimationDeclaration", shader14 = `#ifdef BAKED_VERTEX_ANIMATION_TEXTURE
+var name16 = "bakedVertexAnimationDeclaration", shader16 = `#ifdef BAKED_VERTEX_ANIMATION_TEXTURE
 uniform bakedVertexAnimationTime: f32;uniform bakedVertexAnimationSettings: vec4<f32>;var bakedVertexAnimationTexture : texture_2d<f32>;
 #ifdef INSTANCES
 attribute bakedVertexAnimationSettingsInstanced : vec4<f32>;
@@ -40513,10 +42016,10 @@ fn readMatrixFromRawSamplerVAT(smp : texture_2d<f32>,index : f32,frame : f32)->m
 `, bakedVertexAnimationDeclarationWGSL;
 var init_bakedVertexAnimationDeclaration = __esm(() => {
   init_shaderStore();
-  if (!ShaderStore.IncludesShadersStoreWGSL[name14]) {
-    ShaderStore.IncludesShadersStoreWGSL[name14] = shader14;
+  if (!ShaderStore.IncludesShadersStoreWGSL[name16]) {
+    ShaderStore.IncludesShadersStoreWGSL[name16] = shader16;
   }
-  bakedVertexAnimationDeclarationWGSL = { name: name14, shader: shader14 };
+  bakedVertexAnimationDeclarationWGSL = { name: name16, shader: shader16 };
 });
 
 // ../../node_modules/@babylonjs/core/ShadersWGSL/ShadersInclude/clipPlaneVertexDeclaration.js
@@ -40524,7 +42027,7 @@ var exports_clipPlaneVertexDeclaration = {};
 __export(exports_clipPlaneVertexDeclaration, {
   clipPlaneVertexDeclarationWGSL: () => clipPlaneVertexDeclarationWGSL
 });
-var name15 = "clipPlaneVertexDeclaration", shader15 = `#ifdef CLIPPLANE
+var name17 = "clipPlaneVertexDeclaration", shader17 = `#ifdef CLIPPLANE
 uniform vClipPlane: vec4<f32>;varying fClipDistance: f32;
 #endif
 #ifdef CLIPPLANE2
@@ -40545,27 +42048,27 @@ uniform vClipPlane6: vec4<f32>;varying fClipDistance6: f32;
 `, clipPlaneVertexDeclarationWGSL;
 var init_clipPlaneVertexDeclaration = __esm(() => {
   init_shaderStore();
-  if (!ShaderStore.IncludesShadersStoreWGSL[name15]) {
-    ShaderStore.IncludesShadersStoreWGSL[name15] = shader15;
+  if (!ShaderStore.IncludesShadersStoreWGSL[name17]) {
+    ShaderStore.IncludesShadersStoreWGSL[name17] = shader17;
   }
-  clipPlaneVertexDeclarationWGSL = { name: name15, shader: shader15 };
+  clipPlaneVertexDeclarationWGSL = { name: name17, shader: shader17 };
 });
 
 // ../../node_modules/@babylonjs/core/ShadersWGSL/ShadersInclude/fogVertexDeclaration.js
-var name16 = "fogVertexDeclaration", shader16 = `#ifdef FOG
+var name18 = "fogVertexDeclaration", shader18 = `#ifdef FOG
 varying vFogDistance: vec3f;
 #endif
 `, fogVertexDeclarationWGSL;
 var init_fogVertexDeclaration = __esm(() => {
   init_shaderStore();
-  if (!ShaderStore.IncludesShadersStoreWGSL[name16]) {
-    ShaderStore.IncludesShadersStoreWGSL[name16] = shader16;
+  if (!ShaderStore.IncludesShadersStoreWGSL[name18]) {
+    ShaderStore.IncludesShadersStoreWGSL[name18] = shader18;
   }
-  fogVertexDeclarationWGSL = { name: name16, shader: shader16 };
+  fogVertexDeclarationWGSL = { name: name18, shader: shader18 };
 });
 
 // ../../node_modules/@babylonjs/core/ShadersWGSL/ShadersInclude/instancesDeclaration.js
-var name17 = "instancesDeclaration", shader17 = `#ifdef INSTANCES
+var name19 = "instancesDeclaration", shader19 = `#ifdef INSTANCES
 attribute world0 : vec4<f32>;attribute world1 : vec4<f32>;attribute world2 : vec4<f32>;attribute world3 : vec4<f32>;
 #ifdef INSTANCESCOLOR
 attribute instanceColor : vec4<f32>;
@@ -40590,14 +42093,14 @@ uniform previousWorld : mat4x4<f32>;
 `, instancesDeclarationWGSL;
 var init_instancesDeclaration = __esm(() => {
   init_shaderStore();
-  if (!ShaderStore.IncludesShadersStoreWGSL[name17]) {
-    ShaderStore.IncludesShadersStoreWGSL[name17] = shader17;
+  if (!ShaderStore.IncludesShadersStoreWGSL[name19]) {
+    ShaderStore.IncludesShadersStoreWGSL[name19] = shader19;
   }
-  instancesDeclarationWGSL = { name: name17, shader: shader17 };
+  instancesDeclarationWGSL = { name: name19, shader: shader19 };
 });
 
 // ../../node_modules/@babylonjs/core/ShadersWGSL/ShadersInclude/instancesVertex.js
-var name18 = "instancesVertex", shader18 = `#ifdef INSTANCES
+var name20 = "instancesVertex", shader20 = `#ifdef INSTANCES
 var finalWorld=mat4x4<f32>(vertexInputs.world0,vertexInputs.world1,vertexInputs.world2,vertexInputs.world3);
 #if defined(PREPASS_VELOCITY) || defined(VELOCITY) || defined(PREPASS_VELOCITY_LINEAR) || defined(VELOCITY_LINEAR)
 var finalPreviousWorld=mat4x4<f32>(
@@ -40627,10 +42130,10 @@ var finalPreviousWorld=uniforms.previousWorld;
 `, instancesVertexWGSL;
 var init_instancesVertex = __esm(() => {
   init_shaderStore();
-  if (!ShaderStore.IncludesShadersStoreWGSL[name18]) {
-    ShaderStore.IncludesShadersStoreWGSL[name18] = shader18;
+  if (!ShaderStore.IncludesShadersStoreWGSL[name20]) {
+    ShaderStore.IncludesShadersStoreWGSL[name20] = shader20;
   }
-  instancesVertexWGSL = { name: name18, shader: shader18 };
+  instancesVertexWGSL = { name: name20, shader: shader20 };
 });
 
 // ../../node_modules/@babylonjs/core/ShadersWGSL/ShadersInclude/bonesVertex.js
@@ -40638,7 +42141,7 @@ var exports_bonesVertex = {};
 __export(exports_bonesVertex, {
   bonesVertexWGSL: () => bonesVertexWGSL
 });
-var name19 = "bonesVertex", shader19 = `#ifndef BAKED_VERTEX_ANIMATION_TEXTURE
+var name21 = "bonesVertex", shader21 = `#ifndef BAKED_VERTEX_ANIMATION_TEXTURE
 #if NUM_BONE_INFLUENCERS>0
 var influence : mat4x4<f32>;
 #ifdef BONETEXTURE
@@ -40694,14 +42197,14 @@ finalWorld=finalWorld*influence;
 `, bonesVertexWGSL;
 var init_bonesVertex = __esm(() => {
   init_shaderStore();
-  if (!ShaderStore.IncludesShadersStoreWGSL[name19]) {
-    ShaderStore.IncludesShadersStoreWGSL[name19] = shader19;
+  if (!ShaderStore.IncludesShadersStoreWGSL[name21]) {
+    ShaderStore.IncludesShadersStoreWGSL[name21] = shader21;
   }
-  bonesVertexWGSL = { name: name19, shader: shader19 };
+  bonesVertexWGSL = { name: name21, shader: shader21 };
 });
 
 // ../../node_modules/@babylonjs/core/ShadersWGSL/ShadersInclude/bakedVertexAnimation.js
-var name20 = "bakedVertexAnimation", shader20 = `#ifdef BAKED_VERTEX_ANIMATION_TEXTURE
+var name22 = "bakedVertexAnimation", shader22 = `#ifdef BAKED_VERTEX_ANIMATION_TEXTURE
 {
 #ifdef INSTANCES
 let VATStartFrame: f32=vertexInputs.bakedVertexAnimationSettingsInstanced.x;let VATEndFrame: f32=vertexInputs.bakedVertexAnimationSettingsInstanced.y;let VATOffsetFrame: f32=vertexInputs.bakedVertexAnimationSettingsInstanced.z;let VATSpeed: f32=vertexInputs.bakedVertexAnimationSettingsInstanced.w;
@@ -40735,10 +42238,10 @@ finalWorld=finalWorld*VATInfluence;}
 `, bakedVertexAnimationWGSL;
 var init_bakedVertexAnimation = __esm(() => {
   init_shaderStore();
-  if (!ShaderStore.IncludesShadersStoreWGSL[name20]) {
-    ShaderStore.IncludesShadersStoreWGSL[name20] = shader20;
+  if (!ShaderStore.IncludesShadersStoreWGSL[name22]) {
+    ShaderStore.IncludesShadersStoreWGSL[name22] = shader22;
   }
-  bakedVertexAnimationWGSL = { name: name20, shader: shader20 };
+  bakedVertexAnimationWGSL = { name: name22, shader: shader22 };
 });
 
 // ../../node_modules/@babylonjs/core/ShadersWGSL/ShadersInclude/clipPlaneVertex.js
@@ -40746,7 +42249,7 @@ var exports_clipPlaneVertex = {};
 __export(exports_clipPlaneVertex, {
   clipPlaneVertexWGSL: () => clipPlaneVertexWGSL
 });
-var name21 = "clipPlaneVertex", shader21 = `#ifdef CLIPPLANE
+var name23 = "clipPlaneVertex", shader23 = `#ifdef CLIPPLANE
 vertexOutputs.fClipDistance=dot(worldPos,uniforms.vClipPlane);
 #endif
 #ifdef CLIPPLANE2
@@ -40767,14 +42270,14 @@ vertexOutputs.fClipDistance6=dot(worldPos,uniforms.vClipPlane6);
 `, clipPlaneVertexWGSL;
 var init_clipPlaneVertex = __esm(() => {
   init_shaderStore();
-  if (!ShaderStore.IncludesShadersStoreWGSL[name21]) {
-    ShaderStore.IncludesShadersStoreWGSL[name21] = shader21;
+  if (!ShaderStore.IncludesShadersStoreWGSL[name23]) {
+    ShaderStore.IncludesShadersStoreWGSL[name23] = shader23;
   }
-  clipPlaneVertexWGSL = { name: name21, shader: shader21 };
+  clipPlaneVertexWGSL = { name: name23, shader: shader23 };
 });
 
 // ../../node_modules/@babylonjs/core/ShadersWGSL/ShadersInclude/fogVertex.js
-var name22 = "fogVertex", shader22 = `#ifdef FOG
+var name24 = "fogVertex", shader24 = `#ifdef FOG
 #ifdef SCENE_UBO
 vertexOutputs.vFogDistance=(scene.view*worldPos).xyz;
 #else
@@ -40784,14 +42287,14 @@ vertexOutputs.vFogDistance=(uniforms.view*worldPos).xyz;
 `, fogVertexWGSL;
 var init_fogVertex = __esm(() => {
   init_shaderStore();
-  if (!ShaderStore.IncludesShadersStoreWGSL[name22]) {
-    ShaderStore.IncludesShadersStoreWGSL[name22] = shader22;
+  if (!ShaderStore.IncludesShadersStoreWGSL[name24]) {
+    ShaderStore.IncludesShadersStoreWGSL[name24] = shader24;
   }
-  fogVertexWGSL = { name: name22, shader: shader22 };
+  fogVertexWGSL = { name: name24, shader: shader24 };
 });
 
 // ../../node_modules/@babylonjs/core/ShadersWGSL/ShadersInclude/vertexColorMixing.js
-var name23 = "vertexColorMixing", shader23 = `#if defined(VERTEXCOLOR) || defined(INSTANCESCOLOR) && defined(INSTANCES)
+var name25 = "vertexColorMixing", shader25 = `#if defined(VERTEXCOLOR) || defined(INSTANCESCOLOR) && defined(INSTANCES)
 vertexOutputs.vColor=vec4f(1.0);
 #ifdef VERTEXCOLOR
 #ifdef VERTEXALPHA
@@ -40807,10 +42310,10 @@ vertexOutputs.vColor*=vertexInputs.instanceColor;
 `, vertexColorMixingWGSL;
 var init_vertexColorMixing = __esm(() => {
   init_shaderStore();
-  if (!ShaderStore.IncludesShadersStoreWGSL[name23]) {
-    ShaderStore.IncludesShadersStoreWGSL[name23] = shader23;
+  if (!ShaderStore.IncludesShadersStoreWGSL[name25]) {
+    ShaderStore.IncludesShadersStoreWGSL[name25] = shader25;
   }
-  vertexColorMixingWGSL = { name: name23, shader: shader23 };
+  vertexColorMixingWGSL = { name: name25, shader: shader25 };
 });
 
 // ../../node_modules/@babylonjs/core/ShadersWGSL/color.vertex.js
@@ -40818,7 +42321,7 @@ var exports_color_vertex = {};
 __export(exports_color_vertex, {
   colorVertexShaderWGSL: () => colorVertexShaderWGSL
 });
-var name24 = "colorVertexShader", shader24 = `attribute position: vec3f;
+var name26 = "colorVertexShader", shader26 = `attribute position: vec3f;
 #ifdef VERTEXCOLOR
 attribute color: vec4f;
 #endif
@@ -40849,7 +42352,7 @@ var worldPos: vec4f=finalWorld* vec4f(vertexInputs.position,1.0);vertexOutputs.p
 #include<fogVertex>
 #include<vertexColorMixing>
 #define CUSTOM_VERTEX_MAIN_END
-}`, includes, colorVertexShaderWGSL;
+}`, includes7, colorVertexShaderWGSL;
 var init_color_vertex = __esm(() => {
   init_shaderStore();
   init_bonesDeclaration();
@@ -40863,16 +42366,16 @@ var init_color_vertex = __esm(() => {
   init_clipPlaneVertex();
   init_fogVertex();
   init_vertexColorMixing();
-  if (!ShaderStore.ShadersStoreWGSL[name24]) {
-    ShaderStore.ShadersStoreWGSL[name24] = shader24;
+  if (!ShaderStore.ShadersStoreWGSL[name26]) {
+    ShaderStore.ShadersStoreWGSL[name26] = shader26;
   }
-  includes = [bonesDeclarationWGSL, bakedVertexAnimationDeclarationWGSL, clipPlaneVertexDeclarationWGSL, fogVertexDeclarationWGSL, instancesDeclarationWGSL, instancesVertexWGSL, bonesVertexWGSL, bakedVertexAnimationWGSL, clipPlaneVertexWGSL, fogVertexWGSL, vertexColorMixingWGSL];
-  for (const inc of includes) {
+  includes7 = [bonesDeclarationWGSL, bakedVertexAnimationDeclarationWGSL, clipPlaneVertexDeclarationWGSL, fogVertexDeclarationWGSL, instancesDeclarationWGSL, instancesVertexWGSL, bonesVertexWGSL, bakedVertexAnimationWGSL, clipPlaneVertexWGSL, fogVertexWGSL, vertexColorMixingWGSL];
+  for (const inc of includes7) {
     if (!ShaderStore.IncludesShadersStoreWGSL[inc.name]) {
       ShaderStore.IncludesShadersStoreWGSL[inc.name] = inc.shader;
     }
   }
-  colorVertexShaderWGSL = { name: name24, shader: shader24 };
+  colorVertexShaderWGSL = { name: name26, shader: shader26 };
 });
 
 // ../../node_modules/@babylonjs/core/ShadersWGSL/ShadersInclude/clipPlaneFragmentDeclaration.js
@@ -40880,7 +42383,7 @@ var exports_clipPlaneFragmentDeclaration = {};
 __export(exports_clipPlaneFragmentDeclaration, {
   clipPlaneFragmentDeclarationWGSL: () => clipPlaneFragmentDeclarationWGSL
 });
-var name25 = "clipPlaneFragmentDeclaration", shader25 = `#ifdef CLIPPLANE
+var name27 = "clipPlaneFragmentDeclaration", shader27 = `#ifdef CLIPPLANE
 varying fClipDistance: f32;
 #endif
 #ifdef CLIPPLANE2
@@ -40901,10 +42404,10 @@ varying fClipDistance6: f32;
 `, clipPlaneFragmentDeclarationWGSL;
 var init_clipPlaneFragmentDeclaration = __esm(() => {
   init_shaderStore();
-  if (!ShaderStore.IncludesShadersStoreWGSL[name25]) {
-    ShaderStore.IncludesShadersStoreWGSL[name25] = shader25;
+  if (!ShaderStore.IncludesShadersStoreWGSL[name27]) {
+    ShaderStore.IncludesShadersStoreWGSL[name27] = shader27;
   }
-  clipPlaneFragmentDeclarationWGSL = { name: name25, shader: shader25 };
+  clipPlaneFragmentDeclarationWGSL = { name: name27, shader: shader27 };
 });
 
 // ../../node_modules/@babylonjs/core/ShadersWGSL/ShadersInclude/fogFragmentDeclaration.js
@@ -40912,7 +42415,7 @@ var exports_fogFragmentDeclaration = {};
 __export(exports_fogFragmentDeclaration, {
   fogFragmentDeclarationWGSL: () => fogFragmentDeclarationWGSL
 });
-var name26 = "fogFragmentDeclaration", shader26 = `#ifdef FOG
+var name28 = "fogFragmentDeclaration", shader28 = `#ifdef FOG
 #define FOGMODE_NONE 0.
 #define FOGMODE_EXP 1.
 #define FOGMODE_EXP2 2.
@@ -40929,10 +42432,10 @@ return clamp(fogCoeff,0.0,1.0);}
 `, fogFragmentDeclarationWGSL;
 var init_fogFragmentDeclaration = __esm(() => {
   init_shaderStore();
-  if (!ShaderStore.IncludesShadersStoreWGSL[name26]) {
-    ShaderStore.IncludesShadersStoreWGSL[name26] = shader26;
+  if (!ShaderStore.IncludesShadersStoreWGSL[name28]) {
+    ShaderStore.IncludesShadersStoreWGSL[name28] = shader28;
   }
-  fogFragmentDeclarationWGSL = { name: name26, shader: shader26 };
+  fogFragmentDeclarationWGSL = { name: name28, shader: shader28 };
 });
 
 // ../../node_modules/@babylonjs/core/ShadersWGSL/ShadersInclude/clipPlaneFragment.js
@@ -40940,7 +42443,7 @@ var exports_clipPlaneFragment = {};
 __export(exports_clipPlaneFragment, {
   clipPlaneFragmentWGSL: () => clipPlaneFragmentWGSL
 });
-var name27 = "clipPlaneFragment", shader27 = `#if defined(CLIPPLANE) || defined(CLIPPLANE2) || defined(CLIPPLANE3) || defined(CLIPPLANE4) || defined(CLIPPLANE5) || defined(CLIPPLANE6)
+var name29 = "clipPlaneFragment", shader29 = `#if defined(CLIPPLANE) || defined(CLIPPLANE2) || defined(CLIPPLANE3) || defined(CLIPPLANE4) || defined(CLIPPLANE5) || defined(CLIPPLANE6)
 if (false) {}
 #endif
 #ifdef CLIPPLANE
@@ -40970,14 +42473,14 @@ else if (fragmentInputs.fClipDistance6>0.0)
 `, clipPlaneFragmentWGSL;
 var init_clipPlaneFragment = __esm(() => {
   init_shaderStore();
-  if (!ShaderStore.IncludesShadersStoreWGSL[name27]) {
-    ShaderStore.IncludesShadersStoreWGSL[name27] = shader27;
+  if (!ShaderStore.IncludesShadersStoreWGSL[name29]) {
+    ShaderStore.IncludesShadersStoreWGSL[name29] = shader29;
   }
-  clipPlaneFragmentWGSL = { name: name27, shader: shader27 };
+  clipPlaneFragmentWGSL = { name: name29, shader: shader29 };
 });
 
 // ../../node_modules/@babylonjs/core/ShadersWGSL/ShadersInclude/fogFragment.js
-var name28 = "fogFragment", shader28 = `#ifdef FOG
+var name30 = "fogFragment", shader30 = `#ifdef FOG
 var fog: f32=CalcFogFactor();
 #ifdef PBR
 fog=toLinearSpace(fog);
@@ -40987,10 +42490,10 @@ color= vec4f(mix(uniforms.vFogColor,color.rgb,fog),color.a);
 `, fogFragmentWGSL;
 var init_fogFragment = __esm(() => {
   init_shaderStore();
-  if (!ShaderStore.IncludesShadersStoreWGSL[name28]) {
-    ShaderStore.IncludesShadersStoreWGSL[name28] = shader28;
+  if (!ShaderStore.IncludesShadersStoreWGSL[name30]) {
+    ShaderStore.IncludesShadersStoreWGSL[name30] = shader30;
   }
-  fogFragmentWGSL = { name: name28, shader: shader28 };
+  fogFragmentWGSL = { name: name30, shader: shader30 };
 });
 
 // ../../node_modules/@babylonjs/core/ShadersWGSL/color.fragment.js
@@ -40998,7 +42501,7 @@ var exports_color_fragment = {};
 __export(exports_color_fragment, {
   colorPixelShaderWGSL: () => colorPixelShaderWGSL
 });
-var name29 = "colorPixelShader", shader29 = `#if defined(VERTEXCOLOR) || defined(INSTANCESCOLOR) && defined(INSTANCES)
+var name31 = "colorPixelShader", shader31 = `#if defined(VERTEXCOLOR) || defined(INSTANCESCOLOR) && defined(INSTANCES)
 #define VERTEXCOLOR
 varying vColor: vec4f;
 #else
@@ -41018,23 +42521,23 @@ fragmentOutputs.color=uniforms.color;
 #endif
 #include<fogFragment>(color,fragmentOutputs.color)
 #define CUSTOM_FRAGMENT_MAIN_END
-}`, includes2, colorPixelShaderWGSL;
+}`, includes8, colorPixelShaderWGSL;
 var init_color_fragment = __esm(() => {
   init_shaderStore();
   init_clipPlaneFragmentDeclaration();
   init_fogFragmentDeclaration();
   init_clipPlaneFragment();
   init_fogFragment();
-  if (!ShaderStore.ShadersStoreWGSL[name29]) {
-    ShaderStore.ShadersStoreWGSL[name29] = shader29;
+  if (!ShaderStore.ShadersStoreWGSL[name31]) {
+    ShaderStore.ShadersStoreWGSL[name31] = shader31;
   }
-  includes2 = [clipPlaneFragmentDeclarationWGSL, fogFragmentDeclarationWGSL, clipPlaneFragmentWGSL, fogFragmentWGSL];
-  for (const inc of includes2) {
+  includes8 = [clipPlaneFragmentDeclarationWGSL, fogFragmentDeclarationWGSL, clipPlaneFragmentWGSL, fogFragmentWGSL];
+  for (const inc of includes8) {
     if (!ShaderStore.IncludesShadersStoreWGSL[inc.name]) {
       ShaderStore.IncludesShadersStoreWGSL[inc.name] = inc.shader;
     }
   }
-  colorPixelShaderWGSL = { name: name29, shader: shader29 };
+  colorPixelShaderWGSL = { name: name31, shader: shader31 };
 });
 
 // ../../node_modules/@babylonjs/core/Shaders/ShadersInclude/bonesDeclaration.js
@@ -41042,7 +42545,7 @@ var exports_bonesDeclaration2 = {};
 __export(exports_bonesDeclaration2, {
   bonesDeclaration: () => bonesDeclaration
 });
-var name30 = "bonesDeclaration", shader30 = `#if NUM_BONE_INFLUENCERS>0
+var name32 = "bonesDeclaration", shader32 = `#if NUM_BONE_INFLUENCERS>0
 attribute vec4 matricesIndices;attribute vec4 matricesWeights;
 #if NUM_BONE_INFLUENCERS>4
 attribute vec4 matricesIndicesExtra;attribute vec4 matricesWeightsExtra;
@@ -41074,14 +42577,14 @@ return mat4(m0,m1,m2,m3);
 `, bonesDeclaration;
 var init_bonesDeclaration2 = __esm(() => {
   init_shaderStore();
-  if (!ShaderStore.IncludesShadersStore[name30]) {
-    ShaderStore.IncludesShadersStore[name30] = shader30;
+  if (!ShaderStore.IncludesShadersStore[name32]) {
+    ShaderStore.IncludesShadersStore[name32] = shader32;
   }
-  bonesDeclaration = { name: name30, shader: shader30 };
+  bonesDeclaration = { name: name32, shader: shader32 };
 });
 
 // ../../node_modules/@babylonjs/core/Shaders/ShadersInclude/bakedVertexAnimationDeclaration.js
-var name31 = "bakedVertexAnimationDeclaration", shader31 = `#ifdef BAKED_VERTEX_ANIMATION_TEXTURE
+var name33 = "bakedVertexAnimationDeclaration", shader33 = `#ifdef BAKED_VERTEX_ANIMATION_TEXTURE
 uniform float bakedVertexAnimationTime;
 #if !defined(WEBGL2) && !defined(WEBGPU)
 uniform vec2 bakedVertexAnimationTextureSizeInverted;
@@ -41103,10 +42606,10 @@ float offset=index*4.0;float frameUV=(frame+0.5)*bakedVertexAnimationTextureSize
 `, bakedVertexAnimationDeclaration;
 var init_bakedVertexAnimationDeclaration2 = __esm(() => {
   init_shaderStore();
-  if (!ShaderStore.IncludesShadersStore[name31]) {
-    ShaderStore.IncludesShadersStore[name31] = shader31;
+  if (!ShaderStore.IncludesShadersStore[name33]) {
+    ShaderStore.IncludesShadersStore[name33] = shader33;
   }
-  bakedVertexAnimationDeclaration = { name: name31, shader: shader31 };
+  bakedVertexAnimationDeclaration = { name: name33, shader: shader33 };
 });
 
 // ../../node_modules/@babylonjs/core/Shaders/ShadersInclude/clipPlaneVertexDeclaration.js
@@ -41114,7 +42617,7 @@ var exports_clipPlaneVertexDeclaration2 = {};
 __export(exports_clipPlaneVertexDeclaration2, {
   clipPlaneVertexDeclaration: () => clipPlaneVertexDeclaration
 });
-var name32 = "clipPlaneVertexDeclaration", shader32 = `#ifdef CLIPPLANE
+var name34 = "clipPlaneVertexDeclaration", shader34 = `#ifdef CLIPPLANE
 uniform vec4 vClipPlane;varying float fClipDistance;
 #endif
 #ifdef CLIPPLANE2
@@ -41135,27 +42638,27 @@ uniform vec4 vClipPlane6;varying float fClipDistance6;
 `, clipPlaneVertexDeclaration;
 var init_clipPlaneVertexDeclaration2 = __esm(() => {
   init_shaderStore();
-  if (!ShaderStore.IncludesShadersStore[name32]) {
-    ShaderStore.IncludesShadersStore[name32] = shader32;
+  if (!ShaderStore.IncludesShadersStore[name34]) {
+    ShaderStore.IncludesShadersStore[name34] = shader34;
   }
-  clipPlaneVertexDeclaration = { name: name32, shader: shader32 };
+  clipPlaneVertexDeclaration = { name: name34, shader: shader34 };
 });
 
 // ../../node_modules/@babylonjs/core/Shaders/ShadersInclude/fogVertexDeclaration.js
-var name33 = "fogVertexDeclaration", shader33 = `#ifdef FOG
+var name35 = "fogVertexDeclaration", shader35 = `#ifdef FOG
 varying vec3 vFogDistance;
 #endif
 `, fogVertexDeclaration;
 var init_fogVertexDeclaration2 = __esm(() => {
   init_shaderStore();
-  if (!ShaderStore.IncludesShadersStore[name33]) {
-    ShaderStore.IncludesShadersStore[name33] = shader33;
+  if (!ShaderStore.IncludesShadersStore[name35]) {
+    ShaderStore.IncludesShadersStore[name35] = shader35;
   }
-  fogVertexDeclaration = { name: name33, shader: shader33 };
+  fogVertexDeclaration = { name: name35, shader: shader35 };
 });
 
 // ../../node_modules/@babylonjs/core/Shaders/ShadersInclude/instancesDeclaration.js
-var name34 = "instancesDeclaration", shader34 = `#ifdef INSTANCES
+var name36 = "instancesDeclaration", shader36 = `#ifdef INSTANCES
 attribute vec4 world0;attribute vec4 world1;attribute vec4 world2;attribute vec4 world3;
 #ifdef INSTANCESCOLOR
 attribute vec4 instanceColor;
@@ -41180,14 +42683,14 @@ uniform mat4 previousWorld;
 `, instancesDeclaration;
 var init_instancesDeclaration2 = __esm(() => {
   init_shaderStore();
-  if (!ShaderStore.IncludesShadersStore[name34]) {
-    ShaderStore.IncludesShadersStore[name34] = shader34;
+  if (!ShaderStore.IncludesShadersStore[name36]) {
+    ShaderStore.IncludesShadersStore[name36] = shader36;
   }
-  instancesDeclaration = { name: name34, shader: shader34 };
+  instancesDeclaration = { name: name36, shader: shader36 };
 });
 
 // ../../node_modules/@babylonjs/core/Shaders/ShadersInclude/instancesVertex.js
-var name35 = "instancesVertex", shader35 = `#ifdef INSTANCES
+var name37 = "instancesVertex", shader37 = `#ifdef INSTANCES
 mat4 finalWorld=mat4(world0,world1,world2,world3);
 #if defined(PREPASS_VELOCITY) || defined(VELOCITY) || defined(PREPASS_VELOCITY_LINEAR) || defined(VELOCITY_LINEAR)
 mat4 finalPreviousWorld=mat4(previousWorld0,previousWorld1,
@@ -41208,10 +42711,10 @@ mat4 finalPreviousWorld=previousWorld;
 `, instancesVertex;
 var init_instancesVertex2 = __esm(() => {
   init_shaderStore();
-  if (!ShaderStore.IncludesShadersStore[name35]) {
-    ShaderStore.IncludesShadersStore[name35] = shader35;
+  if (!ShaderStore.IncludesShadersStore[name37]) {
+    ShaderStore.IncludesShadersStore[name37] = shader37;
   }
-  instancesVertex = { name: name35, shader: shader35 };
+  instancesVertex = { name: name37, shader: shader37 };
 });
 
 // ../../node_modules/@babylonjs/core/Shaders/ShadersInclude/bonesVertex.js
@@ -41219,7 +42722,7 @@ var exports_bonesVertex2 = {};
 __export(exports_bonesVertex2, {
   bonesVertex: () => bonesVertex
 });
-var name36 = "bonesVertex", shader36 = `#ifndef BAKED_VERTEX_ANIMATION_TEXTURE
+var name38 = "bonesVertex", shader38 = `#ifndef BAKED_VERTEX_ANIMATION_TEXTURE
 #if NUM_BONE_INFLUENCERS>0
 mat4 influence;
 #ifdef BONETEXTURE
@@ -41275,14 +42778,14 @@ finalWorld=finalWorld*influence;
 `, bonesVertex;
 var init_bonesVertex2 = __esm(() => {
   init_shaderStore();
-  if (!ShaderStore.IncludesShadersStore[name36]) {
-    ShaderStore.IncludesShadersStore[name36] = shader36;
+  if (!ShaderStore.IncludesShadersStore[name38]) {
+    ShaderStore.IncludesShadersStore[name38] = shader38;
   }
-  bonesVertex = { name: name36, shader: shader36 };
+  bonesVertex = { name: name38, shader: shader38 };
 });
 
 // ../../node_modules/@babylonjs/core/Shaders/ShadersInclude/bakedVertexAnimation.js
-var name37 = "bakedVertexAnimation", shader37 = `#ifdef BAKED_VERTEX_ANIMATION_TEXTURE
+var name39 = "bakedVertexAnimation", shader39 = `#ifdef BAKED_VERTEX_ANIMATION_TEXTURE
 {
 #ifdef INSTANCES
 #define BVASNAME bakedVertexAnimationSettingsInstanced
@@ -41316,10 +42819,10 @@ finalWorld=finalWorld*VATInfluence;}
 `, bakedVertexAnimation;
 var init_bakedVertexAnimation2 = __esm(() => {
   init_shaderStore();
-  if (!ShaderStore.IncludesShadersStore[name37]) {
-    ShaderStore.IncludesShadersStore[name37] = shader37;
+  if (!ShaderStore.IncludesShadersStore[name39]) {
+    ShaderStore.IncludesShadersStore[name39] = shader39;
   }
-  bakedVertexAnimation = { name: name37, shader: shader37 };
+  bakedVertexAnimation = { name: name39, shader: shader39 };
 });
 
 // ../../node_modules/@babylonjs/core/Shaders/ShadersInclude/clipPlaneVertex.js
@@ -41327,7 +42830,7 @@ var exports_clipPlaneVertex2 = {};
 __export(exports_clipPlaneVertex2, {
   clipPlaneVertex: () => clipPlaneVertex
 });
-var name38 = "clipPlaneVertex", shader38 = `#ifdef CLIPPLANE
+var name40 = "clipPlaneVertex", shader40 = `#ifdef CLIPPLANE
 fClipDistance=dot(worldPos,vClipPlane);
 #endif
 #ifdef CLIPPLANE2
@@ -41348,27 +42851,27 @@ fClipDistance6=dot(worldPos,vClipPlane6);
 `, clipPlaneVertex;
 var init_clipPlaneVertex2 = __esm(() => {
   init_shaderStore();
-  if (!ShaderStore.IncludesShadersStore[name38]) {
-    ShaderStore.IncludesShadersStore[name38] = shader38;
+  if (!ShaderStore.IncludesShadersStore[name40]) {
+    ShaderStore.IncludesShadersStore[name40] = shader40;
   }
-  clipPlaneVertex = { name: name38, shader: shader38 };
+  clipPlaneVertex = { name: name40, shader: shader40 };
 });
 
 // ../../node_modules/@babylonjs/core/Shaders/ShadersInclude/fogVertex.js
-var name39 = "fogVertex", shader39 = `#ifdef FOG
+var name41 = "fogVertex", shader41 = `#ifdef FOG
 vFogDistance=(view*worldPos).xyz;
 #endif
 `, fogVertex;
 var init_fogVertex2 = __esm(() => {
   init_shaderStore();
-  if (!ShaderStore.IncludesShadersStore[name39]) {
-    ShaderStore.IncludesShadersStore[name39] = shader39;
+  if (!ShaderStore.IncludesShadersStore[name41]) {
+    ShaderStore.IncludesShadersStore[name41] = shader41;
   }
-  fogVertex = { name: name39, shader: shader39 };
+  fogVertex = { name: name41, shader: shader41 };
 });
 
 // ../../node_modules/@babylonjs/core/Shaders/ShadersInclude/vertexColorMixing.js
-var name40 = "vertexColorMixing", shader40 = `#if defined(VERTEXCOLOR) || defined(INSTANCESCOLOR) && defined(INSTANCES)
+var name42 = "vertexColorMixing", shader42 = `#if defined(VERTEXCOLOR) || defined(INSTANCESCOLOR) && defined(INSTANCES)
 vColor=vec4(1.0);
 #ifdef VERTEXCOLOR
 #ifdef VERTEXALPHA
@@ -41384,10 +42887,10 @@ vColor*=instanceColor;
 `, vertexColorMixing;
 var init_vertexColorMixing2 = __esm(() => {
   init_shaderStore();
-  if (!ShaderStore.IncludesShadersStore[name40]) {
-    ShaderStore.IncludesShadersStore[name40] = shader40;
+  if (!ShaderStore.IncludesShadersStore[name42]) {
+    ShaderStore.IncludesShadersStore[name42] = shader42;
   }
-  vertexColorMixing = { name: name40, shader: shader40 };
+  vertexColorMixing = { name: name42, shader: shader42 };
 });
 
 // ../../node_modules/@babylonjs/core/Shaders/color.vertex.js
@@ -41395,7 +42898,7 @@ var exports_color_vertex2 = {};
 __export(exports_color_vertex2, {
   colorVertexShader: () => colorVertexShader
 });
-var name41 = "colorVertexShader", shader41 = `attribute vec3 position;
+var name43 = "colorVertexShader", shader43 = `attribute vec3 position;
 #ifdef VERTEXCOLOR
 attribute vec4 color;
 #endif
@@ -41433,7 +42936,7 @@ gl_Position=viewProjection*worldPos;
 #include<fogVertex>
 #include<vertexColorMixing>
 #define CUSTOM_VERTEX_MAIN_END
-}`, includes3, colorVertexShader;
+}`, includes9, colorVertexShader;
 var init_color_vertex2 = __esm(() => {
   init_shaderStore();
   init_bonesDeclaration2();
@@ -41447,16 +42950,16 @@ var init_color_vertex2 = __esm(() => {
   init_clipPlaneVertex2();
   init_fogVertex2();
   init_vertexColorMixing2();
-  if (!ShaderStore.ShadersStore[name41]) {
-    ShaderStore.ShadersStore[name41] = shader41;
+  if (!ShaderStore.ShadersStore[name43]) {
+    ShaderStore.ShadersStore[name43] = shader43;
   }
-  includes3 = [bonesDeclaration, bakedVertexAnimationDeclaration, clipPlaneVertexDeclaration, fogVertexDeclaration, instancesDeclaration, instancesVertex, bonesVertex, bakedVertexAnimation, clipPlaneVertex, fogVertex, vertexColorMixing];
-  for (const inc of includes3) {
+  includes9 = [bonesDeclaration, bakedVertexAnimationDeclaration, clipPlaneVertexDeclaration, fogVertexDeclaration, instancesDeclaration, instancesVertex, bonesVertex, bakedVertexAnimation, clipPlaneVertex, fogVertex, vertexColorMixing];
+  for (const inc of includes9) {
     if (!ShaderStore.IncludesShadersStore[inc.name]) {
       ShaderStore.IncludesShadersStore[inc.name] = inc.shader;
     }
   }
-  colorVertexShader = { name: name41, shader: shader41 };
+  colorVertexShader = { name: name43, shader: shader43 };
 });
 
 // ../../node_modules/@babylonjs/core/Shaders/ShadersInclude/clipPlaneFragmentDeclaration.js
@@ -41464,7 +42967,7 @@ var exports_clipPlaneFragmentDeclaration2 = {};
 __export(exports_clipPlaneFragmentDeclaration2, {
   clipPlaneFragmentDeclaration: () => clipPlaneFragmentDeclaration
 });
-var name42 = "clipPlaneFragmentDeclaration", shader42 = `#ifdef CLIPPLANE
+var name44 = "clipPlaneFragmentDeclaration", shader44 = `#ifdef CLIPPLANE
 varying float fClipDistance;
 #endif
 #ifdef CLIPPLANE2
@@ -41485,10 +42988,10 @@ varying float fClipDistance6;
 `, clipPlaneFragmentDeclaration;
 var init_clipPlaneFragmentDeclaration2 = __esm(() => {
   init_shaderStore();
-  if (!ShaderStore.IncludesShadersStore[name42]) {
-    ShaderStore.IncludesShadersStore[name42] = shader42;
+  if (!ShaderStore.IncludesShadersStore[name44]) {
+    ShaderStore.IncludesShadersStore[name44] = shader44;
   }
-  clipPlaneFragmentDeclaration = { name: name42, shader: shader42 };
+  clipPlaneFragmentDeclaration = { name: name44, shader: shader44 };
 });
 
 // ../../node_modules/@babylonjs/core/Shaders/ShadersInclude/fogFragmentDeclaration.js
@@ -41496,7 +42999,7 @@ var exports_fogFragmentDeclaration2 = {};
 __export(exports_fogFragmentDeclaration2, {
   fogFragmentDeclaration: () => fogFragmentDeclaration
 });
-var name43 = "fogFragmentDeclaration", shader43 = `#ifdef FOG
+var name45 = "fogFragmentDeclaration", shader45 = `#ifdef FOG
 #define FOGMODE_NONE 0.
 #define FOGMODE_EXP 1.
 #define FOGMODE_EXP2 2.
@@ -41514,10 +43017,10 @@ return clamp(fogCoeff,0.0,1.0);}
 `, fogFragmentDeclaration;
 var init_fogFragmentDeclaration2 = __esm(() => {
   init_shaderStore();
-  if (!ShaderStore.IncludesShadersStore[name43]) {
-    ShaderStore.IncludesShadersStore[name43] = shader43;
+  if (!ShaderStore.IncludesShadersStore[name45]) {
+    ShaderStore.IncludesShadersStore[name45] = shader45;
   }
-  fogFragmentDeclaration = { name: name43, shader: shader43 };
+  fogFragmentDeclaration = { name: name45, shader: shader45 };
 });
 
 // ../../node_modules/@babylonjs/core/Shaders/ShadersInclude/clipPlaneFragment.js
@@ -41525,7 +43028,7 @@ var exports_clipPlaneFragment2 = {};
 __export(exports_clipPlaneFragment2, {
   clipPlaneFragment: () => clipPlaneFragment
 });
-var name44 = "clipPlaneFragment", shader44 = `#if defined(CLIPPLANE) || defined(CLIPPLANE2) || defined(CLIPPLANE3) || defined(CLIPPLANE4) || defined(CLIPPLANE5) || defined(CLIPPLANE6)
+var name46 = "clipPlaneFragment", shader46 = `#if defined(CLIPPLANE) || defined(CLIPPLANE2) || defined(CLIPPLANE3) || defined(CLIPPLANE4) || defined(CLIPPLANE5) || defined(CLIPPLANE6)
 if (false) {}
 #endif
 #ifdef CLIPPLANE
@@ -41555,14 +43058,14 @@ else if (fClipDistance6>0.0)
 `, clipPlaneFragment;
 var init_clipPlaneFragment2 = __esm(() => {
   init_shaderStore();
-  if (!ShaderStore.IncludesShadersStore[name44]) {
-    ShaderStore.IncludesShadersStore[name44] = shader44;
+  if (!ShaderStore.IncludesShadersStore[name46]) {
+    ShaderStore.IncludesShadersStore[name46] = shader46;
   }
-  clipPlaneFragment = { name: name44, shader: shader44 };
+  clipPlaneFragment = { name: name46, shader: shader46 };
 });
 
 // ../../node_modules/@babylonjs/core/Shaders/ShadersInclude/fogFragment.js
-var name45 = "fogFragment", shader45 = `#ifdef FOG
+var name47 = "fogFragment", shader47 = `#ifdef FOG
 float fog=CalcFogFactor();
 #ifdef PBR
 fog=toLinearSpace(fog);
@@ -41572,10 +43075,10 @@ color.rgb=mix(vFogColor,color.rgb,fog);
 `, fogFragment;
 var init_fogFragment2 = __esm(() => {
   init_shaderStore();
-  if (!ShaderStore.IncludesShadersStore[name45]) {
-    ShaderStore.IncludesShadersStore[name45] = shader45;
+  if (!ShaderStore.IncludesShadersStore[name47]) {
+    ShaderStore.IncludesShadersStore[name47] = shader47;
   }
-  fogFragment = { name: name45, shader: shader45 };
+  fogFragment = { name: name47, shader: shader47 };
 });
 
 // ../../node_modules/@babylonjs/core/Shaders/color.fragment.js
@@ -41583,7 +43086,7 @@ var exports_color_fragment2 = {};
 __export(exports_color_fragment2, {
   colorPixelShader: () => colorPixelShader
 });
-var name46 = "colorPixelShader", shader46 = `#if defined(VERTEXCOLOR) || defined(INSTANCESCOLOR) && defined(INSTANCES)
+var name48 = "colorPixelShader", shader48 = `#if defined(VERTEXCOLOR) || defined(INSTANCESCOLOR) && defined(INSTANCES)
 #define VERTEXCOLOR
 varying vec4 vColor;
 #else
@@ -41602,23 +43105,23 @@ gl_FragColor=color;
 #endif
 #include<fogFragment>(color,gl_FragColor)
 #define CUSTOM_FRAGMENT_MAIN_END
-}`, includes4, colorPixelShader;
+}`, includes10, colorPixelShader;
 var init_color_fragment2 = __esm(() => {
   init_shaderStore();
   init_clipPlaneFragmentDeclaration2();
   init_fogFragmentDeclaration2();
   init_clipPlaneFragment2();
   init_fogFragment2();
-  if (!ShaderStore.ShadersStore[name46]) {
-    ShaderStore.ShadersStore[name46] = shader46;
+  if (!ShaderStore.ShadersStore[name48]) {
+    ShaderStore.ShadersStore[name48] = shader48;
   }
-  includes4 = [clipPlaneFragmentDeclaration, fogFragmentDeclaration, clipPlaneFragment, fogFragment];
-  for (const inc of includes4) {
+  includes10 = [clipPlaneFragmentDeclaration, fogFragmentDeclaration, clipPlaneFragment, fogFragment];
+  for (const inc of includes10) {
     if (!ShaderStore.IncludesShadersStore[inc.name]) {
       ShaderStore.IncludesShadersStore[inc.name] = inc.shader;
     }
   }
-  colorPixelShader = { name: name46, shader: shader46 };
+  colorPixelShader = { name: name48, shader: shader48 };
 });
 
 // ../../node_modules/@babylonjs/core/Buffers/storageBuffer.js
@@ -41707,16 +43210,16 @@ var exports_anaglyph_fragment = {};
 __export(exports_anaglyph_fragment, {
   anaglyphPixelShaderWGSL: () => anaglyphPixelShaderWGSL
 });
-var name47 = "anaglyphPixelShader", shader47 = `varying vUV: vec2f;var textureSamplerSampler: sampler;var textureSampler: texture_2d<f32>;var leftSamplerSampler: sampler;var leftSampler: texture_2d<f32>;
+var name49 = "anaglyphPixelShader", shader49 = `varying vUV: vec2f;var textureSamplerSampler: sampler;var textureSampler: texture_2d<f32>;var leftSamplerSampler: sampler;var leftSampler: texture_2d<f32>;
 #define CUSTOM_FRAGMENT_DEFINITIONS
 @fragment
 fn main(input: FragmentInputs)->FragmentOutputs {var leftFrag: vec4f=textureSample(leftSampler,leftSamplerSampler,input.vUV);leftFrag= vec4f(1.0,leftFrag.g,leftFrag.b,1.0);var rightFrag: vec4f=textureSample(textureSampler,textureSamplerSampler,input.vUV);rightFrag= vec4f(rightFrag.r,1.0,1.0,1.0);fragmentOutputs.color= vec4f(rightFrag.rgb*leftFrag.rgb,1.0);}`, anaglyphPixelShaderWGSL;
 var init_anaglyph_fragment = __esm(() => {
   init_shaderStore();
-  if (!ShaderStore.ShadersStoreWGSL[name47]) {
-    ShaderStore.ShadersStoreWGSL[name47] = shader47;
+  if (!ShaderStore.ShadersStoreWGSL[name49]) {
+    ShaderStore.ShadersStoreWGSL[name49] = shader49;
   }
-  anaglyphPixelShaderWGSL = { name: name47, shader: shader47 };
+  anaglyphPixelShaderWGSL = { name: name49, shader: shader49 };
 });
 
 // ../../node_modules/@babylonjs/core/Shaders/anaglyph.fragment.js
@@ -41724,16 +43227,16 @@ var exports_anaglyph_fragment2 = {};
 __export(exports_anaglyph_fragment2, {
   anaglyphPixelShader: () => anaglyphPixelShader
 });
-var name48 = "anaglyphPixelShader", shader48 = `varying vec2 vUV;uniform sampler2D textureSampler;uniform sampler2D leftSampler;
+var name50 = "anaglyphPixelShader", shader50 = `varying vec2 vUV;uniform sampler2D textureSampler;uniform sampler2D leftSampler;
 #define CUSTOM_FRAGMENT_DEFINITIONS
 void main(void)
 {vec4 leftFrag=texture2D(leftSampler,vUV);leftFrag=vec4(1.0,leftFrag.g,leftFrag.b,1.0);vec4 rightFrag=texture2D(textureSampler,vUV);rightFrag=vec4(rightFrag.r,1.0,1.0,1.0);gl_FragColor=vec4(rightFrag.rgb*leftFrag.rgb,1.0);}`, anaglyphPixelShader;
 var init_anaglyph_fragment2 = __esm(() => {
   init_shaderStore();
-  if (!ShaderStore.ShadersStore[name48]) {
-    ShaderStore.ShadersStore[name48] = shader48;
+  if (!ShaderStore.ShadersStore[name50]) {
+    ShaderStore.ShadersStore[name50] = shader50;
   }
-  anaglyphPixelShader = { name: name48, shader: shader48 };
+  anaglyphPixelShader = { name: name50, shader: shader50 };
 });
 
 // ../../node_modules/@babylonjs/core/ShadersWGSL/vrDistortionCorrection.fragment.js
@@ -41741,7 +43244,7 @@ var exports_vrDistortionCorrection_fragment = {};
 __export(exports_vrDistortionCorrection_fragment, {
   vrDistortionCorrectionPixelShaderWGSL: () => vrDistortionCorrectionPixelShaderWGSL
 });
-var name49 = "vrDistortionCorrectionPixelShader", shader49 = `#define DISABLE_UNIFORMITY_ANALYSIS
+var name51 = "vrDistortionCorrectionPixelShader", shader51 = `#define DISABLE_UNIFORMITY_ANALYSIS
 varying vUV: vec2f;var textureSamplerSampler: sampler;var textureSampler: texture_2d<f32>;uniform LensCenter: vec2f;uniform Scale: vec2f;uniform ScaleIn: vec2f;uniform HmdWarpParam: vec4f;fn HmdWarp(in01: vec2f)->vec2f {var theta: vec2f=(in01-uniforms.LensCenter)*uniforms.ScaleIn; 
 var rSq: f32=theta.x*theta.x+theta.y*theta.y;var rvector: vec2f=theta*(uniforms.HmdWarpParam.x+uniforms.HmdWarpParam.y*rSq+uniforms.HmdWarpParam.z*rSq*rSq+uniforms.HmdWarpParam.w*rSq*rSq*rSq);return uniforms.LensCenter+uniforms.Scale*rvector;}
 #define CUSTOM_FRAGMENT_DEFINITIONS
@@ -41750,10 +43253,10 @@ fn main(input: FragmentInputs)->FragmentOutputs {var tc: vec2f=HmdWarp(input.vUV
 else{fragmentOutputs.color=textureSample(textureSampler,textureSamplerSampler,tc);}}`, vrDistortionCorrectionPixelShaderWGSL;
 var init_vrDistortionCorrection_fragment = __esm(() => {
   init_shaderStore();
-  if (!ShaderStore.ShadersStoreWGSL[name49]) {
-    ShaderStore.ShadersStoreWGSL[name49] = shader49;
+  if (!ShaderStore.ShadersStoreWGSL[name51]) {
+    ShaderStore.ShadersStoreWGSL[name51] = shader51;
   }
-  vrDistortionCorrectionPixelShaderWGSL = { name: name49, shader: shader49 };
+  vrDistortionCorrectionPixelShaderWGSL = { name: name51, shader: shader51 };
 });
 
 // ../../node_modules/@babylonjs/core/Shaders/vrDistortionCorrection.fragment.js
@@ -41761,7 +43264,7 @@ var exports_vrDistortionCorrection_fragment2 = {};
 __export(exports_vrDistortionCorrection_fragment2, {
   vrDistortionCorrectionPixelShader: () => vrDistortionCorrectionPixelShader
 });
-var name50 = "vrDistortionCorrectionPixelShader", shader50 = `varying vec2 vUV;uniform sampler2D textureSampler;uniform vec2 LensCenter;uniform vec2 Scale;uniform vec2 ScaleIn;uniform vec4 HmdWarpParam;vec2 HmdWarp(vec2 in01) {vec2 theta=(in01-LensCenter)*ScaleIn; 
+var name52 = "vrDistortionCorrectionPixelShader", shader52 = `varying vec2 vUV;uniform sampler2D textureSampler;uniform vec2 LensCenter;uniform vec2 Scale;uniform vec2 ScaleIn;uniform vec4 HmdWarpParam;vec2 HmdWarp(vec2 in01) {vec2 theta=(in01-LensCenter)*ScaleIn; 
 float rSq=theta.x*theta.x+theta.y*theta.y;vec2 rvector=theta*(HmdWarpParam.x+HmdWarpParam.y*rSq+HmdWarpParam.z*rSq*rSq+HmdWarpParam.w*rSq*rSq*rSq);return LensCenter+Scale*rvector;}
 #define CUSTOM_FRAGMENT_DEFINITIONS
 void main(void)
@@ -41769,10 +43272,10 @@ void main(void)
 gl_FragColor=vec4(0.0,0.0,0.0,0.0);else{gl_FragColor=texture2D(textureSampler,tc);}}`, vrDistortionCorrectionPixelShader;
 var init_vrDistortionCorrection_fragment2 = __esm(() => {
   init_shaderStore();
-  if (!ShaderStore.ShadersStore[name50]) {
-    ShaderStore.ShadersStore[name50] = shader50;
+  if (!ShaderStore.ShadersStore[name52]) {
+    ShaderStore.ShadersStore[name52] = shader52;
   }
-  vrDistortionCorrectionPixelShader = { name: name50, shader: shader50 };
+  vrDistortionCorrectionPixelShader = { name: name52, shader: shader52 };
 });
 
 // ../../node_modules/@babylonjs/core/Misc/performanceMonitor.js
@@ -42162,20 +43665,20 @@ var init_abstractEngine_dom_pure = __esm(() => {
 });
 
 // ../../node_modules/@babylonjs/core/Shaders/ShadersInclude/decalVertexDeclaration.js
-var name51 = "decalVertexDeclaration", shader51 = `#ifdef DECAL
+var name53 = "decalVertexDeclaration", shader53 = `#ifdef DECAL
 uniform vec4 vDecalInfos;uniform mat4 decalMatrix;
 #endif
 `, decalVertexDeclaration;
 var init_decalVertexDeclaration = __esm(() => {
   init_shaderStore();
-  if (!ShaderStore.IncludesShadersStore[name51]) {
-    ShaderStore.IncludesShadersStore[name51] = shader51;
+  if (!ShaderStore.IncludesShadersStore[name53]) {
+    ShaderStore.IncludesShadersStore[name53] = shader53;
   }
-  decalVertexDeclaration = { name: name51, shader: shader51 };
+  decalVertexDeclaration = { name: name53, shader: shader53 };
 });
 
 // ../../node_modules/@babylonjs/core/Shaders/ShadersInclude/defaultVertexDeclaration.js
-var name52 = "defaultVertexDeclaration", shader52 = `uniform mat4 viewProjection;
+var name54 = "defaultVertexDeclaration", shader54 = `uniform mat4 viewProjection;
 #ifdef MULTIVIEW
 mat4 viewProjectionR;
 #endif 
@@ -42217,14 +43720,14 @@ uniform vec4 cameraInfo;uniform vec4 vTextureRepetitionHexTilingParams;
 var init_defaultVertexDeclaration = __esm(() => {
   init_shaderStore();
   init_decalVertexDeclaration();
-  if (!ShaderStore.IncludesShadersStore[name52]) {
-    ShaderStore.IncludesShadersStore[name52] = shader52;
+  if (!ShaderStore.IncludesShadersStore[name54]) {
+    ShaderStore.IncludesShadersStore[name54] = shader54;
   }
-  defaultVertexDeclaration = { name: name52, shader: shader52 };
+  defaultVertexDeclaration = { name: name54, shader: shader54 };
 });
 
 // ../../node_modules/@babylonjs/core/Shaders/ShadersInclude/sceneUboDeclaration.js
-var name53 = "sceneUboDeclaration", shader53 = `layout(std140,column_major) uniform;uniform Scene {mat4 viewProjection;
+var name55 = "sceneUboDeclaration", shader55 = `layout(std140,column_major) uniform;uniform Scene {mat4 viewProjection;
 #ifdef MULTIVIEW
 mat4 viewProjectionR;
 #endif 
@@ -42232,14 +43735,14 @@ mat4 view;mat4 projection;vec4 vEyePosition;mat4 inverseProjection;};
 `, sceneUboDeclaration;
 var init_sceneUboDeclaration = __esm(() => {
   init_shaderStore();
-  if (!ShaderStore.IncludesShadersStore[name53]) {
-    ShaderStore.IncludesShadersStore[name53] = shader53;
+  if (!ShaderStore.IncludesShadersStore[name55]) {
+    ShaderStore.IncludesShadersStore[name55] = shader55;
   }
-  sceneUboDeclaration = { name: name53, shader: shader53 };
+  sceneUboDeclaration = { name: name55, shader: shader55 };
 });
 
 // ../../node_modules/@babylonjs/core/Shaders/ShadersInclude/meshUboDeclaration.js
-var name54 = "meshUboDeclaration", shader54 = `#ifdef WEBGL2
+var name56 = "meshUboDeclaration", shader56 = `#ifdef WEBGL2
 uniform mat4 world;uniform float visibility;
 #else
 layout(std140,column_major) uniform;uniform Mesh
@@ -42249,14 +43752,14 @@ layout(std140,column_major) uniform;uniform Mesh
 `, meshUboDeclaration;
 var init_meshUboDeclaration = __esm(() => {
   init_shaderStore();
-  if (!ShaderStore.IncludesShadersStore[name54]) {
-    ShaderStore.IncludesShadersStore[name54] = shader54;
+  if (!ShaderStore.IncludesShadersStore[name56]) {
+    ShaderStore.IncludesShadersStore[name56] = shader56;
   }
-  meshUboDeclaration = { name: name54, shader: shader54 };
+  meshUboDeclaration = { name: name56, shader: shader56 };
 });
 
 // ../../node_modules/@babylonjs/core/Shaders/ShadersInclude/defaultUboDeclaration.js
-var name55 = "defaultUboDeclaration", shader55 = `layout(std140,column_major) uniform;uniform Material
+var name57 = "defaultUboDeclaration", shader57 = `layout(std140,column_major) uniform;uniform Material
 {vec4 diffuseLeftColor;vec4 diffuseRightColor;vec4 opacityParts;vec4 reflectionLeftColor;vec4 reflectionRightColor;vec4 refractionLeftColor;vec4 refractionRightColor;vec4 emissiveLeftColor;vec4 emissiveRightColor;vec2 vDiffuseInfos;vec2 vAmbientInfos;vec2 vOpacityInfos;vec2 vEmissiveInfos;vec2 vLightmapInfos;vec2 vSpecularInfos;vec3 vBumpInfos;mat4 diffuseMatrix;mat4 ambientMatrix;mat4 opacityMatrix;mat4 emissiveMatrix;mat4 lightmapMatrix;mat4 specularMatrix;mat4 bumpMatrix;vec2 vTangentSpaceParams;float pointSize;float alphaCutOff;mat4 refractionMatrix;vec4 vRefractionInfos;vec3 vRefractionPosition;vec3 vRefractionSize;vec4 vSpecularColor;vec3 vEmissiveColor;vec4 vDiffuseColor;vec3 vAmbientColor;vec4 cameraInfo;vec4 vTextureRepetitionHexTilingParams;vec2 vReflectionInfos;mat4 reflectionMatrix;vec3 vReflectionPosition;vec3 vReflectionSize;
 #define ADDITIONAL_UBO_DECLARATION
 };
@@ -42267,159 +43770,27 @@ var init_defaultUboDeclaration = __esm(() => {
   init_shaderStore();
   init_sceneUboDeclaration();
   init_meshUboDeclaration();
-  if (!ShaderStore.IncludesShadersStore[name55]) {
-    ShaderStore.IncludesShadersStore[name55] = shader55;
+  if (!ShaderStore.IncludesShadersStore[name57]) {
+    ShaderStore.IncludesShadersStore[name57] = shader57;
   }
-  defaultUboDeclaration = { name: name55, shader: shader55 };
+  defaultUboDeclaration = { name: name57, shader: shader57 };
 });
 
 // ../../node_modules/@babylonjs/core/Shaders/ShadersInclude/uvAttributeDeclaration.js
-var name56 = "uvAttributeDeclaration", shader56 = `#ifdef UV{X}
+var name58 = "uvAttributeDeclaration", shader58 = `#ifdef UV{X}
 attribute vec2 uv{X};
 #endif
 `, uvAttributeDeclaration;
 var init_uvAttributeDeclaration = __esm(() => {
   init_shaderStore();
-  if (!ShaderStore.IncludesShadersStore[name56]) {
-    ShaderStore.IncludesShadersStore[name56] = shader56;
+  if (!ShaderStore.IncludesShadersStore[name58]) {
+    ShaderStore.IncludesShadersStore[name58] = shader58;
   }
-  uvAttributeDeclaration = { name: name56, shader: shader56 };
-});
-
-// ../../node_modules/@babylonjs/core/Shaders/ShadersInclude/helperFunctions.js
-var exports_helperFunctions = {};
-__export(exports_helperFunctions, {
-  helperFunctions: () => helperFunctions
-});
-var name57 = "helperFunctions", shader57 = `const float PI=3.1415926535897932384626433832795;const float TWO_PI=6.283185307179586;const float HALF_PI=1.5707963267948966;const float RECIPROCAL_PI=0.3183098861837907;const float RECIPROCAL_PI2=0.15915494309189535;const float RECIPROCAL_PI4=0.07957747154594767;const float HALF_MIN=5.96046448e-08; 
-const float LinearEncodePowerApprox=2.2;const float GammaEncodePowerApprox=1.0/LinearEncodePowerApprox;const vec3 LuminanceEncodeApprox=vec3(0.2126,0.7152,0.0722);const float Epsilon=0.0000001;
-#define saturate(x) clamp(x,0.0,1.0)
-#define absEps(x) abs(x)+Epsilon
-#define maxEps(x) max(x,Epsilon)
-#define saturateEps(x) clamp(x,Epsilon,1.0)
-mat3 transposeMat3(mat3 inMatrix) {vec3 i0=inMatrix[0];vec3 i1=inMatrix[1];vec3 i2=inMatrix[2];mat3 outMatrix=mat3(
-vec3(i0.x,i1.x,i2.x),
-vec3(i0.y,i1.y,i2.y),
-vec3(i0.z,i1.z,i2.z)
-);return outMatrix;}
-mat3 inverseMat3(mat3 inMatrix) {float a00=inMatrix[0][0],a01=inMatrix[0][1],a02=inMatrix[0][2];float a10=inMatrix[1][0],a11=inMatrix[1][1],a12=inMatrix[1][2];float a20=inMatrix[2][0],a21=inMatrix[2][1],a22=inMatrix[2][2];float b01=a22*a11-a12*a21;float b11=-a22*a10+a12*a20;float b21=a21*a10-a11*a20;float det=a00*b01+a01*b11+a02*b21;return mat3(b01,(-a22*a01+a02*a21),(a12*a01-a02*a11),
-b11,(a22*a00-a02*a20),(-a12*a00+a02*a10),
-b21,(-a21*a00+a01*a20),(a11*a00-a01*a10))/det;}
-#if USE_EXACT_SRGB_CONVERSIONS
-vec3 toLinearSpaceExact(vec3 color)
-{vec3 nearZeroSection=0.0773993808*color;vec3 remainingSection=pow(0.947867299*(color+vec3(0.055)),vec3(2.4));
-#if defined(WEBGL2) || defined(WEBGPU) || defined(NATIVE)
-return mix(remainingSection,nearZeroSection,lessThanEqual(color,vec3(0.04045)));
-#else
-return
-vec3(
-color.r<=0.04045 ? nearZeroSection.r : remainingSection.r,
-color.g<=0.04045 ? nearZeroSection.g : remainingSection.g,
-color.b<=0.04045 ? nearZeroSection.b : remainingSection.b);
-#endif
-}
-vec3 toGammaSpaceExact(vec3 color)
-{vec3 nearZeroSection=12.92*color;vec3 remainingSection=1.055*pow(color,vec3(0.41666))-vec3(0.055);
-#if defined(WEBGL2) || defined(WEBGPU) || defined(NATIVE)
-return mix(remainingSection,nearZeroSection,lessThanEqual(color,vec3(0.0031308)));
-#else
-return
-vec3(
-color.r<=0.0031308 ? nearZeroSection.r : remainingSection.r,
-color.g<=0.0031308 ? nearZeroSection.g : remainingSection.g,
-color.b<=0.0031308 ? nearZeroSection.b : remainingSection.b);
-#endif
-}
-#endif
-float toLinearSpace(float color)
-{
-#if USE_EXACT_SRGB_CONVERSIONS
-float nearZeroSection=0.0773993808*color;float remainingSection=pow(0.947867299*(color+0.055),2.4);return color<=0.04045 ? nearZeroSection : remainingSection;
-#else
-return pow(color,LinearEncodePowerApprox);
-#endif
-}
-vec3 toLinearSpace(vec3 color)
-{
-#if USE_EXACT_SRGB_CONVERSIONS
-return toLinearSpaceExact(color);
-#else
-return pow(color,vec3(LinearEncodePowerApprox));
-#endif
-}
-vec4 toLinearSpace(vec4 color)
-{
-#if USE_EXACT_SRGB_CONVERSIONS
-return vec4(toLinearSpaceExact(color.rgb),color.a);
-#else
-return vec4(pow(color.rgb,vec3(LinearEncodePowerApprox)),color.a);
-#endif
-}
-float toGammaSpace(float color)
-{
-#if USE_EXACT_SRGB_CONVERSIONS
-float nearZeroSection=12.92*color;float remainingSection=1.055*pow(color,0.41666)-0.055;return color<=0.0031308 ? nearZeroSection : remainingSection;
-#else
-return pow(color,GammaEncodePowerApprox);
-#endif
-}
-vec3 toGammaSpace(vec3 color)
-{
-#if USE_EXACT_SRGB_CONVERSIONS
-return toGammaSpaceExact(color);
-#else
-return pow(color,vec3(GammaEncodePowerApprox));
-#endif
-}
-vec4 toGammaSpace(vec4 color)
-{
-#if USE_EXACT_SRGB_CONVERSIONS
-return vec4(toGammaSpaceExact(color.rgb),color.a);
-#else
-return vec4(pow(color.rgb,vec3(GammaEncodePowerApprox)),color.a);
-#endif
-}
-float square(float value)
-{return value*value;}
-vec3 square(vec3 value)
-{return value*value;}
-float pow5(float value) {float sq=value*value;return sq*sq*value;}
-vec3 double_refract(vec3 I,vec3 N,float eta) {vec3 Tfront=refract(I,N,1.0/eta);vec3 Nback=normalize(reflect(N,Tfront));return refract(Tfront,-Nback,eta);}
-float getLuminanceUnclamped(vec3 color)
-{return dot(color,LuminanceEncodeApprox);}
-float getLuminance(vec3 color)
-{return saturate(getLuminanceUnclamped(color));}
-float getRand(vec2 seed) {return fract(sin(dot(seed.xy ,vec2(12.9898,78.233)))*43758.5453);}
-float dither(vec2 seed,float varianceAmount) {float rand=getRand(seed);float normVariance=varianceAmount/255.0;float dither=mix(-normVariance,normVariance,rand);return dither;}
-const float rgbdMaxRange=255.;vec4 toRGBD(vec3 color) {float maxRGB=maxEps(max(color.r,max(color.g,color.b)));float D =max(rgbdMaxRange/maxRGB,1.);D =saturate(floor(D)/255.);vec3 rgb=color.rgb*D;rgb=toGammaSpace(rgb);return vec4(saturate(rgb),D);}
-vec3 fromRGBD(vec4 rgbd) {rgbd.rgb=toLinearSpace(rgbd.rgb);return rgbd.rgb/rgbd.a;}
-vec3 parallaxCorrectNormal( vec3 vertexPos,vec3 origVec,vec3 cubeSize,vec3 cubePos ) {vec3 invOrigVec=vec3(1.)/origVec;vec3 halfSize=cubeSize*0.5;vec3 intersecAtMaxPlane=(cubePos+halfSize-vertexPos)*invOrigVec;vec3 intersecAtMinPlane=(cubePos-halfSize-vertexPos)*invOrigVec;vec3 largestIntersec=max(intersecAtMaxPlane,intersecAtMinPlane);float distance=min(min(largestIntersec.x,largestIntersec.y),largestIntersec.z);vec3 intersectPositionWS=vertexPos+origVec*distance;return intersectPositionWS-cubePos;}
-vec3 equirectangularToCubemapDirection(vec2 uv) {float longitude=uv.x*TWO_PI-PI;float latitude=HALF_PI-uv.y*PI;vec3 direction;direction.x=cos(latitude)*sin(longitude);direction.y=sin(latitude);direction.z=cos(latitude)*cos(longitude);return direction;}
-float sqrtClamped(float value) {return sqrt(max(value,0.));}
-float avg(vec3 value) {return dot(value,vec3(0.333333333));}
-#if defined(WEBGL2) || defined(WEBGPU) || defined(NATIVE)
-precision highp int;uint extractBits(uint value,int offset,int width) {return (value>>offset) & ((1u<<width)-1u);}
-int onlyBitPosition(uint value) {return (floatBitsToInt(float(value))>>23)-0x7f;}
-vec3 singleScatterToMultiScatterAlbedo(vec3 rho_ss) {vec3 s=sqrt(max(vec3(1.0)-rho_ss,vec3(0.0)));return (vec3(1.0)-s)*(vec3(1.0)-vec3(0.139)*s)/(vec3(1.0)+vec3(1.17)*s);}
-vec3 multiScatterToSingleScatterAlbedo(vec3 rho_ms) {vec3 s=4.09712+4.20863*rho_ms-sqrt(9.59217+41.6808*rho_ms+17.7126*rho_ms*rho_ms);s=mix(s,vec3(1.0),vec3(lessThanEqual(rho_ms,vec3(0.0))));return 1.0-s*s;}
-vec3 multiScatterToSingleScatterAlbedo(vec3 rho_ms,float aniso) {vec3 s=4.09712+4.20863*rho_ms-sqrt(9.59217+41.6808*rho_ms+17.7126*rho_ms*rho_ms);s=mix(s,vec3(1.0),vec3(lessThanEqual(rho_ms,vec3(0.0))));return (1.0-s*s)/maxEps(1.0-aniso*s*s);}
-float min3(vec3 v) {return min(v.x,min(v.y,v.z));}
-float max3(vec3 v) {return max(v.x,max(v.y,v.z));}
-float uint2float(uint i) {return uintBitsToFloat(0x3F800000u | (i>>9u))-1.0;}
-vec2 plasticSequence(const uint rstate) {return vec2(uint2float(rstate*3242174889u),
-uint2float(rstate*2447445414u));}
-#endif
-`, helperFunctions;
-var init_helperFunctions = __esm(() => {
-  init_shaderStore();
-  if (!ShaderStore.IncludesShadersStore[name57]) {
-    ShaderStore.IncludesShadersStore[name57] = shader57;
-  }
-  helperFunctions = { name: name57, shader: shader57 };
+  uvAttributeDeclaration = { name: name58, shader: shader58 };
 });
 
 // ../../node_modules/@babylonjs/core/Shaders/ShadersInclude/prePassVertexDeclaration.js
-var name58 = "prePassVertexDeclaration", shader58 = `#ifdef PREPASS
+var name59 = "prePassVertexDeclaration", shader59 = `#ifdef PREPASS
 #ifdef PREPASS_LOCAL_POSITION
 varying vec3 vPosition;
 #endif
@@ -42436,40 +43807,40 @@ uniform mat4 previousViewProjection;varying vec4 vCurrentPosition;varying vec4 v
 `, prePassVertexDeclaration;
 var init_prePassVertexDeclaration = __esm(() => {
   init_shaderStore();
-  if (!ShaderStore.IncludesShadersStore[name58]) {
-    ShaderStore.IncludesShadersStore[name58] = shader58;
+  if (!ShaderStore.IncludesShadersStore[name59]) {
+    ShaderStore.IncludesShadersStore[name59] = shader59;
   }
-  prePassVertexDeclaration = { name: name58, shader: shader58 };
+  prePassVertexDeclaration = { name: name59, shader: shader59 };
 });
 
 // ../../node_modules/@babylonjs/core/Shaders/ShadersInclude/mainUVVaryingDeclaration.js
-var name59 = "mainUVVaryingDeclaration", shader59 = `#ifdef MAINUV{X}
+var name60 = "mainUVVaryingDeclaration", shader60 = `#ifdef MAINUV{X}
 varying vec2 vMainUV{X};
 #endif
 `, mainUVVaryingDeclaration;
 var init_mainUVVaryingDeclaration = __esm(() => {
   init_shaderStore();
-  if (!ShaderStore.IncludesShadersStore[name59]) {
-    ShaderStore.IncludesShadersStore[name59] = shader59;
+  if (!ShaderStore.IncludesShadersStore[name60]) {
+    ShaderStore.IncludesShadersStore[name60] = shader60;
   }
-  mainUVVaryingDeclaration = { name: name59, shader: shader59 };
+  mainUVVaryingDeclaration = { name: name60, shader: shader60 };
 });
 
 // ../../node_modules/@babylonjs/core/Shaders/ShadersInclude/samplerVertexDeclaration.js
-var name60 = "samplerVertexDeclaration", shader60 = `#if defined(_DEFINENAME_) && _DEFINENAME_DIRECTUV==0
+var name61 = "samplerVertexDeclaration", shader61 = `#if defined(_DEFINENAME_) && _DEFINENAME_DIRECTUV==0
 varying vec2 v_VARYINGNAME_UV;
 #endif
 `, samplerVertexDeclaration;
 var init_samplerVertexDeclaration = __esm(() => {
   init_shaderStore();
-  if (!ShaderStore.IncludesShadersStore[name60]) {
-    ShaderStore.IncludesShadersStore[name60] = shader60;
+  if (!ShaderStore.IncludesShadersStore[name61]) {
+    ShaderStore.IncludesShadersStore[name61] = shader61;
   }
-  samplerVertexDeclaration = { name: name60, shader: shader60 };
+  samplerVertexDeclaration = { name: name61, shader: shader61 };
 });
 
 // ../../node_modules/@babylonjs/core/Shaders/ShadersInclude/bumpVertexDeclaration.js
-var name61 = "bumpVertexDeclaration", shader61 = `#if defined(BUMP) || defined(PARALLAX) || defined(CLEARCOAT_BUMP) || defined(ANISOTROPIC)
+var name62 = "bumpVertexDeclaration", shader62 = `#if defined(BUMP) || defined(BENTNORMAL) || defined(PARALLAX) || defined(CLEARCOAT_BUMP) || defined(ANISOTROPIC)
 #if defined(TANGENT) && defined(NORMAL) 
 varying mat3 vTBN;
 #endif
@@ -42477,10 +43848,10 @@ varying mat3 vTBN;
 `, bumpVertexDeclaration;
 var init_bumpVertexDeclaration = __esm(() => {
   init_shaderStore();
-  if (!ShaderStore.IncludesShadersStore[name61]) {
-    ShaderStore.IncludesShadersStore[name61] = shader61;
+  if (!ShaderStore.IncludesShadersStore[name62]) {
+    ShaderStore.IncludesShadersStore[name62] = shader62;
   }
-  bumpVertexDeclaration = { name: name61, shader: shader61 };
+  bumpVertexDeclaration = { name: name62, shader: shader62 };
 });
 
 // ../../node_modules/@babylonjs/core/Shaders/ShadersInclude/lightVxFragmentDeclaration.js
@@ -42488,7 +43859,7 @@ var exports_lightVxFragmentDeclaration = {};
 __export(exports_lightVxFragmentDeclaration, {
   lightVxFragmentDeclaration: () => lightVxFragmentDeclaration
 });
-var name62 = "lightVxFragmentDeclaration", shader62 = `#ifdef LIGHT{X}
+var name63 = "lightVxFragmentDeclaration", shader63 = `#ifdef LIGHT{X}
 uniform vec4 vLightData{X};uniform vec4 vLightDiffuse{X};
 #ifdef SPECULARTERM
 uniform vec4 vLightSpecular{X};
@@ -42518,10 +43889,10 @@ uniform vec4 vLightWidth{X};uniform vec4 vLightHeight{X};
 `, lightVxFragmentDeclaration;
 var init_lightVxFragmentDeclaration = __esm(() => {
   init_shaderStore();
-  if (!ShaderStore.IncludesShadersStore[name62]) {
-    ShaderStore.IncludesShadersStore[name62] = shader62;
+  if (!ShaderStore.IncludesShadersStore[name63]) {
+    ShaderStore.IncludesShadersStore[name63] = shader63;
   }
-  lightVxFragmentDeclaration = { name: name62, shader: shader62 };
+  lightVxFragmentDeclaration = { name: name63, shader: shader63 };
 });
 
 // ../../node_modules/@babylonjs/core/Shaders/ShadersInclude/lightVxUboDeclaration.js
@@ -42529,7 +43900,7 @@ var exports_lightVxUboDeclaration = {};
 __export(exports_lightVxUboDeclaration, {
   lightVxUboDeclaration: () => lightVxUboDeclaration
 });
-var name63 = "lightVxUboDeclaration", shader63 = `#ifdef LIGHT{X}
+var name64 = "lightVxUboDeclaration", shader64 = `#ifdef LIGHT{X}
 uniform Light{X}
 {vec4 vLightData;vec4 vLightDiffuse;vec4 vLightSpecular;
 #ifdef SPOTLIGHT{X}
@@ -42557,10 +43928,10 @@ varying vec4 vPositionFromLight{X};varying float vDepthMetric{X};uniform mat4 li
 `, lightVxUboDeclaration;
 var init_lightVxUboDeclaration = __esm(() => {
   init_shaderStore();
-  if (!ShaderStore.IncludesShadersStore[name63]) {
-    ShaderStore.IncludesShadersStore[name63] = shader63;
+  if (!ShaderStore.IncludesShadersStore[name64]) {
+    ShaderStore.IncludesShadersStore[name64] = shader64;
   }
-  lightVxUboDeclaration = { name: name63, shader: shader63 };
+  lightVxUboDeclaration = { name: name64, shader: shader64 };
 });
 
 // ../../node_modules/@babylonjs/core/Shaders/ShadersInclude/morphTargetsVertexGlobalDeclaration.js
@@ -42568,7 +43939,7 @@ var exports_morphTargetsVertexGlobalDeclaration = {};
 __export(exports_morphTargetsVertexGlobalDeclaration, {
   morphTargetsVertexGlobalDeclaration: () => morphTargetsVertexGlobalDeclaration
 });
-var name64 = "morphTargetsVertexGlobalDeclaration", shader64 = `#ifdef MORPHTARGETS
+var name65 = "morphTargetsVertexGlobalDeclaration", shader65 = `#ifdef MORPHTARGETS
 uniform float morphTargetInfluences[NUM_MORPH_INFLUENCERS];
 #ifdef MORPHTARGETS_TEXTURE 
 uniform float morphTargetTextureIndices[NUM_MORPH_INFLUENCERS];uniform vec3 morphTargetTextureInfo;uniform highp sampler2DArray morphTargets;vec3 readVector3FromRawSampler(int targetIndex,float vertexIndex)
@@ -42592,10 +43963,10 @@ float y=floor(vertexIndex/morphTargetTextureInfo.y);float x=vertexIndex-y*morphT
 `, morphTargetsVertexGlobalDeclaration;
 var init_morphTargetsVertexGlobalDeclaration = __esm(() => {
   init_shaderStore();
-  if (!ShaderStore.IncludesShadersStore[name64]) {
-    ShaderStore.IncludesShadersStore[name64] = shader64;
+  if (!ShaderStore.IncludesShadersStore[name65]) {
+    ShaderStore.IncludesShadersStore[name65] = shader65;
   }
-  morphTargetsVertexGlobalDeclaration = { name: name64, shader: shader64 };
+  morphTargetsVertexGlobalDeclaration = { name: name65, shader: shader65 };
 });
 
 // ../../node_modules/@babylonjs/core/Shaders/ShadersInclude/morphTargetsVertexDeclaration.js
@@ -42603,7 +43974,7 @@ var exports_morphTargetsVertexDeclaration = {};
 __export(exports_morphTargetsVertexDeclaration, {
   morphTargetsVertexDeclaration: () => morphTargetsVertexDeclaration
 });
-var name65 = "morphTargetsVertexDeclaration", shader65 = `#ifdef MORPHTARGETS
+var name66 = "morphTargetsVertexDeclaration", shader66 = `#ifdef MORPHTARGETS
 #ifndef MORPHTARGETS_TEXTURE
 #ifdef MORPHTARGETS_POSITION
 attribute vec3 position{X};
@@ -42630,10 +44001,10 @@ uniform float morphTargetCount;
 `, morphTargetsVertexDeclaration;
 var init_morphTargetsVertexDeclaration = __esm(() => {
   init_shaderStore();
-  if (!ShaderStore.IncludesShadersStore[name65]) {
-    ShaderStore.IncludesShadersStore[name65] = shader65;
+  if (!ShaderStore.IncludesShadersStore[name66]) {
+    ShaderStore.IncludesShadersStore[name66] = shader66;
   }
-  morphTargetsVertexDeclaration = { name: name65, shader: shader65 };
+  morphTargetsVertexDeclaration = { name: name66, shader: shader66 };
 });
 
 // ../../node_modules/@babylonjs/core/Shaders/ShadersInclude/logDepthDeclaration.js
@@ -42641,16 +44012,16 @@ var exports_logDepthDeclaration = {};
 __export(exports_logDepthDeclaration, {
   logDepthDeclaration: () => logDepthDeclaration
 });
-var name66 = "logDepthDeclaration", shader66 = `#ifdef LOGARITHMICDEPTH
+var name67 = "logDepthDeclaration", shader67 = `#ifdef LOGARITHMICDEPTH
 uniform float logarithmicDepthConstant;varying float vFragmentDepth;
 #endif
 `, logDepthDeclaration;
 var init_logDepthDeclaration = __esm(() => {
   init_shaderStore();
-  if (!ShaderStore.IncludesShadersStore[name66]) {
-    ShaderStore.IncludesShadersStore[name66] = shader66;
+  if (!ShaderStore.IncludesShadersStore[name67]) {
+    ShaderStore.IncludesShadersStore[name67] = shader67;
   }
-  logDepthDeclaration = { name: name66, shader: shader66 };
+  logDepthDeclaration = { name: name67, shader: shader67 };
 });
 
 // ../../node_modules/@babylonjs/core/Shaders/ShadersInclude/morphTargetsVertexGlobal.js
@@ -42658,7 +44029,7 @@ var exports_morphTargetsVertexGlobal = {};
 __export(exports_morphTargetsVertexGlobal, {
   morphTargetsVertexGlobal: () => morphTargetsVertexGlobal
 });
-var name67 = "morphTargetsVertexGlobal", shader67 = `#ifdef MORPHTARGETS
+var name68 = "morphTargetsVertexGlobal", shader68 = `#ifdef MORPHTARGETS
 #ifdef MORPHTARGETS_TEXTURE
 float vertexID;
 #endif
@@ -42666,10 +44037,10 @@ float vertexID;
 `, morphTargetsVertexGlobal;
 var init_morphTargetsVertexGlobal = __esm(() => {
   init_shaderStore();
-  if (!ShaderStore.IncludesShadersStore[name67]) {
-    ShaderStore.IncludesShadersStore[name67] = shader67;
+  if (!ShaderStore.IncludesShadersStore[name68]) {
+    ShaderStore.IncludesShadersStore[name68] = shader68;
   }
-  morphTargetsVertexGlobal = { name: name67, shader: shader67 };
+  morphTargetsVertexGlobal = { name: name68, shader: shader68 };
 });
 
 // ../../node_modules/@babylonjs/core/Shaders/ShadersInclude/morphTargetsVertex.js
@@ -42677,7 +44048,7 @@ var exports_morphTargetsVertex = {};
 __export(exports_morphTargetsVertex, {
   morphTargetsVertex: () => morphTargetsVertex
 });
-var name68 = "morphTargetsVertex", shader68 = `#ifdef MORPHTARGETS
+var name69 = "morphTargetsVertex", shader69 = `#ifdef MORPHTARGETS
 #ifdef MORPHTARGETS_TEXTURE
 #if {X}==0
 for (int i=0; i<NUM_MORPH_INFLUENCERS; i++) {if (float(i)>=morphTargetCount) break;vertexID=float(gl_VertexID)*morphTargetTextureInfo.x;
@@ -42740,14 +44111,14 @@ colorUpdated+=(color{X}-color)*morphTargetInfluences[{X}];
 `, morphTargetsVertex;
 var init_morphTargetsVertex = __esm(() => {
   init_shaderStore();
-  if (!ShaderStore.IncludesShadersStore[name68]) {
-    ShaderStore.IncludesShadersStore[name68] = shader68;
+  if (!ShaderStore.IncludesShadersStore[name69]) {
+    ShaderStore.IncludesShadersStore[name69] = shader69;
   }
-  morphTargetsVertex = { name: name68, shader: shader68 };
+  morphTargetsVertex = { name: name69, shader: shader69 };
 });
 
 // ../../node_modules/@babylonjs/core/Shaders/ShadersInclude/prePassVertex.js
-var name69 = "prePassVertex", shader69 = `#ifdef PREPASS_DEPTH
+var name70 = "prePassVertex", shader70 = `#ifdef PREPASS_DEPTH
 vViewPos=(view*worldPos).rgb;
 #endif
 #ifdef PREPASS_NORMALIZED_VIEW_DEPTH
@@ -42789,14 +44160,14 @@ vPreviousPosition=previousViewProjection*finalPreviousWorld*vec4(positionUpdated
 `, prePassVertex;
 var init_prePassVertex = __esm(() => {
   init_shaderStore();
-  if (!ShaderStore.IncludesShadersStore[name69]) {
-    ShaderStore.IncludesShadersStore[name69] = shader69;
+  if (!ShaderStore.IncludesShadersStore[name70]) {
+    ShaderStore.IncludesShadersStore[name70] = shader70;
   }
-  prePassVertex = { name: name69, shader: shader69 };
+  prePassVertex = { name: name70, shader: shader70 };
 });
 
 // ../../node_modules/@babylonjs/core/Shaders/ShadersInclude/uvVariableDeclaration.js
-var name70 = "uvVariableDeclaration", shader70 = `#if !defined(UV{X}) && defined(MAINUV{X})
+var name71 = "uvVariableDeclaration", shader71 = `#if !defined(UV{X}) && defined(MAINUV{X})
 vec2 uv{X}=vec2(0.,0.);
 #endif
 #ifdef MAINUV{X}
@@ -42805,14 +44176,14 @@ vMainUV{X}=uv{X};
 `, uvVariableDeclaration;
 var init_uvVariableDeclaration = __esm(() => {
   init_shaderStore();
-  if (!ShaderStore.IncludesShadersStore[name70]) {
-    ShaderStore.IncludesShadersStore[name70] = shader70;
+  if (!ShaderStore.IncludesShadersStore[name71]) {
+    ShaderStore.IncludesShadersStore[name71] = shader71;
   }
-  uvVariableDeclaration = { name: name70, shader: shader70 };
+  uvVariableDeclaration = { name: name71, shader: shader71 };
 });
 
 // ../../node_modules/@babylonjs/core/Shaders/ShadersInclude/samplerVertexImplementation.js
-var name71 = "samplerVertexImplementation", shader71 = `#if defined(_DEFINENAME_) && _DEFINENAME_DIRECTUV==0
+var name72 = "samplerVertexImplementation", shader72 = `#if defined(_DEFINENAME_) && _DEFINENAME_DIRECTUV==0
 if (v_INFONAME_==0.)
 {v_VARYINGNAME_UV=vec2(_MATRIXNAME_Matrix*vec4(uvUpdated,1.0,0.0));}
 #ifdef UV2
@@ -42839,14 +44210,14 @@ else if (v_INFONAME_==5.)
 `, samplerVertexImplementation;
 var init_samplerVertexImplementation = __esm(() => {
   init_shaderStore();
-  if (!ShaderStore.IncludesShadersStore[name71]) {
-    ShaderStore.IncludesShadersStore[name71] = shader71;
+  if (!ShaderStore.IncludesShadersStore[name72]) {
+    ShaderStore.IncludesShadersStore[name72] = shader72;
   }
-  samplerVertexImplementation = { name: name71, shader: shader71 };
+  samplerVertexImplementation = { name: name72, shader: shader72 };
 });
 
 // ../../node_modules/@babylonjs/core/Shaders/ShadersInclude/bumpVertex.js
-var name72 = "bumpVertex", shader72 = `#if defined(BUMP) || defined(PARALLAX) || defined(CLEARCOAT_BUMP) || defined(ANISOTROPIC)
+var name73 = "bumpVertex", shader73 = `#if defined(BUMP) || defined(BENTNORMAL) || defined(PARALLAX) || defined(CLEARCOAT_BUMP) || defined(ANISOTROPIC)
 #if defined(TANGENT) && defined(NORMAL)
 vec3 tbnNormal=normalize(normalUpdated);vec3 tbnTangent=normalize(tangentUpdated.xyz);vec3 tbnBitangent=cross(tbnNormal,tbnTangent)*tangentUpdated.w;vTBN=mat3(finalWorld)*mat3(tbnTangent,tbnBitangent,tbnNormal);
 #endif
@@ -42854,10 +44225,10 @@ vec3 tbnNormal=normalize(normalUpdated);vec3 tbnTangent=normalize(tangentUpdated
 `, bumpVertex;
 var init_bumpVertex = __esm(() => {
   init_shaderStore();
-  if (!ShaderStore.IncludesShadersStore[name72]) {
-    ShaderStore.IncludesShadersStore[name72] = shader72;
+  if (!ShaderStore.IncludesShadersStore[name73]) {
+    ShaderStore.IncludesShadersStore[name73] = shader73;
   }
-  bumpVertex = { name: name72, shader: shader72 };
+  bumpVertex = { name: name73, shader: shader73 };
 });
 
 // ../../node_modules/@babylonjs/core/Shaders/ShadersInclude/shadowsVertex.js
@@ -42865,7 +44236,7 @@ var exports_shadowsVertex = {};
 __export(exports_shadowsVertex, {
   shadowsVertex: () => shadowsVertex
 });
-var name73 = "shadowsVertex", shader73 = `#ifdef SHADOWS
+var name74 = "shadowsVertex", shader74 = `#ifdef SHADOWS
 #if defined(SHADOWCSM{X})
 vPositionFromCamera{X}=view*worldPos;for (int i=0; i<SHADOWCSMNUM_CASCADES{X}; i++) {vPositionFromLight{X}[i]=lightMatrix{X}[i]*worldPos;
 #ifdef USE_REVERSE_DEPTHBUFFER
@@ -42886,36 +44257,36 @@ vDepthMetric{X}=(vPositionFromLight{X}.z+light{X}.depthValues.x)/light{X}.depthV
 `, shadowsVertex;
 var init_shadowsVertex = __esm(() => {
   init_shaderStore();
-  if (!ShaderStore.IncludesShadersStore[name73]) {
-    ShaderStore.IncludesShadersStore[name73] = shader73;
+  if (!ShaderStore.IncludesShadersStore[name74]) {
+    ShaderStore.IncludesShadersStore[name74] = shader74;
   }
-  shadowsVertex = { name: name73, shader: shader73 };
+  shadowsVertex = { name: name74, shader: shader74 };
 });
 
 // ../../node_modules/@babylonjs/core/Shaders/ShadersInclude/pointCloudVertex.js
-var name74 = "pointCloudVertex", shader74 = `#if defined(POINTSIZE) && !defined(WEBGPU)
+var name75 = "pointCloudVertex", shader75 = `#if defined(POINTSIZE) && !defined(WEBGPU)
 gl_PointSize=pointSize;
 #endif
 `, pointCloudVertex;
 var init_pointCloudVertex = __esm(() => {
   init_shaderStore();
-  if (!ShaderStore.IncludesShadersStore[name74]) {
-    ShaderStore.IncludesShadersStore[name74] = shader74;
+  if (!ShaderStore.IncludesShadersStore[name75]) {
+    ShaderStore.IncludesShadersStore[name75] = shader75;
   }
-  pointCloudVertex = { name: name74, shader: shader74 };
+  pointCloudVertex = { name: name75, shader: shader75 };
 });
 
 // ../../node_modules/@babylonjs/core/Shaders/ShadersInclude/logDepthVertex.js
-var name75 = "logDepthVertex", shader75 = `#ifdef LOGARITHMICDEPTH
+var name76 = "logDepthVertex", shader76 = `#ifdef LOGARITHMICDEPTH
 vFragmentDepth=1.0+gl_Position.w;gl_Position.z=log2(max(0.000001,vFragmentDepth))*logarithmicDepthConstant;
 #endif
 `, logDepthVertex;
 var init_logDepthVertex = __esm(() => {
   init_shaderStore();
-  if (!ShaderStore.IncludesShadersStore[name75]) {
-    ShaderStore.IncludesShadersStore[name75] = shader75;
+  if (!ShaderStore.IncludesShadersStore[name76]) {
+    ShaderStore.IncludesShadersStore[name76] = shader76;
   }
-  logDepthVertex = { name: name75, shader: shader75 };
+  logDepthVertex = { name: name76, shader: shader76 };
 });
 
 // ../../node_modules/@babylonjs/core/Shaders/default.vertex.js
@@ -42923,7 +44294,7 @@ var exports_default_vertex = {};
 __export(exports_default_vertex, {
   defaultVertexShader: () => defaultVertexShader
 });
-var name76 = "defaultVertexShader", shader76 = `#define CUSTOM_VERTEX_EXTENSION
+var name77 = "defaultVertexShader", shader77 = `#define CUSTOM_VERTEX_EXTENSION
 #include<__decl__defaultVertex>
 #define CUSTOM_VERTEX_BEGIN
 attribute vec3 position;
@@ -43077,7 +44448,7 @@ vMainUV2=uv2Updated;
 #include<logDepthVertex>
 #define CUSTOM_VERTEX_MAIN_END
 }
-`, includes5, defaultVertexShader;
+`, includes11, defaultVertexShader;
 var init_default_vertex = __esm(() => {
   init_shaderStore();
   init_decalVertexDeclaration();
@@ -43116,33 +44487,33 @@ var init_default_vertex = __esm(() => {
   init_vertexColorMixing2();
   init_pointCloudVertex();
   init_logDepthVertex();
-  if (!ShaderStore.ShadersStore[name76]) {
-    ShaderStore.ShadersStore[name76] = shader76;
+  if (!ShaderStore.ShadersStore[name77]) {
+    ShaderStore.ShadersStore[name77] = shader77;
   }
-  includes5 = [decalVertexDeclaration, defaultVertexDeclaration, sceneUboDeclaration, meshUboDeclaration, defaultUboDeclaration, uvAttributeDeclaration, helperFunctions, bonesDeclaration, bakedVertexAnimationDeclaration, instancesDeclaration, prePassVertexDeclaration, mainUVVaryingDeclaration, samplerVertexDeclaration, bumpVertexDeclaration, clipPlaneVertexDeclaration, fogVertexDeclaration, lightVxFragmentDeclaration, lightVxUboDeclaration, morphTargetsVertexGlobalDeclaration, morphTargetsVertexDeclaration, logDepthDeclaration, morphTargetsVertexGlobal, morphTargetsVertex, instancesVertex, bonesVertex, bakedVertexAnimation, prePassVertex, uvVariableDeclaration, samplerVertexImplementation, bumpVertex, clipPlaneVertex, fogVertex, shadowsVertex, vertexColorMixing, pointCloudVertex, logDepthVertex];
-  for (const inc of includes5) {
+  includes11 = [decalVertexDeclaration, defaultVertexDeclaration, sceneUboDeclaration, meshUboDeclaration, defaultUboDeclaration, uvAttributeDeclaration, helperFunctions, bonesDeclaration, bakedVertexAnimationDeclaration, instancesDeclaration, prePassVertexDeclaration, mainUVVaryingDeclaration, samplerVertexDeclaration, bumpVertexDeclaration, clipPlaneVertexDeclaration, fogVertexDeclaration, lightVxFragmentDeclaration, lightVxUboDeclaration, morphTargetsVertexGlobalDeclaration, morphTargetsVertexDeclaration, logDepthDeclaration, morphTargetsVertexGlobal, morphTargetsVertex, instancesVertex, bonesVertex, bakedVertexAnimation, prePassVertex, uvVariableDeclaration, samplerVertexImplementation, bumpVertex, clipPlaneVertex, fogVertex, shadowsVertex, vertexColorMixing, pointCloudVertex, logDepthVertex];
+  for (const inc of includes11) {
     if (!ShaderStore.IncludesShadersStore[inc.name]) {
       ShaderStore.IncludesShadersStore[inc.name] = inc.shader;
     }
   }
-  defaultVertexShader = { name: name76, shader: shader76 };
+  defaultVertexShader = { name: name77, shader: shader77 };
 });
 
 // ../../node_modules/@babylonjs/core/Shaders/ShadersInclude/decalFragmentDeclaration.js
-var name77 = "decalFragmentDeclaration", shader77 = `#ifdef DECAL
+var name78 = "decalFragmentDeclaration", shader78 = `#ifdef DECAL
 uniform vec4 vDecalInfos;
 #endif
 `, decalFragmentDeclaration;
 var init_decalFragmentDeclaration = __esm(() => {
   init_shaderStore();
-  if (!ShaderStore.IncludesShadersStore[name77]) {
-    ShaderStore.IncludesShadersStore[name77] = shader77;
+  if (!ShaderStore.IncludesShadersStore[name78]) {
+    ShaderStore.IncludesShadersStore[name78] = shader78;
   }
-  decalFragmentDeclaration = { name: name77, shader: shader77 };
+  decalFragmentDeclaration = { name: name78, shader: shader78 };
 });
 
 // ../../node_modules/@babylonjs/core/Shaders/ShadersInclude/defaultFragmentDeclaration.js
-var name78 = "defaultFragmentDeclaration", shader78 = `uniform vec4 vEyePosition;uniform vec4 vDiffuseColor;uniform vec4 vSpecularColor;uniform vec3 vEmissiveColor;uniform vec3 vAmbientColor;uniform float visibility;
+var name79 = "defaultFragmentDeclaration", shader79 = `uniform vec4 vEyePosition;uniform vec4 vDiffuseColor;uniform vec4 vSpecularColor;uniform vec3 vEmissiveColor;uniform vec3 vAmbientColor;uniform float visibility;
 #ifdef DIFFUSE
 uniform vec2 vDiffuseInfos;
 #endif
@@ -43217,10 +44588,10 @@ uniform vec4 vTextureRepetitionHexTilingParams;
 var init_defaultFragmentDeclaration = __esm(() => {
   init_shaderStore();
   init_decalFragmentDeclaration();
-  if (!ShaderStore.IncludesShadersStore[name78]) {
-    ShaderStore.IncludesShadersStore[name78] = shader78;
+  if (!ShaderStore.IncludesShadersStore[name79]) {
+    ShaderStore.IncludesShadersStore[name79] = shader79;
   }
-  defaultFragmentDeclaration = { name: name78, shader: shader78 };
+  defaultFragmentDeclaration = { name: name79, shader: shader79 };
 });
 
 // ../../node_modules/@babylonjs/core/Shaders/ShadersInclude/objectIdFunctions.js
@@ -43228,7 +44599,7 @@ var exports_objectIdFunctions = {};
 __export(exports_objectIdFunctions, {
   objectIdFunctions: () => objectIdFunctions
 });
-var name79 = "objectIdFunctions", shader79 = `highp vec4 encodeObjectId(highp float objectId) {
+var name80 = "objectIdFunctions", shader80 = `highp vec4 encodeObjectId(highp float objectId) {
 #ifdef PREPASS_OBJECT_ID_R8
 return vec4(objectId/255.0,0.0,0.0,1.0);
 #else
@@ -43242,14 +44613,14 @@ mod(id,256.0)
 `, objectIdFunctions;
 var init_objectIdFunctions = __esm(() => {
   init_shaderStore();
-  if (!ShaderStore.IncludesShadersStore[name79]) {
-    ShaderStore.IncludesShadersStore[name79] = shader79;
+  if (!ShaderStore.IncludesShadersStore[name80]) {
+    ShaderStore.IncludesShadersStore[name80] = shader80;
   }
-  objectIdFunctions = { name: name79, shader: shader79 };
+  objectIdFunctions = { name: name80, shader: shader80 };
 });
 
 // ../../node_modules/@babylonjs/core/Shaders/ShadersInclude/prePassDeclaration.js
-var name80 = "prePassDeclaration", shader80 = `#ifdef PREPASS
+var name81 = "prePassDeclaration", shader81 = `#ifdef PREPASS
 #extension GL_EXT_draw_buffers : require
 #ifdef PREPASS_MESH_BLEND_TAG
 #if {X}>0
@@ -43366,14 +44737,14 @@ uniform highp int meshBlendTag;
 var init_prePassDeclaration = __esm(() => {
   init_shaderStore();
   init_objectIdFunctions();
-  if (!ShaderStore.IncludesShadersStore[name80]) {
-    ShaderStore.IncludesShadersStore[name80] = shader80;
+  if (!ShaderStore.IncludesShadersStore[name81]) {
+    ShaderStore.IncludesShadersStore[name81] = shader81;
   }
-  prePassDeclaration = { name: name80, shader: shader80 };
+  prePassDeclaration = { name: name81, shader: shader81 };
 });
 
 // ../../node_modules/@babylonjs/core/Shaders/ShadersInclude/oitDeclaration.js
-var name81 = "oitDeclaration", shader81 = `#ifdef ORDER_INDEPENDENT_TRANSPARENCY
+var name82 = "oitDeclaration", shader82 = `#ifdef ORDER_INDEPENDENT_TRANSPARENCY
 #extension GL_EXT_draw_buffers : require
 layout(location=0) out vec2 depth; 
 layout(location=1) out vec4 frontColor;layout(location=2) out vec4 backColor;
@@ -43383,10 +44754,10 @@ highp vec4 gl_FragColor;uniform highp sampler2D oitDepthSampler;uniform sampler2
 `, oitDeclaration;
 var init_oitDeclaration = __esm(() => {
   init_shaderStore();
-  if (!ShaderStore.IncludesShadersStore[name81]) {
-    ShaderStore.IncludesShadersStore[name81] = shader81;
+  if (!ShaderStore.IncludesShadersStore[name82]) {
+    ShaderStore.IncludesShadersStore[name82] = shader82;
   }
-  oitDeclaration = { name: name81, shader: shader81 };
+  oitDeclaration = { name: name82, shader: shader82 };
 });
 
 // ../../node_modules/@babylonjs/core/Shaders/ShadersInclude/lightFragmentDeclaration.js
@@ -43394,7 +44765,7 @@ var exports_lightFragmentDeclaration = {};
 __export(exports_lightFragmentDeclaration, {
   lightFragmentDeclaration: () => lightFragmentDeclaration
 });
-var name82 = "lightFragmentDeclaration", shader82 = `#ifdef LIGHT{X}
+var name83 = "lightFragmentDeclaration", shader83 = `#ifdef LIGHT{X}
 uniform vec4 vLightData{X};uniform vec4 vLightDiffuse{X};
 #ifdef SPECULARTERM
 uniform vec4 vLightSpecular{X};
@@ -43471,10 +44842,10 @@ uniform vec2 vSliceData{X};uniform vec2 vSliceRanges{X}[CLUSTLIGHT_SLICES];unifo
 `, lightFragmentDeclaration;
 var init_lightFragmentDeclaration = __esm(() => {
   init_shaderStore();
-  if (!ShaderStore.IncludesShadersStore[name82]) {
-    ShaderStore.IncludesShadersStore[name82] = shader82;
+  if (!ShaderStore.IncludesShadersStore[name83]) {
+    ShaderStore.IncludesShadersStore[name83] = shader83;
   }
-  lightFragmentDeclaration = { name: name82, shader: shader82 };
+  lightFragmentDeclaration = { name: name83, shader: shader83 };
 });
 
 // ../../node_modules/@babylonjs/core/Shaders/ShadersInclude/lightUboDeclaration.js
@@ -43482,7 +44853,7 @@ var exports_lightUboDeclaration = {};
 __export(exports_lightUboDeclaration, {
   lightUboDeclaration: () => lightUboDeclaration
 });
-var name83 = "lightUboDeclaration", shader83 = `#ifdef LIGHT{X}
+var name84 = "lightUboDeclaration", shader84 = `#ifdef LIGHT{X}
 uniform Light{X}
 {vec4 vLightData;vec4 vLightDiffuse;vec4 vLightSpecular;
 #ifdef SPOTLIGHT{X}
@@ -43557,14 +44928,14 @@ uniform mat4 lightMatrix{X};
 `, lightUboDeclaration;
 var init_lightUboDeclaration = __esm(() => {
   init_shaderStore();
-  if (!ShaderStore.IncludesShadersStore[name83]) {
-    ShaderStore.IncludesShadersStore[name83] = shader83;
+  if (!ShaderStore.IncludesShadersStore[name84]) {
+    ShaderStore.IncludesShadersStore[name84] = shader84;
   }
-  lightUboDeclaration = { name: name83, shader: shader83 };
+  lightUboDeclaration = { name: name84, shader: shader84 };
 });
 
 // ../../node_modules/@babylonjs/core/Shaders/ShadersInclude/ltcHelperFunctions.js
-var name84 = "ltcHelperFunctions", shader84 = `vec2 LTCUv( const in vec3 N,const in vec3 V,const in float roughness ) {const float LUTSIZE=64.0;const float LUTSCALE=( LUTSIZE-1.0 )/LUTSIZE;const float LUTBIAS=0.5/LUTSIZE;float dotNV=saturate( dot( N,V ) );vec2 uv=vec2( roughness,sqrt( 1.0-dotNV ) );uv=uv*LUTSCALE+LUTBIAS;return uv;}
+var name85 = "ltcHelperFunctions", shader85 = `vec2 LTCUv( const in vec3 N,const in vec3 V,const in float roughness ) {const float LUTSIZE=64.0;const float LUTSCALE=( LUTSIZE-1.0 )/LUTSIZE;const float LUTBIAS=0.5/LUTSIZE;float dotNV=saturate( dot( N,V ) );vec2 uv=vec2( roughness,sqrt( 1.0-dotNV ) );uv=uv*LUTSCALE+LUTBIAS;return uv;}
 float LTCClippedSphereFormFactor( const in vec3 f ) {float l=length( f );return max( ( l*l+f.z )/( l+1.0 ),0.0 );}
 vec3 LTCEdgeVectorFormFactor( const in vec3 v1,const in vec3 v2 ) {float x=dot( v1,v2 );float y=abs( x );float a=0.8543985+( 0.4965155+0.0145206*y )*y;float b=3.4175940+( 4.1616724+y )*y;float v=a/b;float thetaSintheta=0.0;if( x>0.0 )
 {thetaSintheta=v;}
@@ -43605,14 +44976,14 @@ vec3( t1.z,0,t1.w )
 result.Diffuse=LTCEvaluateWithEmission( normal,viewDir,position,mat3( 1.0 ),rectCoords,texFilteredMap );return result;}`, ltcHelperFunctions;
 var init_ltcHelperFunctions = __esm(() => {
   init_shaderStore();
-  if (!ShaderStore.IncludesShadersStore[name84]) {
-    ShaderStore.IncludesShadersStore[name84] = shader84;
+  if (!ShaderStore.IncludesShadersStore[name85]) {
+    ShaderStore.IncludesShadersStore[name85] = shader85;
   }
-  ltcHelperFunctions = { name: name84, shader: shader84 };
+  ltcHelperFunctions = { name: name85, shader: shader85 };
 });
 
 // ../../node_modules/@babylonjs/core/Shaders/ShadersInclude/clusteredLightingFunctions.js
-var name85 = "clusteredLightingFunctions", shader85 = `struct ClusteredLight {vec4 vLightData;vec4 vLightDiffuse;vec4 vLightSpecular;vec4 vLightDirection;vec4 vLightFalloff;};
+var name86 = "clusteredLightingFunctions", shader86 = `struct ClusteredLight {vec4 vLightData;vec4 vLightDiffuse;vec4 vLightSpecular;vec4 vLightDirection;vec4 vLightFalloff;};
 #define inline
 ClusteredLight getClusteredLight(sampler2D lightDataTexture,int index) {return ClusteredLight(
 texelFetch(lightDataTexture,ivec2(0,index),0),
@@ -43625,10 +44996,10 @@ int getClusteredSliceIndex(vec2 sliceData,float viewDepth) {return int(log(viewD
 `, clusteredLightingFunctions;
 var init_clusteredLightingFunctions = __esm(() => {
   init_shaderStore();
-  if (!ShaderStore.IncludesShadersStore[name85]) {
-    ShaderStore.IncludesShadersStore[name85] = shader85;
+  if (!ShaderStore.IncludesShadersStore[name86]) {
+    ShaderStore.IncludesShadersStore[name86] = shader86;
   }
-  clusteredLightingFunctions = { name: name85, shader: shader85 };
+  clusteredLightingFunctions = { name: name86, shader: shader86 };
 });
 
 // ../../node_modules/@babylonjs/core/Shaders/ShadersInclude/lightsFragmentFunctions.js
@@ -43636,7 +45007,7 @@ var exports_lightsFragmentFunctions = {};
 __export(exports_lightsFragmentFunctions, {
   lightsFragmentFunctions: () => lightsFragmentFunctions
 });
-var name86 = "lightsFragmentFunctions", shader86 = `struct lightingInfo
+var name87 = "lightsFragmentFunctions", shader87 = `struct lightingInfo
 {vec3 diffuse;
 #ifdef SPECULARTERM
 vec3 specular;
@@ -43769,10 +45140,10 @@ var init_lightsFragmentFunctions = __esm(() => {
   init_shaderStore();
   init_ltcHelperFunctions();
   init_clusteredLightingFunctions();
-  if (!ShaderStore.IncludesShadersStore[name86]) {
-    ShaderStore.IncludesShadersStore[name86] = shader86;
+  if (!ShaderStore.IncludesShadersStore[name87]) {
+    ShaderStore.IncludesShadersStore[name87] = shader87;
   }
-  lightsFragmentFunctions = { name: name86, shader: shader86 };
+  lightsFragmentFunctions = { name: name87, shader: shader87 };
 });
 
 // ../../node_modules/@babylonjs/core/Shaders/ShadersInclude/shadowsFragmentFunctions.js
@@ -43780,7 +45151,7 @@ var exports_shadowsFragmentFunctions = {};
 __export(exports_shadowsFragmentFunctions, {
   shadowsFragmentFunctions: () => shadowsFragmentFunctions
 });
-var name87 = "shadowsFragmentFunctions", shader87 = `#ifdef SHADOWS
+var name88 = "shadowsFragmentFunctions", shader88 = `#ifdef SHADOWS
 #if defined(WEBGL2) || defined(WEBGPU) || defined(NATIVE)
 #define TEXTUREFUNC(s,c,l) texture2DLodEXT(s,c,l)
 #else
@@ -44126,14 +45497,14 @@ float computeShadowWithCSMPCSS64(float layer,vec4 vPositionFromLight,float depth
 `, shadowsFragmentFunctions;
 var init_shadowsFragmentFunctions = __esm(() => {
   init_shaderStore();
-  if (!ShaderStore.IncludesShadersStore[name87]) {
-    ShaderStore.IncludesShadersStore[name87] = shader87;
+  if (!ShaderStore.IncludesShadersStore[name88]) {
+    ShaderStore.IncludesShadersStore[name88] = shader88;
   }
-  shadowsFragmentFunctions = { name: name87, shader: shader87 };
+  shadowsFragmentFunctions = { name: name88, shader: shader88 };
 });
 
 // ../../node_modules/@babylonjs/core/Shaders/ShadersInclude/samplerFragmentDeclaration.js
-var name88 = "samplerFragmentDeclaration", shader88 = `#ifdef _DEFINENAME_
+var name89 = "samplerFragmentDeclaration", shader89 = `#ifdef _DEFINENAME_
 #if _DEFINENAME_DIRECTUV==1
 #define v_VARYINGNAME_UV vMainUV1
 #elif _DEFINENAME_DIRECTUV==2
@@ -44154,24 +45525,24 @@ uniform sampler2D _SAMPLERNAME_Sampler;
 `, samplerFragmentDeclaration;
 var init_samplerFragmentDeclaration = __esm(() => {
   init_shaderStore();
-  if (!ShaderStore.IncludesShadersStore[name88]) {
-    ShaderStore.IncludesShadersStore[name88] = shader88;
+  if (!ShaderStore.IncludesShadersStore[name89]) {
+    ShaderStore.IncludesShadersStore[name89] = shader89;
   }
-  samplerFragmentDeclaration = { name: name88, shader: shader88 };
+  samplerFragmentDeclaration = { name: name89, shader: shader89 };
 });
 
 // ../../node_modules/@babylonjs/core/Shaders/ShadersInclude/fresnelFunction.js
-var name89 = "fresnelFunction", shader89 = `#ifdef FRESNEL
+var name90 = "fresnelFunction", shader90 = `#ifdef FRESNEL
 float computeFresnelTerm(vec3 viewDirection,vec3 worldNormal,float bias,float power)
 {float fresnelTerm=pow(bias+abs(dot(viewDirection,worldNormal)),power);return clamp(fresnelTerm,0.,1.);}
 #endif
 `, fresnelFunction;
 var init_fresnelFunction = __esm(() => {
   init_shaderStore();
-  if (!ShaderStore.IncludesShadersStore[name89]) {
-    ShaderStore.IncludesShadersStore[name89] = shader89;
+  if (!ShaderStore.IncludesShadersStore[name90]) {
+    ShaderStore.IncludesShadersStore[name90] = shader90;
   }
-  fresnelFunction = { name: name89, shader: shader89 };
+  fresnelFunction = { name: name90, shader: shader90 };
 });
 
 // ../../node_modules/@babylonjs/core/Shaders/ShadersInclude/reflectionFunction.js
@@ -44179,7 +45550,7 @@ var exports_reflectionFunction = {};
 __export(exports_reflectionFunction, {
   reflectionFunction: () => reflectionFunction
 });
-var name90 = "reflectionFunction", shader90 = `vec3 computeFixedEquirectangularCoords(vec4 worldPos,vec3 worldNormal,vec3 direction)
+var name91 = "reflectionFunction", shader91 = `vec3 computeFixedEquirectangularCoords(vec4 worldPos,vec3 worldNormal,vec3 direction)
 {float lon=atan(direction.z,direction.x);float lat=acos(direction.y);vec2 sphereCoords=vec2(lon,lat)*RECIPROCAL_PI2*2.0;float s=sphereCoords.x*0.5+0.5;float t=sphereCoords.y;return vec3(s,t,0); }
 vec3 computeMirroredFixedEquirectangularCoords(vec4 worldPos,vec3 worldNormal,vec3 direction)
 {float lon=atan(direction.z,direction.x);float lat=acos(direction.y);vec2 sphereCoords=vec2(lon,lat)*RECIPROCAL_PI2*2.0;float s=sphereCoords.x*0.5+0.5;float t=sphereCoords.y;return vec3(1.0-s,t,0); }
@@ -44244,10 +45615,10 @@ return vec3(0,0,0);
 `, reflectionFunction;
 var init_reflectionFunction = __esm(() => {
   init_shaderStore();
-  if (!ShaderStore.IncludesShadersStore[name90]) {
-    ShaderStore.IncludesShadersStore[name90] = shader90;
+  if (!ShaderStore.IncludesShadersStore[name91]) {
+    ShaderStore.IncludesShadersStore[name91] = shader91;
   }
-  reflectionFunction = { name: name90, shader: shader90 };
+  reflectionFunction = { name: name91, shader: shader91 };
 });
 
 // ../../node_modules/@babylonjs/core/Shaders/ShadersInclude/imageProcessingDeclaration.js
@@ -44255,7 +45626,7 @@ var exports_imageProcessingDeclaration = {};
 __export(exports_imageProcessingDeclaration, {
   imageProcessingDeclaration: () => imageProcessingDeclaration
 });
-var name91 = "imageProcessingDeclaration", shader91 = `#ifdef EXPOSURE
+var name92 = "imageProcessingDeclaration", shader92 = `#ifdef EXPOSURE
 uniform float exposureLinear;
 #endif
 #ifdef CONTRAST
@@ -44287,10 +45658,10 @@ uniform float ditherIntensity;
 `, imageProcessingDeclaration;
 var init_imageProcessingDeclaration = __esm(() => {
   init_shaderStore();
-  if (!ShaderStore.IncludesShadersStore[name91]) {
-    ShaderStore.IncludesShadersStore[name91] = shader91;
+  if (!ShaderStore.IncludesShadersStore[name92]) {
+    ShaderStore.IncludesShadersStore[name92] = shader92;
   }
-  imageProcessingDeclaration = { name: name91, shader: shader91 };
+  imageProcessingDeclaration = { name: name92, shader: shader92 };
 });
 
 // ../../node_modules/@babylonjs/core/Shaders/ShadersInclude/imageProcessingFunctions.js
@@ -44298,7 +45669,7 @@ var exports_imageProcessingFunctions = {};
 __export(exports_imageProcessingFunctions, {
   imageProcessingFunctions: () => imageProcessingFunctions
 });
-var name92 = "imageProcessingFunctions", shader92 = `#if defined(COLORGRADING) && !defined(COLORGRADING3D)
+var name93 = "imageProcessingFunctions", shader93 = `#if defined(COLORGRADING) && !defined(COLORGRADING3D)
 /** 
 * Polyfill for SAMPLE_TEXTURE_3D,which is unsupported in WebGL.
 * sampler3dSetting.x=textureOffset (0.5/textureSize).
@@ -44392,14 +45763,14 @@ float rand=getRand(gl_FragCoord.xy*vInverseScreenSize);float dither=mix(-ditherI
 return result;}`, imageProcessingFunctions;
 var init_imageProcessingFunctions = __esm(() => {
   init_shaderStore();
-  if (!ShaderStore.IncludesShadersStore[name92]) {
-    ShaderStore.IncludesShadersStore[name92] = shader92;
+  if (!ShaderStore.IncludesShadersStore[name93]) {
+    ShaderStore.IncludesShadersStore[name93] = shader93;
   }
-  imageProcessingFunctions = { name: name92, shader: shader92 };
+  imageProcessingFunctions = { name: name93, shader: shader93 };
 });
 
 // ../../node_modules/@babylonjs/core/Shaders/ShadersInclude/textureRepetitionFunctions.js
-var name93 = "textureRepetitionFunctions", shader93 = `#if TEXTURE_REPETITION_MODE>0
+var name94 = "textureRepetitionFunctions", shader94 = `#if TEXTURE_REPETITION_MODE>0
 vec4 _texRepHash4(vec2 p) {return fract(sin(vec4(
 1.0+dot(p,vec2(37.0,17.0)),
 2.0+dot(p,vec2(11.0,47.0)),
@@ -44443,10 +45814,10 @@ float mean=0.3;vec4 res=mean+(va-wt*mean)/sqrt(w2);return mix(va/wt,res,0.4);}
 `, textureRepetitionFunctions;
 var init_textureRepetitionFunctions = __esm(() => {
   init_shaderStore();
-  if (!ShaderStore.IncludesShadersStore[name93]) {
-    ShaderStore.IncludesShadersStore[name93] = shader93;
+  if (!ShaderStore.IncludesShadersStore[name94]) {
+    ShaderStore.IncludesShadersStore[name94] = shader94;
   }
-  textureRepetitionFunctions = { name: name93, shader: shader93 };
+  textureRepetitionFunctions = { name: name94, shader: shader94 };
 });
 
 // ../../node_modules/@babylonjs/core/Shaders/ShadersInclude/bumpFragmentMainFunctions.js
@@ -44454,12 +45825,12 @@ var exports_bumpFragmentMainFunctions = {};
 __export(exports_bumpFragmentMainFunctions, {
   bumpFragmentMainFunctions: () => bumpFragmentMainFunctions
 });
-var name94 = "bumpFragmentMainFunctions", shader94 = `#ifndef TEXRD_DEFINED
+var name95 = "bumpFragmentMainFunctions", shader95 = `#ifndef TEXRD_DEFINED
 #define TEXRD(s,uv) texture2D(s,uv)
 #define TEXRD_DEFINED
 #endif
-#if defined(BUMP) || defined(CLEARCOAT_BUMP) || defined(ANISOTROPIC) || defined(DETAIL)
-#if defined(TANGENT) && defined(NORMAL) 
+#if defined(BUMP) || defined(BENTNORMAL) || defined(CLEARCOAT_BUMP) || defined(ANISOTROPIC) || defined(DETAIL)
+#if defined(TANGENT) && defined(NORMAL)
 varying mat3 vTBN;
 #endif
 #ifdef OBJECTSPACE_NORMALMAP
@@ -44522,10 +45893,10 @@ mat3 cotangent_frame(vec3 normal,vec3 p,vec2 uv,vec2 tangentSpaceParams)
 `, bumpFragmentMainFunctions;
 var init_bumpFragmentMainFunctions = __esm(() => {
   init_shaderStore();
-  if (!ShaderStore.IncludesShadersStore[name94]) {
-    ShaderStore.IncludesShadersStore[name94] = shader94;
+  if (!ShaderStore.IncludesShadersStore[name95]) {
+    ShaderStore.IncludesShadersStore[name95] = shader95;
   }
-  bumpFragmentMainFunctions = { name: name94, shader: shader94 };
+  bumpFragmentMainFunctions = { name: name95, shader: shader95 };
 });
 
 // ../../node_modules/@babylonjs/core/Shaders/ShadersInclude/bumpFragmentFunctions.js
@@ -44533,7 +45904,7 @@ var exports_bumpFragmentFunctions = {};
 __export(exports_bumpFragmentFunctions, {
   bumpFragmentFunctions: () => bumpFragmentFunctions
 });
-var name95 = "bumpFragmentFunctions", shader95 = `#if defined(BUMP)
+var name96 = "bumpFragmentFunctions", shader96 = `#if defined(BUMP)
 #include<samplerFragmentDeclaration>(_DEFINENAME_,BUMP,_VARYINGNAME_,Bump,_SAMPLERNAME_,bump)
 #endif
 #if defined(DETAIL)
@@ -44567,10 +45938,10 @@ return -texCoordOffset;
 var init_bumpFragmentFunctions = __esm(() => {
   init_shaderStore();
   init_samplerFragmentDeclaration();
-  if (!ShaderStore.IncludesShadersStore[name95]) {
-    ShaderStore.IncludesShadersStore[name95] = shader95;
+  if (!ShaderStore.IncludesShadersStore[name96]) {
+    ShaderStore.IncludesShadersStore[name96] = shader96;
   }
-  bumpFragmentFunctions = { name: name95, shader: shader95 };
+  bumpFragmentFunctions = { name: name96, shader: shader96 };
 });
 
 // ../../node_modules/@babylonjs/core/Shaders/ShadersInclude/bumpFragment.js
@@ -44578,7 +45949,7 @@ var exports_bumpFragment = {};
 __export(exports_bumpFragment, {
   bumpFragment: () => bumpFragment
 });
-var name96 = "bumpFragment", shader96 = `vec2 uvOffset=vec2(0.0,0.0);
+var name97 = "bumpFragment", shader97 = `vec2 uvOffset=vec2(0.0,0.0);
 #if defined(BUMP) || defined(PARALLAX) || defined(DETAIL)
 #ifdef NORMALXYSCALE
 float normalScale=1.0;
@@ -44633,14 +46004,14 @@ detailNormal.xy*=vDetailInfos.z;normalW=perturbNormalBase(TBN,detailNormal,vDeta
 `, bumpFragment;
 var init_bumpFragment = __esm(() => {
   init_shaderStore();
-  if (!ShaderStore.IncludesShadersStore[name96]) {
-    ShaderStore.IncludesShadersStore[name96] = shader96;
+  if (!ShaderStore.IncludesShadersStore[name97]) {
+    ShaderStore.IncludesShadersStore[name97] = shader97;
   }
-  bumpFragment = { name: name96, shader: shader96 };
+  bumpFragment = { name: name97, shader: shader97 };
 });
 
 // ../../node_modules/@babylonjs/core/Shaders/ShadersInclude/decalFragment.js
-var name97 = "decalFragment", shader97 = `#ifdef DECAL
+var name98 = "decalFragment", shader98 = `#ifdef DECAL
 #ifdef GAMMADECAL
 decalColor.rgb=toLinearSpace(decalColor.rgb);
 #endif
@@ -44652,14 +46023,14 @@ surfaceAlbedo.rgb=mix(surfaceAlbedo.rgb,decalColor.rgb,decalColor.a);
 `, decalFragment;
 var init_decalFragment = __esm(() => {
   init_shaderStore();
-  if (!ShaderStore.IncludesShadersStore[name97]) {
-    ShaderStore.IncludesShadersStore[name97] = shader97;
+  if (!ShaderStore.IncludesShadersStore[name98]) {
+    ShaderStore.IncludesShadersStore[name98] = shader98;
   }
-  decalFragment = { name: name97, shader: shader97 };
+  decalFragment = { name: name98, shader: shader98 };
 });
 
 // ../../node_modules/@babylonjs/core/Shaders/ShadersInclude/defaultFragmentAlpha.js
-var name98 = "defaultFragmentAlpha", shader98 = `#ifdef OPACITY
+var name99 = "defaultFragmentAlpha", shader99 = `#ifdef OPACITY
 vec4 opacityMap=TEXRD(opacitySampler,vOpacityUV+uvOffset);
 #ifdef OPACITYRGB
 opacityMap.rgb=opacityMap.rgb*vec3(0.3,0.59,0.11);alpha*=(opacityMap.x+opacityMap.y+opacityMap.z)* vOpacityInfos.y;
@@ -44685,23 +46056,23 @@ alpha=1.0;
 `, defaultFragmentAlpha;
 var init_defaultFragmentAlpha = __esm(() => {
   init_shaderStore();
-  if (!ShaderStore.IncludesShadersStore[name98]) {
-    ShaderStore.IncludesShadersStore[name98] = shader98;
+  if (!ShaderStore.IncludesShadersStore[name99]) {
+    ShaderStore.IncludesShadersStore[name99] = shader99;
   }
-  defaultFragmentAlpha = { name: name98, shader: shader98 };
+  defaultFragmentAlpha = { name: name99, shader: shader99 };
 });
 
 // ../../node_modules/@babylonjs/core/Shaders/ShadersInclude/depthPrePass.js
-var name99 = "depthPrePass", shader99 = `#ifdef DEPTHPREPASS
+var name100 = "depthPrePass", shader100 = `#ifdef DEPTHPREPASS
 gl_FragColor=vec4(0.,0.,0.,1.0);return;
 #endif
 `, depthPrePass;
 var init_depthPrePass = __esm(() => {
   init_shaderStore();
-  if (!ShaderStore.IncludesShadersStore[name99]) {
-    ShaderStore.IncludesShadersStore[name99] = shader99;
+  if (!ShaderStore.IncludesShadersStore[name100]) {
+    ShaderStore.IncludesShadersStore[name100] = shader100;
   }
-  depthPrePass = { name: name99, shader: shader99 };
+  depthPrePass = { name: name100, shader: shader100 };
 });
 
 // ../../node_modules/@babylonjs/core/Shaders/ShadersInclude/lightFragment.js
@@ -44709,7 +46080,7 @@ var exports_lightFragment = {};
 __export(exports_lightFragment, {
   lightFragment: () => lightFragment
 });
-var name100 = "lightFragment", shader100 = `#ifdef LIGHT{X}
+var name101 = "lightFragment", shader101 = `#ifdef LIGHT{X}
 #if defined(SHADOWONLY) || defined(LIGHTMAP) && defined(LIGHTMAPEXCLUDED{X}) && defined(LIGHTMAPNOSPECULAR{X})
 #else
 vec4 diffuse{X}=light{X}.vLightDiffuse;
@@ -45090,27 +46461,27 @@ sheenBase+=info.sheen.rgb*shadow;
 `, lightFragment;
 var init_lightFragment = __esm(() => {
   init_shaderStore();
-  if (!ShaderStore.IncludesShadersStore[name100]) {
-    ShaderStore.IncludesShadersStore[name100] = shader100;
+  if (!ShaderStore.IncludesShadersStore[name101]) {
+    ShaderStore.IncludesShadersStore[name101] = shader101;
   }
-  lightFragment = { name: name100, shader: shader100 };
+  lightFragment = { name: name101, shader: shader101 };
 });
 
 // ../../node_modules/@babylonjs/core/Shaders/ShadersInclude/logDepthFragment.js
-var name101 = "logDepthFragment", shader101 = `#ifdef LOGARITHMICDEPTH
+var name102 = "logDepthFragment", shader102 = `#ifdef LOGARITHMICDEPTH
 gl_FragDepthEXT=log2(vFragmentDepth)*logarithmicDepthConstant*0.5;
 #endif
 `, logDepthFragment;
 var init_logDepthFragment = __esm(() => {
   init_shaderStore();
-  if (!ShaderStore.IncludesShadersStore[name101]) {
-    ShaderStore.IncludesShadersStore[name101] = shader101;
+  if (!ShaderStore.IncludesShadersStore[name102]) {
+    ShaderStore.IncludesShadersStore[name102] = shader102;
   }
-  logDepthFragment = { name: name101, shader: shader101 };
+  logDepthFragment = { name: name102, shader: shader102 };
 });
 
 // ../../node_modules/@babylonjs/core/Shaders/ShadersInclude/oitFragment.js
-var name102 = "oitFragment", shader102 = `#ifdef ORDER_INDEPENDENT_TRANSPARENCY
+var name103 = "oitFragment", shader103 = `#ifdef ORDER_INDEPENDENT_TRANSPARENCY
 float fragDepth=gl_FragCoord.z; 
 #ifdef ORDER_INDEPENDENT_TRANSPARENCY_16BITS
 uint halfFloat=packHalf2x16(vec2(fragDepth));vec2 full=unpackHalf2x16(halfFloat);fragDepth=full.x;
@@ -45138,10 +46509,10 @@ depth.rg=vec2(-fragDepth,fragDepth);return;}
 `, oitFragment;
 var init_oitFragment = __esm(() => {
   init_shaderStore();
-  if (!ShaderStore.IncludesShadersStore[name102]) {
-    ShaderStore.IncludesShadersStore[name102] = shader102;
+  if (!ShaderStore.IncludesShadersStore[name103]) {
+    ShaderStore.IncludesShadersStore[name103] = shader103;
   }
-  oitFragment = { name: name102, shader: shader102 };
+  oitFragment = { name: name103, shader: shader103 };
 });
 
 // ../../node_modules/@babylonjs/core/Shaders/default.fragment.js
@@ -45149,7 +46520,7 @@ var exports_default_fragment = {};
 __export(exports_default_fragment, {
   defaultPixelShader: () => defaultPixelShader
 });
-var name103 = "defaultPixelShader", shader103 = `#define CUSTOM_FRAGMENT_EXTENSION
+var name104 = "defaultPixelShader", shader104 = `#define CUSTOM_FRAGMENT_EXTENSION
 #include<__decl__defaultFragment>
 #if defined(BUMP) || !defined(NORMAL)
 #extension GL_OES_standard_derivatives : enable
@@ -45492,7 +46863,7 @@ if (fragDepth==nearestDepth) {frontColor.rgb+=color.rgb*color.a*alphaMultiplier;
 #endif
 #define CUSTOM_FRAGMENT_MAIN_END
 }
-`, includes6, defaultPixelShader;
+`, includes12, defaultPixelShader;
 var init_default_fragment = __esm(() => {
   init_shaderStore();
   init_decalFragmentDeclaration();
@@ -45531,20 +46902,20 @@ var init_default_fragment = __esm(() => {
   init_logDepthFragment();
   init_fogFragment2();
   init_oitFragment();
-  if (!ShaderStore.ShadersStore[name103]) {
-    ShaderStore.ShadersStore[name103] = shader103;
+  if (!ShaderStore.ShadersStore[name104]) {
+    ShaderStore.ShadersStore[name104] = shader104;
   }
-  includes6 = [decalFragmentDeclaration, defaultFragmentDeclaration, sceneUboDeclaration, meshUboDeclaration, defaultUboDeclaration, objectIdFunctions, prePassDeclaration, oitDeclaration, mainUVVaryingDeclaration, helperFunctions, lightFragmentDeclaration, lightUboDeclaration, ltcHelperFunctions, clusteredLightingFunctions, lightsFragmentFunctions, shadowsFragmentFunctions, samplerFragmentDeclaration, fresnelFunction, reflectionFunction, imageProcessingDeclaration, imageProcessingFunctions, textureRepetitionFunctions, bumpFragmentMainFunctions, bumpFragmentFunctions, clipPlaneFragmentDeclaration, logDepthDeclaration, fogFragmentDeclaration, clipPlaneFragment, bumpFragment, decalFragment, defaultFragmentAlpha, depthPrePass, lightFragment, logDepthFragment, fogFragment, oitFragment];
-  for (const inc of includes6) {
+  includes12 = [decalFragmentDeclaration, defaultFragmentDeclaration, sceneUboDeclaration, meshUboDeclaration, defaultUboDeclaration, objectIdFunctions, prePassDeclaration, oitDeclaration, mainUVVaryingDeclaration, helperFunctions, lightFragmentDeclaration, lightUboDeclaration, ltcHelperFunctions, clusteredLightingFunctions, lightsFragmentFunctions, shadowsFragmentFunctions, samplerFragmentDeclaration, fresnelFunction, reflectionFunction, imageProcessingDeclaration, imageProcessingFunctions, textureRepetitionFunctions, bumpFragmentMainFunctions, bumpFragmentFunctions, clipPlaneFragmentDeclaration, logDepthDeclaration, fogFragmentDeclaration, clipPlaneFragment, bumpFragment, decalFragment, defaultFragmentAlpha, depthPrePass, lightFragment, logDepthFragment, fogFragment, oitFragment];
+  for (const inc of includes12) {
     if (!ShaderStore.IncludesShadersStore[inc.name]) {
       ShaderStore.IncludesShadersStore[inc.name] = inc.shader;
     }
   }
-  defaultPixelShader = { name: name103, shader: shader103 };
+  defaultPixelShader = { name: name104, shader: shader104 };
 });
 
 // ../../node_modules/@babylonjs/core/ShadersWGSL/ShadersInclude/sceneUboDeclaration.js
-var name104 = "sceneUboDeclaration", shader104 = `struct Scene {viewProjection : mat4x4<f32>,
+var name105 = "sceneUboDeclaration", shader105 = `struct Scene {viewProjection : mat4x4<f32>,
 #ifdef MULTIVIEW
 viewProjectionR : mat4x4<f32>,
 #endif 
@@ -45559,27 +46930,27 @@ var<uniform> scene : Scene;
 `, sceneUboDeclarationWGSL;
 var init_sceneUboDeclaration2 = __esm(() => {
   init_shaderStore();
-  if (!ShaderStore.IncludesShadersStoreWGSL[name104]) {
-    ShaderStore.IncludesShadersStoreWGSL[name104] = shader104;
+  if (!ShaderStore.IncludesShadersStoreWGSL[name105]) {
+    ShaderStore.IncludesShadersStoreWGSL[name105] = shader105;
   }
-  sceneUboDeclarationWGSL = { name: name104, shader: shader104 };
+  sceneUboDeclarationWGSL = { name: name105, shader: shader105 };
 });
 
 // ../../node_modules/@babylonjs/core/ShadersWGSL/ShadersInclude/meshUboDeclaration.js
-var name105 = "meshUboDeclaration", shader105 = `struct Mesh {world : mat4x4<f32>,
+var name106 = "meshUboDeclaration", shader106 = `struct Mesh {world : mat4x4<f32>,
 visibility : f32,};var<uniform> mesh : Mesh;
 #define WORLD_UBO
 `, meshUboDeclarationWGSL;
 var init_meshUboDeclaration2 = __esm(() => {
   init_shaderStore();
-  if (!ShaderStore.IncludesShadersStoreWGSL[name105]) {
-    ShaderStore.IncludesShadersStoreWGSL[name105] = shader105;
+  if (!ShaderStore.IncludesShadersStoreWGSL[name106]) {
+    ShaderStore.IncludesShadersStoreWGSL[name106] = shader106;
   }
-  meshUboDeclarationWGSL = { name: name105, shader: shader105 };
+  meshUboDeclarationWGSL = { name: name106, shader: shader106 };
 });
 
 // ../../node_modules/@babylonjs/core/ShadersWGSL/ShadersInclude/defaultUboDeclaration.js
-var name106 = "defaultUboDeclaration", shader106 = `uniform diffuseLeftColor: vec4f;uniform diffuseRightColor: vec4f;uniform opacityParts: vec4f;uniform reflectionLeftColor: vec4f;uniform reflectionRightColor: vec4f;uniform refractionLeftColor: vec4f;uniform refractionRightColor: vec4f;uniform emissiveLeftColor: vec4f;uniform emissiveRightColor: vec4f;uniform vDiffuseInfos: vec2f;uniform vAmbientInfos: vec2f;uniform vOpacityInfos: vec2f;uniform vEmissiveInfos: vec2f;uniform vLightmapInfos: vec2f;uniform vSpecularInfos: vec2f;uniform vBumpInfos: vec3f;uniform diffuseMatrix: mat4x4f;uniform ambientMatrix: mat4x4f;uniform opacityMatrix: mat4x4f;uniform emissiveMatrix: mat4x4f;uniform lightmapMatrix: mat4x4f;uniform specularMatrix: mat4x4f;uniform bumpMatrix: mat4x4f;uniform vTangentSpaceParams: vec2f;uniform pointSize: f32;uniform alphaCutOff: f32;uniform refractionMatrix: mat4x4f;uniform vRefractionInfos: vec4f;uniform vRefractionPosition: vec3f;uniform vRefractionSize: vec3f;uniform vSpecularColor: vec4f;uniform vEmissiveColor: vec3f;uniform vDiffuseColor: vec4f;uniform vAmbientColor: vec3f;uniform cameraInfo: vec4f;uniform vTextureRepetitionHexTilingParams: vec4f;uniform vReflectionInfos: vec2f;uniform reflectionMatrix: mat4x4f;uniform vReflectionPosition: vec3f;uniform vReflectionSize: vec3f;
+var name107 = "defaultUboDeclaration", shader107 = `uniform diffuseLeftColor: vec4f;uniform diffuseRightColor: vec4f;uniform opacityParts: vec4f;uniform reflectionLeftColor: vec4f;uniform reflectionRightColor: vec4f;uniform refractionLeftColor: vec4f;uniform refractionRightColor: vec4f;uniform emissiveLeftColor: vec4f;uniform emissiveRightColor: vec4f;uniform vDiffuseInfos: vec2f;uniform vAmbientInfos: vec2f;uniform vOpacityInfos: vec2f;uniform vEmissiveInfos: vec2f;uniform vLightmapInfos: vec2f;uniform vSpecularInfos: vec2f;uniform vBumpInfos: vec3f;uniform diffuseMatrix: mat4x4f;uniform ambientMatrix: mat4x4f;uniform opacityMatrix: mat4x4f;uniform emissiveMatrix: mat4x4f;uniform lightmapMatrix: mat4x4f;uniform specularMatrix: mat4x4f;uniform bumpMatrix: mat4x4f;uniform vTangentSpaceParams: vec2f;uniform pointSize: f32;uniform alphaCutOff: f32;uniform refractionMatrix: mat4x4f;uniform vRefractionInfos: vec4f;uniform vRefractionPosition: vec3f;uniform vRefractionSize: vec3f;uniform vSpecularColor: vec4f;uniform vEmissiveColor: vec3f;uniform vDiffuseColor: vec4f;uniform vAmbientColor: vec3f;uniform cameraInfo: vec4f;uniform vTextureRepetitionHexTilingParams: vec4f;uniform vReflectionInfos: vec2f;uniform reflectionMatrix: mat4x4f;uniform vReflectionPosition: vec3f;uniform vReflectionSize: vec3f;
 #define ADDITIONAL_UBO_DECLARATION
 #include<sceneUboDeclaration>
 #include<meshUboDeclaration>
@@ -45588,123 +46959,23 @@ var init_defaultUboDeclaration2 = __esm(() => {
   init_shaderStore();
   init_sceneUboDeclaration2();
   init_meshUboDeclaration2();
-  if (!ShaderStore.IncludesShadersStoreWGSL[name106]) {
-    ShaderStore.IncludesShadersStoreWGSL[name106] = shader106;
+  if (!ShaderStore.IncludesShadersStoreWGSL[name107]) {
+    ShaderStore.IncludesShadersStoreWGSL[name107] = shader107;
   }
-  defaultUboDeclarationWGSL = { name: name106, shader: shader106 };
+  defaultUboDeclarationWGSL = { name: name107, shader: shader107 };
 });
 
 // ../../node_modules/@babylonjs/core/ShadersWGSL/ShadersInclude/uvAttributeDeclaration.js
-var name107 = "uvAttributeDeclaration", shader107 = `#if defined(UV{X}) && !defined(USE_VERTEX_PULLING)
+var name108 = "uvAttributeDeclaration", shader108 = `#if defined(UV{X}) && !defined(USE_VERTEX_PULLING)
 attribute uv{X}: vec2f;
 #endif
 `, uvAttributeDeclarationWGSL;
 var init_uvAttributeDeclaration2 = __esm(() => {
   init_shaderStore();
-  if (!ShaderStore.IncludesShadersStoreWGSL[name107]) {
-    ShaderStore.IncludesShadersStoreWGSL[name107] = shader107;
-  }
-  uvAttributeDeclarationWGSL = { name: name107, shader: shader107 };
-});
-
-// ../../node_modules/@babylonjs/core/ShadersWGSL/ShadersInclude/helperFunctions.js
-var exports_helperFunctions2 = {};
-__export(exports_helperFunctions2, {
-  helperFunctionsWGSL: () => helperFunctionsWGSL
-});
-var name108 = "helperFunctions", shader108 = `const PI: f32=3.1415926535897932384626433832795;const TWO_PI: f32=6.283185307179586;const HALF_PI: f32=1.5707963267948966;const RECIPROCAL_PI: f32=0.3183098861837907;const RECIPROCAL_PI2: f32=0.15915494309189535;const RECIPROCAL_PI4: f32=0.07957747154594767;const HALF_MIN: f32=5.96046448e-08; 
-const LinearEncodePowerApprox: f32=2.2;const GammaEncodePowerApprox: f32=1.0/LinearEncodePowerApprox;const LuminanceEncodeApprox: vec3f=vec3f(0.2126,0.7152,0.0722);const Epsilon:f32=0.0000001;fn square(x: f32)->f32 {return x*x;}
-fn saturate(x: f32)->f32 {return clamp(x,0.0,1.0);}
-fn saturateVec3(x: vec3f)->vec3f {return clamp(x,vec3f(),vec3f(1.0));}
-fn saturateEps(x: f32)->f32 {return clamp(x,Epsilon,1.0);}
-fn maxEps(x: f32)->f32 {return max(x,Epsilon);}
-fn maxEpsVec3(x: vec3f)->vec3f {return max(x,vec3f(Epsilon));}
-fn absEps(x: f32)->f32 {return abs(x)+Epsilon;}
-fn transposeMat3(inMatrix: mat3x3f)->mat3x3f {let i0: vec3f=inMatrix[0];let i1: vec3f=inMatrix[1];let i2: vec3f=inMatrix[2];let outMatrix:mat3x3f=mat3x3f(
-vec3(i0.x,i1.x,i2.x),
-vec3(i0.y,i1.y,i2.y),
-vec3(i0.z,i1.z,i2.z)
-);return outMatrix;}
-fn inverseMat3(inMatrix: mat3x3f)->mat3x3f {let a00: f32=inMatrix[0][0];let a01: f32=inMatrix[0][1];let a02: f32=inMatrix[0][2];let a10: f32=inMatrix[1][0];let a11: f32=inMatrix[1][1];let a12: f32=inMatrix[1][2];let a20: f32=inMatrix[2][0];let a21: f32=inMatrix[2][1];let a22: f32=inMatrix[2][2];let b01: f32=a22*a11-a12*a21;let b11: f32=-a22*a10+a12*a20;let b21: f32=a21*a10-a11*a20;let det: f32=a00*b01+a01*b11+a02*b21;return mat3x3f(b01/det,(-a22*a01+a02*a21)/det,(a12*a01-a02*a11)/det,
-b11/det,(a22*a00-a02*a20)/det,(-a12*a00+a02*a10)/det,
-b21/det,(-a21*a00+a01*a20)/det,(a11*a00-a01*a10)/det);}
-#if USE_EXACT_SRGB_CONVERSIONS
-fn toLinearSpaceExact(color: vec3f)->vec3f
-{let nearZeroSection: vec3f=0.0773993808*color;let remainingSection: vec3f=pow(0.947867299*(color+vec3f(0.055)),vec3f(2.4));return select(remainingSection,nearZeroSection,color<=vec3f(0.04045));}
-fn toGammaSpaceExact(color: vec3f)->vec3f
-{let nearZeroSection: vec3f=12.92*color;let remainingSection: vec3f=1.055*pow(color,vec3f(0.41666))-vec3f(0.055);return select(remainingSection,nearZeroSection,color<=vec3f(0.0031308));}
-#endif
-fn toLinearSpace(color: f32)->f32
-{
-#if USE_EXACT_SRGB_CONVERSIONS
-var nearZeroSection=0.0773993808*color;var remainingSection=pow(0.947867299*(color+0.055),2.4);return select(remainingSection,nearZeroSection,color<=0.04045);
-#else
-return pow(color,LinearEncodePowerApprox);
-#endif
-}
-fn toLinearSpaceVec3(color: vec3f)->vec3f
-{
-#if USE_EXACT_SRGB_CONVERSIONS
-return toLinearSpaceExact(color);
-#else
-return pow(color,vec3f(LinearEncodePowerApprox));
-#endif
-}
-fn toLinearSpaceVec4(color: vec4<f32>)->vec4<f32>
-{
-#if USE_EXACT_SRGB_CONVERSIONS
-return vec4f(toLinearSpaceExact(color.rgb),color.a);
-#else
-return vec4f(pow(color.rgb,vec3f(LinearEncodePowerApprox)),color.a);
-#endif
-}
-fn toGammaSpace(color: vec4<f32>)->vec4<f32>
-{
-#if USE_EXACT_SRGB_CONVERSIONS
-return vec4<f32>(toGammaSpaceExact(color.rgb),color.a);
-#else
-return vec4<f32>(pow(color.rgb,vec3f(GammaEncodePowerApprox)),color.a);
-#endif
-}
-fn toGammaSpaceVec3(color: vec3f)->vec3f
-{
-#if USE_EXACT_SRGB_CONVERSIONS
-return toGammaSpaceExact(color);
-#else
-return pow(color,vec3f(GammaEncodePowerApprox));
-#endif
-}
-fn squareVec3(value: vec3f)->vec3f
-{return value*value;}
-fn pow5(value: f32)->f32 {let sq: f32=value*value;return sq*sq*value;}
-fn double_refract(I: vec3f,N: vec3f,eta: f32)->vec3f {let Tfront: vec3f=refract(I,N,1.0/eta);let Nback: vec3f=normalize(reflect(N,Tfront));return refract(Tfront,-Nback,eta);}
-fn getLuminanceUnclamped(color: vec3f)->f32
-{return dot(color,LuminanceEncodeApprox);}
-fn getLuminance(color: vec3f)->f32
-{return saturate(getLuminanceUnclamped(color));}
-fn getRand(seed: vec2<f32>)->f32 {return fract(sin(dot(seed.xy ,vec2<f32>(12.9898,78.233)))*43758.5453);}
-fn dither(seed: vec2<f32>,varianceAmount: f32)->f32 {let rand: f32=getRand(seed);let normVariance: f32=varianceAmount/255.0;let dither: f32=mix(-normVariance,normVariance,rand);return dither;}
-const rgbdMaxRange: f32=255.0;fn toRGBD(color: vec3f)->vec4<f32> {let maxRGB: f32=max(max(color.r,max(color.g,color.b)),Epsilon);var D: f32 =max(rgbdMaxRange/maxRGB,1.);D =clamp(floor(D)/255.0,0.,1.);var rgb: vec3f =color.rgb*D;rgb=toGammaSpaceVec3(rgb);return vec4<f32>(saturateVec3(rgb),D);}
-fn fromRGBD(rgbd: vec4<f32>)->vec3f {let rgb=toLinearSpaceVec3(rgbd.rgb);return rgb/rgbd.a;}
-fn parallaxCorrectNormal(vertexPos: vec3f,origVec: vec3f,cubeSize: vec3f,cubePos: vec3f)->vec3f {let invOrigVec: vec3f=vec3f(1.)/origVec;let halfSize: vec3f=cubeSize*0.5;let intersecAtMaxPlane: vec3f=(cubePos+halfSize-vertexPos)*invOrigVec;let intersecAtMinPlane: vec3f=(cubePos-halfSize-vertexPos)*invOrigVec;let largestIntersec: vec3f=max(intersecAtMaxPlane,intersecAtMinPlane);let distance: f32=min(min(largestIntersec.x,largestIntersec.y),largestIntersec.z);let intersectPositionWS: vec3f=vertexPos+origVec*distance;return intersectPositionWS-cubePos;}
-fn equirectangularToCubemapDirection(uv : vec2f)->vec3f {var longitude : f32=uv.x*TWO_PI-PI;var latitude : f32=HALF_PI-uv.y*PI;var direction : vec3f;direction.x=cos(latitude)*sin(longitude);direction.y=sin(latitude);direction.z=cos(latitude)*cos(longitude);return direction;}
-fn sqrtClamped(value: f32)->f32 {return sqrt(max(value,0.));}
-fn avg(value: vec3f)->f32 {return dot(value,vec3f(0.333333333));}
-fn singleScatterToMultiScatterAlbedo(rho_ss: vec3f)->vec3f {let s: vec3f=sqrt(max(vec3f(1.0)-rho_ss,vec3f(0.0)));return (vec3f(1.0)-s)*(vec3f(1.0)-vec3f(0.139)*s)/(vec3f(1.0)+vec3f(1.17)*s);}
-fn multiScatterToSingleScatterAlbedo(rho_ms: vec3f)->vec3f {var s: vec3f=4.09712f+4.20863f*rho_ms-sqrt(9.59217f+41.6808f*rho_ms+17.7126f*rho_ms*rho_ms);s=select(s,vec3f(1.0f),rho_ms<=vec3f(0.0f));return 1.0f-s*s;}
-fn multiScatterToSingleScatterAlbedoWithAniso(rho_ms: vec3f,aniso: f32)->vec3f {var s: vec3f=4.09712+4.20863f*rho_ms-sqrt(9.59217f+41.6808f*rho_ms+17.7126f*rho_ms*rho_ms);s=select(s,vec3f(1.0f),rho_ms<=vec3f(0.0f));return (vec3f(1.0f)-s*s)/maxEpsVec3(vec3f(1.0f)-vec3f(aniso)*s*s);}
-fn min3(v: vec3f)->f32 {return min(v.x,min(v.y,v.z));}
-fn max3(v: vec3f)->f32 {return max(v.x,max(v.y,v.z));}
-fn uint2float(i: u32)->f32 {return bitcast<f32>(0x3F800000u | (i>>9u))-1.0;}
-fn plasticSequence(rstate: u32)->vec2f {return vec2f(uint2float(rstate*3242174889u),
-uint2float(rstate*2447445414u));}
-`, helperFunctionsWGSL;
-var init_helperFunctions2 = __esm(() => {
-  init_shaderStore();
   if (!ShaderStore.IncludesShadersStoreWGSL[name108]) {
     ShaderStore.IncludesShadersStoreWGSL[name108] = shader108;
   }
-  helperFunctionsWGSL = { name: name108, shader: shader108 };
+  uvAttributeDeclarationWGSL = { name: name108, shader: shader108 };
 });
 
 // ../../node_modules/@babylonjs/core/ShadersWGSL/ShadersInclude/prePassVertexDeclaration.js
@@ -45758,7 +47029,7 @@ var init_samplerVertexDeclaration2 = __esm(() => {
 });
 
 // ../../node_modules/@babylonjs/core/ShadersWGSL/ShadersInclude/bumpVertexDeclaration.js
-var name112 = "bumpVertexDeclaration", shader112 = `#if defined(BUMP) || defined(PARALLAX) || defined(CLEARCOAT_BUMP) || defined(ANISOTROPIC)
+var name112 = "bumpVertexDeclaration", shader112 = `#if defined(BUMP) || defined(BENTNORMAL) || defined(PARALLAX) || defined(CLEARCOAT_BUMP) || defined(ANISOTROPIC)
 #if defined(TANGENT) && defined(NORMAL) 
 varying vTBN0: vec3f;varying vTBN1: vec3f;varying vTBN2: vec3f;
 #endif
@@ -46445,7 +47716,7 @@ var init_samplerVertexImplementation2 = __esm(() => {
 });
 
 // ../../node_modules/@babylonjs/core/ShadersWGSL/ShadersInclude/bumpVertex.js
-var name125 = "bumpVertex", shader125 = `#if defined(BUMP) || defined(PARALLAX) || defined(CLEARCOAT_BUMP) || defined(ANISOTROPIC)
+var name125 = "bumpVertex", shader125 = `#if defined(BUMP) || defined(BENTNORMAL) || defined(PARALLAX) || defined(CLEARCOAT_BUMP) || defined(ANISOTROPIC)
 #if defined(TANGENT) && defined(NORMAL)
 var tbnNormal: vec3f=normalize(normalUpdated);var tbnTangent: vec3f=normalize(tangentUpdated.xyz);var tbnBitangent: vec3f=cross(tbnNormal,tbnTangent)*tangentUpdated.w;var matTemp= mat3x3f(finalWorld[0].xyz,finalWorld[1].xyz,finalWorld[2].xyz)* mat3x3f(tbnTangent,tbnBitangent,tbnNormal);vertexOutputs.vTBN0=matTemp[0];vertexOutputs.vTBN1=matTemp[1];vertexOutputs.vTBN2=matTemp[2];
 #endif
@@ -46736,7 +48007,7 @@ vertexOutputs.vMainUV2=uv2Updated;
 #include<logDepthVertex>
 #define CUSTOM_VERTEX_MAIN_END
 }
-`, includes7, defaultVertexShaderWGSL;
+`, includes13, defaultVertexShaderWGSL;
 var init_default_vertex2 = __esm(() => {
   init_shaderStore();
   init_sceneUboDeclaration2();
@@ -46777,8 +48048,8 @@ var init_default_vertex2 = __esm(() => {
   if (!ShaderStore.ShadersStoreWGSL[name128]) {
     ShaderStore.ShadersStoreWGSL[name128] = shader128;
   }
-  includes7 = [sceneUboDeclarationWGSL, meshUboDeclarationWGSL, defaultUboDeclarationWGSL, uvAttributeDeclarationWGSL, helperFunctionsWGSL, bonesDeclarationWGSL, bakedVertexAnimationDeclarationWGSL, instancesDeclarationWGSL, prePassVertexDeclarationWGSL, mainUVVaryingDeclarationWGSL, samplerVertexDeclarationWGSL, bumpVertexDeclarationWGSL, clipPlaneVertexDeclarationWGSL, fogVertexDeclarationWGSL, lightVxFragmentDeclarationWGSL, lightVxUboDeclarationWGSL, morphTargetsVertexGlobalDeclarationWGSL, morphTargetsVertexDeclarationWGSL, logDepthDeclarationWGSL, vertexPullingDeclarationWGSL, vertexPullingVertexWGSL, morphTargetsVertexGlobalWGSL, morphTargetsVertexWGSL, instancesVertexWGSL, bonesVertexWGSL, bakedVertexAnimationWGSL, prePassVertexWGSL, uvVariableDeclarationWGSL, samplerVertexImplementationWGSL, bumpVertexWGSL, clipPlaneVertexWGSL, fogVertexWGSL, shadowsVertexWGSL, vertexColorMixingWGSL, logDepthVertexWGSL];
-  for (const inc of includes7) {
+  includes13 = [sceneUboDeclarationWGSL, meshUboDeclarationWGSL, defaultUboDeclarationWGSL, uvAttributeDeclarationWGSL, helperFunctionsWGSL, bonesDeclarationWGSL, bakedVertexAnimationDeclarationWGSL, instancesDeclarationWGSL, prePassVertexDeclarationWGSL, mainUVVaryingDeclarationWGSL, samplerVertexDeclarationWGSL, bumpVertexDeclarationWGSL, clipPlaneVertexDeclarationWGSL, fogVertexDeclarationWGSL, lightVxFragmentDeclarationWGSL, lightVxUboDeclarationWGSL, morphTargetsVertexGlobalDeclarationWGSL, morphTargetsVertexDeclarationWGSL, logDepthDeclarationWGSL, vertexPullingDeclarationWGSL, vertexPullingVertexWGSL, morphTargetsVertexGlobalWGSL, morphTargetsVertexWGSL, instancesVertexWGSL, bonesVertexWGSL, bakedVertexAnimationWGSL, prePassVertexWGSL, uvVariableDeclarationWGSL, samplerVertexImplementationWGSL, bumpVertexWGSL, clipPlaneVertexWGSL, fogVertexWGSL, shadowsVertexWGSL, vertexColorMixingWGSL, logDepthVertexWGSL];
+  for (const inc of includes13) {
     if (!ShaderStore.IncludesShadersStoreWGSL[inc.name]) {
       ShaderStore.IncludesShadersStoreWGSL[inc.name] = inc.shader;
     }
@@ -47799,8 +49070,8 @@ var name144 = "bumpFragmentMainFunctions", shader144 = `#ifndef TEXRD_DEFINED
 fn TEXRD(t: texture_2d<f32>,ts: sampler,uv: vec2f)->vec4f {return textureSample(t,ts,uv);}
 #define TEXRD_DEFINED
 #endif
-#if defined(BUMP) || defined(CLEARCOAT_BUMP) || defined(ANISOTROPIC) || defined(DETAIL)
-#if defined(TANGENT) && defined(NORMAL) 
+#if defined(BUMP) || defined(BENTNORMAL) || defined(CLEARCOAT_BUMP) || defined(ANISOTROPIC) || defined(DETAIL)
+#if defined(TANGENT) && defined(NORMAL)
 varying vTBN0: vec3f;varying vTBN1: vec3f;varying vTBN2: vec3f;
 #endif
 #ifdef OBJECTSPACE_NORMALMAP
@@ -48881,7 +50152,7 @@ if (fragDepth==nearestDepth) {fragmentOutputs.frontColor=vec4f(fragmentOutputs.f
 #define CUSTOM_FRAGMENT_MAIN_END
 #endif
 }
-`, includes8, defaultPixelShaderWGSL;
+`, includes14, defaultPixelShaderWGSL;
 var init_default_fragment2 = __esm(() => {
   init_shaderStore();
   init_sceneUboDeclaration2();
@@ -48922,8 +50193,8 @@ var init_default_fragment2 = __esm(() => {
   if (!ShaderStore.ShadersStoreWGSL[name154]) {
     ShaderStore.ShadersStoreWGSL[name154] = shader154;
   }
-  includes8 = [sceneUboDeclarationWGSL, meshUboDeclarationWGSL, defaultUboDeclarationWGSL, objectIdFunctionsWGSL, prePassDeclarationWGSL, oitDeclarationWGSL, mainUVVaryingDeclarationWGSL, helperFunctionsWGSL, lightUboDeclarationWGSL, ltcHelperFunctionsWGSL, clusteredLightingFunctionsWGSL, clusteredLightingComputeWGSL, lightsFragmentFunctionsWGSL, shadowsFragmentFunctionsWGSL, samplerFragmentDeclarationWGSL, fresnelFunctionWGSL, reflectionFunctionWGSL, imageProcessingDeclarationWGSL, imageProcessingFunctionsWGSL, textureRepetitionFunctionsWGSL, bumpFragmentMainFunctionsWGSL, bumpFragmentFunctionsWGSL, clipPlaneFragmentDeclarationWGSL, logDepthDeclarationWGSL, fogFragmentDeclarationWGSL, clipPlaneFragmentWGSL, bumpFragmentWGSL, decalFragmentWGSL, defaultFragmentAlphaWGSL, depthPrePassWGSL, lightFragmentWGSL, logDepthFragmentWGSL, fogFragmentWGSL, meshBlendTagFragmentOutputWGSL, oitFragmentWGSL];
-  for (const inc of includes8) {
+  includes14 = [sceneUboDeclarationWGSL, meshUboDeclarationWGSL, defaultUboDeclarationWGSL, objectIdFunctionsWGSL, prePassDeclarationWGSL, oitDeclarationWGSL, mainUVVaryingDeclarationWGSL, helperFunctionsWGSL, lightUboDeclarationWGSL, ltcHelperFunctionsWGSL, clusteredLightingFunctionsWGSL, clusteredLightingComputeWGSL, lightsFragmentFunctionsWGSL, shadowsFragmentFunctionsWGSL, samplerFragmentDeclarationWGSL, fresnelFunctionWGSL, reflectionFunctionWGSL, imageProcessingDeclarationWGSL, imageProcessingFunctionsWGSL, textureRepetitionFunctionsWGSL, bumpFragmentMainFunctionsWGSL, bumpFragmentFunctionsWGSL, clipPlaneFragmentDeclarationWGSL, logDepthDeclarationWGSL, fogFragmentDeclarationWGSL, clipPlaneFragmentWGSL, bumpFragmentWGSL, decalFragmentWGSL, defaultFragmentAlphaWGSL, depthPrePassWGSL, lightFragmentWGSL, logDepthFragmentWGSL, fogFragmentWGSL, meshBlendTagFragmentOutputWGSL, oitFragmentWGSL];
+  for (const inc of includes14) {
     if (!ShaderStore.IncludesShadersStoreWGSL[inc.name]) {
       ShaderStore.IncludesShadersStoreWGSL[inc.name] = inc.shader;
     }
@@ -49568,7 +50839,7 @@ fragmentOutputs.color=finalColor;
 #endif
 #define CUSTOM_FRAGMENT_MAIN_END
 }
-`, includes9, gaussianSplattingPixelShaderWGSL;
+`, includes15, gaussianSplattingPixelShaderWGSL;
 var init_gaussianSplatting_fragment = __esm(() => {
   init_shaderStore();
   init_clipPlaneFragmentDeclaration();
@@ -49586,8 +50857,8 @@ var init_gaussianSplatting_fragment = __esm(() => {
   if (!ShaderStore.ShadersStoreWGSL[name158]) {
     ShaderStore.ShadersStoreWGSL[name158] = shader158;
   }
-  includes9 = [clipPlaneFragmentDeclarationWGSL, logDepthDeclarationWGSL, fogFragmentDeclarationWGSL, objectIdFunctionsWGSL, prePassDeclarationWGSL, packingFunctionsWGSL, logDepthFragmentWGSL, fogFragmentWGSL, gaussianSplattingFragmentDeclarationWGSL, clipPlaneFragmentWGSL, meshBlendTagFragmentOutputWGSL, geometryRenderingFragmentWGSL];
-  for (const inc of includes9) {
+  includes15 = [clipPlaneFragmentDeclarationWGSL, logDepthDeclarationWGSL, fogFragmentDeclarationWGSL, objectIdFunctionsWGSL, prePassDeclarationWGSL, packingFunctionsWGSL, logDepthFragmentWGSL, fogFragmentWGSL, gaussianSplattingFragmentDeclarationWGSL, clipPlaneFragmentWGSL, meshBlendTagFragmentOutputWGSL, geometryRenderingFragmentWGSL];
+  for (const inc of includes15) {
     if (!ShaderStore.IncludesShadersStoreWGSL[inc.name]) {
       ShaderStore.IncludesShadersStoreWGSL[inc.name] = inc.shader;
     }
@@ -50080,7 +51351,7 @@ vertexOutputs.vGeometryPreviousPosition=scene.previousViewProjection*uniforms.pr
 #include<logDepthVertex>
 #define CUSTOM_VERTEX_MAIN_END
 }
-`, includes10, gaussianSplattingVertexShaderWGSL;
+`, includes16, gaussianSplattingVertexShaderWGSL;
 var init_gaussianSplatting_vertex = __esm(() => {
   init_shaderStore();
   init_sceneUboDeclaration2();
@@ -50097,8 +51368,8 @@ var init_gaussianSplatting_vertex = __esm(() => {
   if (!ShaderStore.ShadersStoreWGSL[name161]) {
     ShaderStore.ShadersStoreWGSL[name161] = shader161;
   }
-  includes10 = [sceneUboDeclarationWGSL, meshUboDeclarationWGSL, helperFunctionsWGSL, clipPlaneVertexDeclarationWGSL, fogVertexDeclarationWGSL, logDepthDeclarationWGSL, gaussianSplattingSharedWGSL, gaussianSplattingWGSL, clipPlaneVertexWGSL, fogVertexWGSL, logDepthVertexWGSL];
-  for (const inc of includes10) {
+  includes16 = [sceneUboDeclarationWGSL, meshUboDeclarationWGSL, helperFunctionsWGSL, clipPlaneVertexDeclarationWGSL, fogVertexDeclarationWGSL, logDepthDeclarationWGSL, gaussianSplattingSharedWGSL, gaussianSplattingWGSL, clipPlaneVertexWGSL, fogVertexWGSL, logDepthVertexWGSL];
+  for (const inc of includes16) {
     if (!ShaderStore.IncludesShadersStoreWGSL[inc.name]) {
       ShaderStore.IncludesShadersStoreWGSL[inc.name] = inc.shader;
     }
@@ -50311,7 +51582,7 @@ gl_FragColor=finalColor;
 #endif
 #define CUSTOM_FRAGMENT_MAIN_END
 }
-`, includes11, gaussianSplattingPixelShader;
+`, includes17, gaussianSplattingPixelShader;
 var init_gaussianSplatting_fragment2 = __esm(() => {
   init_shaderStore();
   init_clipPlaneFragmentDeclaration2();
@@ -50328,8 +51599,8 @@ var init_gaussianSplatting_fragment2 = __esm(() => {
   if (!ShaderStore.ShadersStore[name165]) {
     ShaderStore.ShadersStore[name165] = shader165;
   }
-  includes11 = [clipPlaneFragmentDeclaration, logDepthDeclaration, fogFragmentDeclaration, objectIdFunctions, prePassDeclaration, packingFunctions, logDepthFragment, fogFragment, gaussianSplattingFragmentDeclaration, clipPlaneFragment, geometryRenderingFragment];
-  for (const inc of includes11) {
+  includes17 = [clipPlaneFragmentDeclaration, logDepthDeclaration, fogFragmentDeclaration, objectIdFunctions, prePassDeclaration, packingFunctions, logDepthFragment, fogFragment, gaussianSplattingFragmentDeclaration, clipPlaneFragment, geometryRenderingFragment];
+  for (const inc of includes17) {
     if (!ShaderStore.IncludesShadersStore[inc.name]) {
       ShaderStore.IncludesShadersStore[inc.name] = inc.shader;
     }
@@ -50794,7 +52065,7 @@ vGeometryPreviousPosition=previousViewProjection*previousWorld*vec4(geometryPlan
 #include<logDepthVertex>
 #define CUSTOM_VERTEX_MAIN_END
 }
-`, includes12, gaussianSplattingVertexShader;
+`, includes18, gaussianSplattingVertexShader;
 var init_gaussianSplatting_vertex2 = __esm(() => {
   init_shaderStore();
   init_gaussianSplattingVertexDeclaration();
@@ -50812,8 +52083,8 @@ var init_gaussianSplatting_vertex2 = __esm(() => {
   if (!ShaderStore.ShadersStore[name169]) {
     ShaderStore.ShadersStore[name169] = shader169;
   }
-  includes12 = [gaussianSplattingVertexDeclaration, sceneUboDeclaration, meshUboDeclaration, gaussianSplattingUboDeclaration, clipPlaneVertexDeclaration, fogVertexDeclaration, logDepthDeclaration, helperFunctions, gaussianSplatting, clipPlaneVertex, fogVertex, logDepthVertex];
-  for (const inc of includes12) {
+  includes18 = [gaussianSplattingVertexDeclaration, sceneUboDeclaration, meshUboDeclaration, gaussianSplattingUboDeclaration, clipPlaneVertexDeclaration, fogVertexDeclaration, logDepthDeclaration, helperFunctions, gaussianSplatting, clipPlaneVertex, fogVertex, logDepthVertex];
+  for (const inc of includes18) {
     if (!ShaderStore.IncludesShadersStore[inc.name]) {
       ShaderStore.IncludesShadersStore[inc.name] = inc.shader;
     }
@@ -50855,7 +52126,7 @@ let quadPos: vec2f=vertexInputs.position.xy;let worldPos: vec4f=computeVoxelSpla
 vertexOutputs.vAlpha*=uniforms.partVisibility[splat.partIndex];
 #endif
 vertexOutputs.vPatchPosition=quadPos;}
-`, includes13, gaussianSplattingVoxelVertexShaderWGSL;
+`, includes19, gaussianSplattingVoxelVertexShaderWGSL;
 var init_gaussianSplattingVoxel_vertex = __esm(() => {
   init_shaderStore();
   init_sceneUboDeclaration2();
@@ -50865,8 +52136,8 @@ var init_gaussianSplattingVoxel_vertex = __esm(() => {
   if (!ShaderStore.ShadersStoreWGSL[name170]) {
     ShaderStore.ShadersStoreWGSL[name170] = shader170;
   }
-  includes13 = [sceneUboDeclarationWGSL, meshUboDeclarationWGSL, gaussianSplattingSharedWGSL, gaussianSplattingWGSL];
-  for (const inc of includes13) {
+  includes19 = [sceneUboDeclarationWGSL, meshUboDeclarationWGSL, gaussianSplattingSharedWGSL, gaussianSplattingWGSL];
+  for (const inc of includes19) {
     if (!ShaderStore.IncludesShadersStoreWGSL[inc.name]) {
       ShaderStore.IncludesShadersStoreWGSL[inc.name] = inc.shader;
     }
@@ -50901,15 +52172,15 @@ select(gaussian,1.0,distToCenter<stepSize)*input.vAlpha,
 let coord: vec3<u32>=min(
 vec3<u32>(u32(normPos.x*f32(size.x)),u32(normPos.y*f32(size.y)),u32(normPos.z*f32(size.z))),
 size-vec3<u32>(1u));let vidx: u32=coord.x+coord.y*size.x+coord.z*size.x*size.y;voxelOpacityAtomicMax(vidx,u32(shadowingOpacity*255.0+0.5));fragmentOutputs.color=vec4f(0.0,0.0,0.0,0.0);}
-`, includes14, gaussianSplattingVoxelPixelShaderWGSL;
+`, includes20, gaussianSplattingVoxelPixelShaderWGSL;
 var init_gaussianSplattingVoxel_fragment = __esm(() => {
   init_shaderStore();
   init_iblVoxelOpacityAtomicMax();
   if (!ShaderStore.ShadersStoreWGSL[name172]) {
     ShaderStore.ShadersStoreWGSL[name172] = shader172;
   }
-  includes14 = [iblVoxelOpacityAtomicMaxWGSL];
-  for (const inc of includes14) {
+  includes20 = [iblVoxelOpacityAtomicMaxWGSL];
+  for (const inc of includes20) {
     if (!ShaderStore.IncludesShadersStoreWGSL[inc.name]) {
       ShaderStore.IncludesShadersStoreWGSL[inc.name] = inc.shader;
     }
@@ -50940,7 +52211,7 @@ vec4 worldPos=computeVoxelSplatWorldPos(splat.rotationA,splat.rotationB,splat.ro
 #if IS_COMPOUND
 vAlpha*=partVisibility[splat.partIndex];
 #endif
-vPatchPosition=position.xy;}`, includes15, gaussianSplattingVoxelVertexShader;
+vPatchPosition=position.xy;}`, includes21, gaussianSplattingVoxelVertexShader;
 var init_gaussianSplattingVoxel_vertex2 = __esm(() => {
   init_shaderStore();
   init_gaussianSplattingVertexDeclaration();
@@ -50951,8 +52222,8 @@ var init_gaussianSplattingVoxel_vertex2 = __esm(() => {
   if (!ShaderStore.ShadersStore[name173]) {
     ShaderStore.ShadersStore[name173] = shader173;
   }
-  includes15 = [gaussianSplattingVertexDeclaration, sceneUboDeclaration, meshUboDeclaration, gaussianSplattingUboDeclaration, gaussianSplatting];
-  for (const inc of includes15) {
+  includes21 = [gaussianSplattingVertexDeclaration, sceneUboDeclaration, meshUboDeclaration, gaussianSplattingUboDeclaration, gaussianSplatting];
+  for (const inc of includes21) {
     if (!ShaderStore.IncludesShadersStore[inc.name]) {
       ShaderStore.IncludesShadersStore[inc.name] = inc.shader;
     }
@@ -51047,15 +52318,15 @@ gl_FragColor=vec4(color,1.0);
 #endif
 #endif
 }
-`, includes16;
+`, includes22;
 var init_picking_fragment = __esm(() => {
   init_shaderStore();
   init_packingFunctions2();
   if (!ShaderStore.ShadersStore[name175]) {
     ShaderStore.ShadersStore[name175] = shader175;
   }
-  includes16 = [packingFunctions];
-  for (const inc of includes16) {
+  includes22 = [packingFunctions];
+  for (const inc of includes22) {
     if (!ShaderStore.IncludesShadersStore[inc.name]) {
       ShaderStore.IncludesShadersStore[inc.name] = inc.shader;
     }
@@ -51087,7 +52358,7 @@ vec4 worldPos=finalWorld*vec4(positionUpdated,1.0);gl_Position=viewProjection*wo
 vMeshID=instanceMeshID;
 #endif
 }
-`, includes17;
+`, includes23;
 var init_picking_vertex = __esm(() => {
   init_shaderStore();
   init_bonesDeclaration2();
@@ -51103,8 +52374,8 @@ var init_picking_vertex = __esm(() => {
   if (!ShaderStore.ShadersStore[name176]) {
     ShaderStore.ShadersStore[name176] = shader176;
   }
-  includes17 = [bonesDeclaration, bakedVertexAnimationDeclaration, morphTargetsVertexGlobalDeclaration, morphTargetsVertexDeclaration, instancesDeclaration, morphTargetsVertexGlobal, morphTargetsVertex, instancesVertex, bonesVertex, bakedVertexAnimation];
-  for (const inc of includes17) {
+  includes23 = [bonesDeclaration, bakedVertexAnimationDeclaration, morphTargetsVertexGlobalDeclaration, morphTargetsVertexDeclaration, instancesDeclaration, morphTargetsVertexGlobal, morphTargetsVertex, instancesVertex, bonesVertex, bakedVertexAnimation];
+  for (const inc of includes23) {
     if (!ShaderStore.IncludesShadersStore[inc.name]) {
       ShaderStore.IncludesShadersStore[inc.name] = inc.shader;
     }
@@ -51143,15 +52414,15 @@ fragmentOutputs.fragData1=vec4f(fragmentInputs.position.z,0.0,0.0,1.0);
 fragmentOutputs.color=vec4f(color,1.0);
 #endif
 }
-`, includes18;
+`, includes24;
 var init_picking_fragment2 = __esm(() => {
   init_shaderStore();
   init_packingFunctions();
   if (!ShaderStore.ShadersStoreWGSL[name177]) {
     ShaderStore.ShadersStoreWGSL[name177] = shader177;
   }
-  includes18 = [packingFunctionsWGSL];
-  for (const inc of includes18) {
+  includes24 = [packingFunctionsWGSL];
+  for (const inc of includes24) {
     if (!ShaderStore.IncludesShadersStoreWGSL[inc.name]) {
       ShaderStore.IncludesShadersStoreWGSL[inc.name] = inc.shader;
     }
@@ -51184,7 +52455,7 @@ var worldPos: vec4f=finalWorld*vec4f(positionUpdated,1.0);vertexOutputs.position
 vertexOutputs.vMeshID=vertexInputs.instanceMeshID;
 #endif
 }
-`, includes19;
+`, includes25;
 var init_picking_vertex2 = __esm(() => {
   init_shaderStore();
   init_bonesDeclaration();
@@ -51200,8 +52471,8 @@ var init_picking_vertex2 = __esm(() => {
   if (!ShaderStore.ShadersStoreWGSL[name178]) {
     ShaderStore.ShadersStoreWGSL[name178] = shader178;
   }
-  includes19 = [bonesDeclarationWGSL, bakedVertexAnimationDeclarationWGSL, morphTargetsVertexGlobalDeclarationWGSL, morphTargetsVertexDeclarationWGSL, instancesDeclarationWGSL, morphTargetsVertexGlobalWGSL, morphTargetsVertexWGSL, instancesVertexWGSL, bonesVertexWGSL, bakedVertexAnimationWGSL];
-  for (const inc of includes19) {
+  includes25 = [bonesDeclarationWGSL, bakedVertexAnimationDeclarationWGSL, morphTargetsVertexGlobalDeclarationWGSL, morphTargetsVertexDeclarationWGSL, instancesDeclarationWGSL, morphTargetsVertexGlobalWGSL, morphTargetsVertexWGSL, instancesVertexWGSL, bonesVertexWGSL, bakedVertexAnimationWGSL];
+  for (const inc of includes25) {
     if (!ShaderStore.IncludesShadersStoreWGSL[inc.name]) {
       ShaderStore.IncludesShadersStoreWGSL[inc.name] = inc.shader;
     }
@@ -51738,7 +53009,7 @@ vec4(0.0,0.0,0.0,1.0)
 mat4 finalWorld=identity;
 #include<bonesVertex>
 #include<bakedVertexAnimation>
-vec4 worldPos=finalWorld*vec4(positionUpdated,1.0);outPosition=worldPos.xyz;}`, includes20;
+vec4 worldPos=finalWorld*vec4(positionUpdated,1.0);outPosition=worldPos.xyz;}`, includes26;
 var init_gpuTransform_vertex = __esm(() => {
   init_shaderStore();
   init_bonesDeclaration2();
@@ -51752,8 +53023,8 @@ var init_gpuTransform_vertex = __esm(() => {
   if (!ShaderStore.ShadersStore[name179]) {
     ShaderStore.ShadersStore[name179] = shader179;
   }
-  includes20 = [bonesDeclaration, bakedVertexAnimationDeclaration, morphTargetsVertexGlobalDeclaration, morphTargetsVertexDeclaration, morphTargetsVertexGlobal, morphTargetsVertex, bonesVertex, bakedVertexAnimation];
-  for (const inc of includes20) {
+  includes26 = [bonesDeclaration, bakedVertexAnimationDeclaration, morphTargetsVertexGlobalDeclaration, morphTargetsVertexDeclaration, morphTargetsVertexGlobal, morphTargetsVertex, bonesVertex, bakedVertexAnimation];
+  for (const inc of includes26) {
     if (!ShaderStore.IncludesShadersStore[inc.name]) {
       ShaderStore.IncludesShadersStore[inc.name] = inc.shader;
     }
@@ -52153,11 +53424,163 @@ function InjectStartingAndEndingCode(code, mainFuncDecl, startingCode, endingCod
 }
 
 // ../../node_modules/@babylonjs/core/Engines/Processors/shaderCodeInliner.js
+function FindFunctionsWithOutputParameters(code) {
+  const names = new Set(BuiltinsWithOutputParameters);
+  FunctionHeaderRegexp.lastIndex = 0;
+  let match;
+  while ((match = FunctionHeaderRegexp.exec(code)) !== null) {
+    if (/\b(?:out|inout)\b/.test(match[2])) {
+      names.add(match[1]);
+    }
+  }
+  return names;
+}
+function SkipWhitespacesBackward(s, index) {
+  while (index >= 0 && SkipWhitespaces(s, index) !== index) {
+    index--;
+  }
+  return index;
+}
+function IsMemberName(s, index) {
+  let i = SkipWhitespacesBackward(s, index - 1);
+  while (i >= 0) {
+    if (s.charAt(i) === "/" && s.charAt(i - 1) === "*") {
+      const commentStart = s.lastIndexOf("/*", i - 2);
+      if (commentStart < 0) {
+        return false;
+      }
+      i = SkipWhitespacesBackward(s, commentStart - 1);
+      continue;
+    }
+    const lineComment = s.indexOf("//", s.lastIndexOf(`
+`, i) + 1);
+    if (lineComment >= 0 && lineComment < i) {
+      i = SkipWhitespacesBackward(s, lineComment - 1);
+      continue;
+    }
+    return s.charAt(i) === ".";
+  }
+  return false;
+}
+function MaskComments(s) {
+  let result = "";
+  let i = 0;
+  while (i < s.length) {
+    let end = i;
+    if (s.startsWith("/*", i)) {
+      end = s.indexOf("*/", i + 2);
+      end = end < 0 ? s.length : end + 2;
+    } else if (s.startsWith("//", i)) {
+      end = s.indexOf(`
+`, i + 2);
+      end = end < 0 ? s.length : end;
+    }
+    if (end === i) {
+      result += s.charAt(i++);
+      continue;
+    }
+    result += s.substring(i, end).replace(/[^\r\n]/g, " ");
+    i = end;
+  }
+  return result;
+}
+function FindStructBodies(code) {
+  const s = MaskComments(code);
+  const ranges = [];
+  const regexp = /\bstruct\s+(?:\w+\s*)?\{/g;
+  let match;
+  while ((match = regexp.exec(s)) !== null) {
+    const openIndex = match.index + match[0].length - 1;
+    const closeIndex = ExtractBetweenMarkers("{", "}", s, openIndex);
+    if (closeIndex < 0) {
+      break;
+    }
+    ranges.push([openIndex, closeIndex]);
+    regexp.lastIndex = closeIndex + 1;
+  }
+  return ranges;
+}
+function SkipAccessors(s, index) {
+  index = SkipWhitespaces(s, index);
+  for (;; ) {
+    if (s.charAt(index) === ".") {
+      index = SkipWhitespaces(s, index + 1);
+      while (index < s.length && IsIdentifierChar(s.charAt(index))) {
+        index++;
+      }
+    } else if (s.charAt(index) === "[") {
+      const closeIndex = ExtractBetweenMarkers("[", "]", s, index);
+      if (closeIndex < 0) {
+        return index;
+      }
+      index = closeIndex + 1;
+    } else {
+      return index;
+    }
+    index = SkipWhitespaces(s, index);
+  }
+}
+function FindEnclosingCallee(s, index) {
+  let depth = 0;
+  for (let i = index;i >= 0; --i) {
+    const c = s.charAt(i);
+    if (c === ")" || c === "]") {
+      depth++;
+    } else if (c === "(" || c === "[") {
+      if (depth === 0) {
+        if (c === "[") {
+          return null;
+        }
+        const nameEnd = SkipWhitespacesBackward(s, i - 1) + 1;
+        let nameStart = nameEnd;
+        while (nameStart > 0 && IsIdentifierChar(s.charAt(nameStart - 1))) {
+          nameStart--;
+        }
+        return nameStart < nameEnd ? s.substring(nameStart, nameEnd) : null;
+      }
+      depth--;
+    } else if (depth === 0 && (c === ";" || c === "{" || c === "}")) {
+      return null;
+    }
+  }
+  return null;
+}
+function IsWrittenInBody(body, name, functionsWithOutputParameters) {
+  for (let index = body.indexOf(name);index >= 0; index = body.indexOf(name, index + name.length)) {
+    const end = index + name.length;
+    if (index > 0 && IsIdentifierChar(body.charAt(index - 1)) || end < body.length && IsIdentifierChar(body.charAt(end))) {
+      continue;
+    }
+    const previousIndex = SkipWhitespacesBackward(body, index - 1);
+    const previous = body.charAt(previousIndex);
+    if (previous === ".") {
+      continue;
+    }
+    const previousTwo = body.substring(previousIndex - 1, previousIndex + 1);
+    if (previousTwo === "++" || previousTwo === "--") {
+      return true;
+    }
+    const nextIndex = SkipAccessors(body, end);
+    if (AssignmentOperatorRegexp.test(body.substring(nextIndex, nextIndex + 3))) {
+      return true;
+    }
+    const next = body.charAt(nextIndex);
+    if ((previous === "(" || previous === ",") && (next === "," || next === ")")) {
+      const callee = FindEnclosingCallee(body, previousIndex);
+      if (callee !== null && functionsWithOutputParameters.has(callee)) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
 class ShaderCodeInliner {
   get code() {
     return this._sourceCode;
   }
   constructor(sourceCode, numMaxIterations = 20) {
+    this._copyIndex = 0;
     this.debug = false;
     this._sourceCode = sourceCode;
     this._numMaxIterations = numMaxIterations;
@@ -52176,6 +53599,7 @@ class ShaderCodeInliner {
   }
   _collectFunctions() {
     let startIndex = 0;
+    const functionsWithOutputParameters = FindFunctionsWithOutputParameters(RemoveComments(this._sourceCode));
     while (startIndex < this._sourceCode.length) {
       const inlineTokenIndex = this._sourceCode.indexOf(this.inlineToken, startIndex);
       if (inlineTokenIndex < 0) {
@@ -52226,11 +53650,20 @@ class ShaderCodeInliner {
       const funcBody = this._sourceCode.substring(funcBodyStartIndex, funcBodyEndIndex + 1);
       const params = RemoveComments(funcParams).split(",");
       const paramNames = [];
+      const copiedParameterTypes = [];
+      const analyzedBody = RemoveComments(funcBody);
       for (let p = 0;p < params.length; ++p) {
         const param = params[p].trim();
         const idx = param.lastIndexOf(" ");
         if (idx >= 0) {
-          paramNames.push(param.substring(idx + 1));
+          const paramName = param.substring(idx + 1);
+          paramNames.push(paramName);
+          const tokens = param.substring(0, idx).trim().split(/\s+/);
+          const isByValue = !tokens.includes("out") && !tokens.includes("inout") && !tokens.includes("const");
+          const declarationTokens = tokens.filter((token) => token !== "in");
+          const typeTokens = declarationTokens.filter((token) => !PrecisionQualifiers.has(token));
+          const needsCopy = isByValue && typeTokens.length === 1 && !OpaqueTypeRegexp.test(typeTokens[0]) && !paramName.includes("[") && IsWrittenInBody(analyzedBody, paramName, functionsWithOutputParameters);
+          copiedParameterTypes.push(needsCopy ? declarationTokens.join(" ") : null);
         }
       }
       if (funcType !== "void") {
@@ -52240,6 +53673,7 @@ class ShaderCodeInliner {
         name: funcName,
         type: funcType,
         parameters: paramNames,
+        copiedParameterTypes,
         body: funcBody,
         callIndex: 0
       });
@@ -52267,7 +53701,7 @@ class ShaderCodeInliner {
   _replaceFunctionCallsByCode() {
     let doAgain = false;
     for (const func of this._functionDescr) {
-      const { name, type, parameters, body } = func;
+      const { name, type, parameters, copiedParameterTypes, body } = func;
       let startIndex = 0;
       while (startIndex < this._sourceCode.length) {
         const functionCallIndex = this._sourceCode.indexOf(name, startIndex);
@@ -52326,7 +53760,12 @@ class ShaderCodeInliner {
           const param = params[p].trim();
           paramNames.push(param);
         }
-        const retParamName = type !== "void" ? name + "_" + func.callIndex++ : null;
+        let retParamName = null;
+        if (type !== "void") {
+          do {
+            retParamName = name + "_" + func.callIndex++;
+          } while (this._isIdentifierUsed(retParamName));
+        }
         if (retParamName) {
           paramNames.push(retParamName + " =");
         }
@@ -52338,7 +53777,26 @@ class ShaderCodeInliner {
           continue;
         }
         startIndex = callParamsEndIndex + 1;
-        const funcBody = this._replaceNames(body, parameters, paramNames);
+        const copies = [];
+        for (let p = 0;p < copiedParameterTypes.length; ++p) {
+          const copiedType = copiedParameterTypes[p];
+          if (copiedType) {
+            let localName;
+            do {
+              localName = `${name}_${parameters[p]}_c${this._copyIndex++}`;
+            } while (this._isIdentifierUsed(localName));
+            copies.push(`${copiedType} ${localName} = ${paramNames[p]};`);
+            paramNames[p] = localName;
+          }
+        }
+        let funcBody = this._replaceNames(body, parameters, paramNames);
+        if (copies.length > 0) {
+          funcBody = `{
+` + copies.join(`
+`) + `
+` + funcBody + `
+}`;
+        }
         let partBefore = functionCallIndex > 0 ? this._sourceCode.substring(0, functionCallIndex) : "";
         const partAfter = callParamsEndIndex + 1 < this._sourceCode.length - 1 ? this._sourceCode.substring(callParamsEndIndex + 1) : "";
         if (retParamName) {
@@ -52364,12 +53822,16 @@ class ShaderCodeInliner {
     }
     return doAgain;
   }
+  _isIdentifierUsed(identifier) {
+    const regexp = new RegExp(`\\b${identifier}\\b`);
+    return regexp.test(this._sourceCode) || this._functionDescr.some((func) => regexp.test(func.body));
+  }
   _replaceNames(code, sources, destinations) {
     for (let i = 0;i < sources.length; ++i) {
-      const source = new RegExp(EscapeRegExp(sources[i]), "g"), sourceLen = sources[i].length, destination = destinations[i];
+      const source = new RegExp(EscapeRegExp(sources[i]), "g"), sourceLen = sources[i].length, destination = destinations[i], structBodies = FindStructBodies(code);
       code = code.replace(source, (match, ...args) => {
         const offset = args[0];
-        if (IsIdentifierChar(code.charAt(offset - 1)) || IsIdentifierChar(code.charAt(offset + sourceLen))) {
+        if (IsIdentifierChar(code.charAt(offset - 1)) || IsIdentifierChar(code.charAt(offset + sourceLen)) || IsMemberName(code, offset) || structBodies.some(([start, end]) => offset > start && offset < end)) {
           return sources[i];
         }
         return destination;
@@ -52378,8 +53840,14 @@ class ShaderCodeInliner {
     return code;
   }
 }
+var PrecisionQualifiers, OpaqueTypeRegexp, BuiltinsWithOutputParameters, FunctionHeaderRegexp, AssignmentOperatorRegexp;
 var init_shaderCodeInliner = __esm(() => {
   init_logger();
+  PrecisionQualifiers = new Set(["highp", "mediump", "lowp", "precise"]);
+  OpaqueTypeRegexp = /^(?:[iu]?(?:sampler|image|texture)(?:[123]D|Cube|2DRect|Buffer|ExternalOES)(?:MS)?(?:Array)?(?:Shadow)?|sampler(?:Shadow)?|atomic_uint)$/;
+  BuiltinsWithOutputParameters = ["modf", "frexp", "uaddCarry", "usubBorrow", "umulExtended", "imulExtended"];
+  FunctionHeaderRegexp = /(\w+)\s*\(([^()]*)\)\s*[{;]/g;
+  AssignmentOperatorRegexp = /^(?:(?:[-+*/%&|^]|<<|>>)?=(?!=)|\+\+|--)/;
   ShaderCodeInliner._RegexpFindFunctionNameAndType = /((\s+?)(\w+)\s+(\w+)\s*?)$/;
 });
 
@@ -53897,15 +55365,15 @@ var name182 = "rgbdDecodePixelShader", shader182 = `varying vUV: vec2f;var textu
 #include<helperFunctions>
 #define CUSTOM_FRAGMENT_DEFINITIONS
 @fragment
-fn main(input: FragmentInputs)->FragmentOutputs {fragmentOutputs.color=vec4f(fromRGBD(textureSample(textureSampler,textureSamplerSampler,input.vUV)),1.0);}`, includes21;
+fn main(input: FragmentInputs)->FragmentOutputs {fragmentOutputs.color=vec4f(fromRGBD(textureSample(textureSampler,textureSamplerSampler,input.vUV)),1.0);}`, includes27;
 var init_rgbdDecode_fragment = __esm(() => {
   init_shaderStore();
   init_helperFunctions2();
   if (!ShaderStore.ShadersStoreWGSL[name182]) {
     ShaderStore.ShadersStoreWGSL[name182] = shader182;
   }
-  includes21 = [helperFunctionsWGSL];
-  for (const inc of includes21) {
+  includes27 = [helperFunctionsWGSL];
+  for (const inc of includes27) {
     if (!ShaderStore.IncludesShadersStoreWGSL[inc.name]) {
       ShaderStore.IncludesShadersStoreWGSL[inc.name] = inc.shader;
     }
@@ -53917,15 +55385,15 @@ var name183 = "rgbdDecodePixelShader", shader183 = `varying vec2 vUV;uniform sam
 #include<helperFunctions>
 #define CUSTOM_FRAGMENT_DEFINITIONS
 void main(void) 
-{gl_FragColor=vec4(fromRGBD(texture2D(textureSampler,vUV)),1.0);}`, includes22;
+{gl_FragColor=vec4(fromRGBD(texture2D(textureSampler,vUV)),1.0);}`, includes28;
 var init_rgbdDecode_fragment2 = __esm(() => {
   init_shaderStore();
   init_helperFunctions();
   if (!ShaderStore.ShadersStore[name183]) {
     ShaderStore.ShadersStore[name183] = shader183;
   }
-  includes22 = [helperFunctions];
-  for (const inc of includes22) {
+  includes28 = [helperFunctions];
+  for (const inc of includes28) {
     if (!ShaderStore.IncludesShadersStore[inc.name]) {
       ShaderStore.IncludesShadersStore[inc.name] = inc.shader;
     }
@@ -53937,15 +55405,15 @@ var name184 = "rgbdEncodePixelShader", shader184 = `varying vec2 vUV;uniform sam
 #include<helperFunctions>
 #define CUSTOM_FRAGMENT_DEFINITIONS
 void main(void) 
-{gl_FragColor=toRGBD(texture2D(textureSampler,vUV).rgb);}`, includes23;
+{gl_FragColor=toRGBD(texture2D(textureSampler,vUV).rgb);}`, includes29;
 var init_rgbdEncode_fragment = __esm(() => {
   init_shaderStore();
   init_helperFunctions();
   if (!ShaderStore.ShadersStore[name184]) {
     ShaderStore.ShadersStore[name184] = shader184;
   }
-  includes23 = [helperFunctions];
-  for (const inc of includes23) {
+  includes29 = [helperFunctions];
+  for (const inc of includes29) {
     if (!ShaderStore.IncludesShadersStore[inc.name]) {
       ShaderStore.IncludesShadersStore[inc.name] = inc.shader;
     }
@@ -53957,15 +55425,15 @@ var name185 = "rgbdEncodePixelShader", shader185 = `varying vUV: vec2f;var textu
 #include<helperFunctions>
 #define CUSTOM_FRAGMENT_DEFINITIONS
 @fragment
-fn main(input: FragmentInputs)->FragmentOutputs {fragmentOutputs.color=toRGBD(textureSample(textureSampler,textureSamplerSampler,input.vUV).rgb);}`, includes24;
+fn main(input: FragmentInputs)->FragmentOutputs {fragmentOutputs.color=toRGBD(textureSample(textureSampler,textureSamplerSampler,input.vUV).rgb);}`, includes30;
 var init_rgbdEncode_fragment2 = __esm(() => {
   init_shaderStore();
   init_helperFunctions2();
   if (!ShaderStore.ShadersStoreWGSL[name185]) {
     ShaderStore.ShadersStoreWGSL[name185] = shader185;
   }
-  includes24 = [helperFunctionsWGSL];
-  for (const inc of includes24) {
+  includes30 = [helperFunctionsWGSL];
+  for (const inc of includes30) {
     if (!ShaderStore.IncludesShadersStoreWGSL[inc.name]) {
       ShaderStore.IncludesShadersStoreWGSL[inc.name] = inc.shader;
     }
@@ -54940,7 +56408,7 @@ class WorkerPool {
     });
   }
 }
-var AutoReleaseWorkerPool;
+var MaxTimeoutDelay = 2147483647, AutoReleaseWorkerPool;
 var init_workerPool = __esm(() => {
   AutoReleaseWorkerPool = class AutoReleaseWorkerPool extends WorkerPool {
     constructor(maxWorkers, createWorkerAsync, options = AutoReleaseWorkerPool.DefaultOptions) {
@@ -54971,7 +56439,7 @@ var init_workerPool = __esm(() => {
       super._execute(workerInfo, (worker, onComplete) => {
         action(worker, () => {
           onComplete();
-          if (workerInfo.idle) {
+          if (workerInfo.idle && this._options.idleTimeElapsedBeforeRelease <= MaxTimeoutDelay) {
             workerInfo.timeoutId = setTimeout(() => {
               workerInfo.workerPromise.then((worker) => {
                 worker.terminate();
@@ -55493,54 +56961,6 @@ var init_khronosTextureContainer2 = __esm(() => {
 });
 
 // ../../node_modules/@babylonjs/core/Materials/Textures/Loaders/ktxTextureLoader.js
-function MapSRGBToLinear(format) {
-  switch (format) {
-    case 35916:
-      return 33776;
-    case 35918:
-      return 33778;
-    case 35919:
-      return 33779;
-    case 37493:
-      return 37492;
-    case 37497:
-      return 37496;
-    case 37495:
-      return 37494;
-    case 37840:
-      return 37808;
-    case 37841:
-      return 37809;
-    case 37842:
-      return 37810;
-    case 37843:
-      return 37811;
-    case 37844:
-      return 37812;
-    case 37845:
-      return 37813;
-    case 37846:
-      return 37814;
-    case 37847:
-      return 37815;
-    case 37848:
-      return 37816;
-    case 37849:
-      return 37817;
-    case 37850:
-      return 37818;
-    case 37851:
-      return 37819;
-    case 37852:
-      return 37820;
-    case 37853:
-      return 37821;
-    case 36493:
-      return 36492;
-  }
-  return null;
-}
-
 class _KTXTextureLoader {
   constructor() {
     this.supportCascades = false;
@@ -59057,6 +60477,9 @@ class WebGPUTextureManager {
       this._deferredReleaseTextures.push([texture, null]);
     }
   }
+  releaseHardwareTexture(hardwareTexture) {
+    this._deferredReleaseTextures.push([hardwareTexture, null]);
+  }
   destroyDeferredTextures() {
     for (let i = 0;i < this._deferredReleaseTextures.length; ++i) {
       const [hardwareTexture, irradianceTexture] = this._deferredReleaseTextures[i];
@@ -62081,6 +63504,11 @@ class WebGPUBufferManager {
     } else {
       dataLength = Math.min(dataLength, destArray.length);
     }
+    const float16Array = globalThis.Float16Array;
+    if (float16Array) {
+      destArray.set(new float16Array(arrayBuffer, 0, dataLength));
+      return destArray;
+    }
     const srcData = new Uint16Array(arrayBuffer);
     while (dataLength--) {
       destArray[dataLength] = FromHalfFloat(srcData[dataLength]);
@@ -62836,9 +64264,9 @@ class WebGPUMaterialContext {
     let textureCache = this.textures[name];
     let currentTextureId = -1;
     if (!textureCache) {
-      this.textures[name] = textureCache = { texture, isFloatOrDepthTexture: false, isExternalTexture: false };
+      this.textures[name] = textureCache = { texture, uniqueId: -1, isFloatOrDepthTexture: false, isExternalTexture: false };
     } else {
-      currentTextureId = textureCache.texture?.uniqueId ?? -1;
+      currentTextureId = textureCache.uniqueId;
     }
     if (textureCache.isExternalTexture) {
       this._numExternalTextures--;
@@ -62860,7 +64288,8 @@ class WebGPUMaterialContext {
       textureCache.isExternalTexture = false;
     }
     textureCache.texture = texture;
-    const isDirty = currentTextureId !== (texture?.uniqueId ?? -1);
+    textureCache.uniqueId = texture?.uniqueId ?? -1;
+    const isDirty = currentTextureId !== textureCache.uniqueId;
     if (isDirty) {
       this.updateId++;
     }
@@ -62891,6 +64320,7 @@ class WebGPUDrawContext {
       return;
     }
     this._enableIndirectDraw = enable;
+    this._recordedDraw = undefined;
     if (!enable && !this._useInstancing && this.indirectDrawBuffer) {
       this._bufferManager.releaseBuffer(this.indirectDrawBuffer);
       this.indirectDrawBuffer = undefined;
@@ -62918,6 +64348,8 @@ class WebGPUDrawContext {
   constructor(bufferManager, _dummyIndexBuffer) {
     this._dummyIndexBuffer = _dummyIndexBuffer;
     this._enableIndirectDrawInCompatMode = false;
+    this._externalIndirectDrawBuffer = null;
+    this._externalIndirectDrawByteOffset = 0;
     this._bufferManager = bufferManager;
     this.uniqueId = WebGPUDrawContext._Counter++;
     this._useInstancing = false;
@@ -62926,13 +64358,28 @@ class WebGPUDrawContext {
     this._vertexPullingEnabled = false;
     this.reset();
   }
+  _setExternalIndirectDraw(buffer, byteOffset) {
+    const offset = buffer ? byteOffset : 0;
+    if (buffer === this._externalIndirectDrawBuffer && offset === this._externalIndirectDrawByteOffset) {
+      return;
+    }
+    this._externalIndirectDrawBuffer = buffer;
+    this._externalIndirectDrawByteOffset = offset;
+    this._isDirty = true;
+    this.fastBundle = undefined;
+  }
   reset() {
     this._releaseUniformBufferSlots();
     this.buffers = {};
     this._isDirty = true;
     this._materialContextUpdateId = 0;
     this.fastBundle = undefined;
+    this._recordedDraw = undefined;
     this.bindGroups = undefined;
+    this._vertexPullingEnabled = false;
+  }
+  _invalidateVertexBuffers() {
+    this.fastBundle = undefined;
     this._vertexPullingEnabled = false;
   }
   setBuffer(name, buffer) {
@@ -62940,14 +64387,18 @@ class WebGPUDrawContext {
     this.buffers[name] = buffer;
   }
   setIndirectData(indexOrVertexCount, instanceCount, firstIndexOrVertex, forceUpdate = false) {
-    if (!forceUpdate && instanceCount === this._currentInstanceCount || !this.indirectDrawBuffer || !this._indirectDrawData) {
+    const data = this._indirectDrawData;
+    if (!this.indirectDrawBuffer || !data) {
+      return;
+    }
+    if (!forceUpdate && instanceCount === this._currentInstanceCount && indexOrVertexCount === data[0] && firstIndexOrVertex === data[2]) {
       return;
     }
     this._currentInstanceCount = instanceCount;
-    this._indirectDrawData[0] = indexOrVertexCount;
-    this._indirectDrawData[1] = instanceCount;
-    this._indirectDrawData[2] = firstIndexOrVertex;
-    this._bufferManager.setRawData(this.indirectDrawBuffer, 0, this._indirectDrawData, 0, 20);
+    data[0] = indexOrVertexCount;
+    data[1] = instanceCount;
+    data[2] = firstIndexOrVertex;
+    this._bufferManager.setRawData(this.indirectDrawBuffer, 0, data, 0, 20);
   }
   setVertexPulling(useVertexPulling, webgpuPipelineContext, vertexBuffers, indexBuffer, overrideVertexBuffers) {
     if (this._vertexPullingEnabled === useVertexPulling) {
@@ -62989,6 +64440,7 @@ class WebGPUDrawContext {
       this._indirectDrawData = undefined;
     }
     this.fastBundle = undefined;
+    this._recordedDraw = undefined;
     this.bindGroups = undefined;
     this.buffers = undefined;
     this._enableIndirectDraw = false;
@@ -63198,19 +64650,21 @@ class WebGPUCacheTextureView {
   getView(texture, descriptor) {
     let viewsForTexture = this._cache.get(texture);
     if (!viewsForTexture) {
-      viewsForTexture = new Map;
+      viewsForTexture = [];
       this._cache.set(texture, viewsForTexture);
     }
-    const key = WebGPUCacheTextureView._GetKey(descriptor);
-    let view = viewsForTexture.get(key);
-    if (!view) {
-      view = texture.createView(descriptor);
-      viewsForTexture.set(key, view);
+    for (let i = 0;i < viewsForTexture.length; i++) {
+      const entry = viewsForTexture[i];
+      if (WebGPUCacheTextureView._SameView(entry.descriptor, descriptor)) {
+        return entry.view;
+      }
     }
+    const view = texture.createView(descriptor);
+    viewsForTexture.push({ descriptor: { ...descriptor }, view });
     return view;
   }
-  static _GetKey(descriptor) {
-    return `${descriptor.format}_${descriptor.dimension}_${descriptor.baseMipLevel}_${descriptor.mipLevelCount}_${descriptor.baseArrayLayer}_${descriptor.arrayLayerCount}_${descriptor.aspect}_${descriptor.usage}_${descriptor.swizzle}`;
+  static _SameView(a, b) {
+    return a.format === b.format && a.dimension === b.dimension && a.baseMipLevel === b.baseMipLevel && a.mipLevelCount === b.mipLevelCount && a.baseArrayLayer === b.baseArrayLayer && a.arrayLayerCount === b.arrayLayerCount && a.aspect === b.aspect && a.usage === b.usage && a.swizzle === b.swizzle;
   }
 }
 
@@ -64080,7 +65534,8 @@ function CreateWebGPURenderPassIndexedDrawCommand() {
     count: 0,
     instancesCount: 0,
     start: 0,
-    indirectDrawBuffer: null
+    indirectDrawBuffer: null,
+    indirectDrawByteOffset: 0
   };
 }
 function CreateWebGPURenderPassNonIndexedDrawCommand() {
@@ -64095,7 +65550,8 @@ function CreateWebGPURenderPassNonIndexedDrawCommand() {
     count: 0,
     instancesCount: 0,
     start: 0,
-    indirectDrawBuffer: null
+    indirectDrawBuffer: null,
+    indirectDrawByteOffset: 0
   };
 }
 function ApplyWebGPURenderPassDrawCommand(command) {
@@ -64117,15 +65573,18 @@ function ApplyWebGPURenderPassDrawCommand(command) {
   }
   if (command.indirectDrawBuffer) {
     if (isIndexedDraw) {
-      renderPass.drawIndexedIndirect(command.indirectDrawBuffer, DefaultBufferOffset);
+      renderPass.drawIndexedIndirect(command.indirectDrawBuffer, command.indirectDrawByteOffset);
     } else {
-      renderPass.drawIndirect(command.indirectDrawBuffer, DefaultBufferOffset);
+      renderPass.drawIndirect(command.indirectDrawBuffer, command.indirectDrawByteOffset);
     }
   } else if (isIndexedDraw) {
     renderPass.drawIndexed(command.count, command.instancesCount || 1, command.start, DefaultBaseVertex, DefaultFirstInstance);
   } else {
     renderPass.draw(command.count, command.instancesCount || 1, command.start, DefaultFirstInstance);
   }
+}
+function ReadU64(words, index) {
+  return words[index] + words[index + 1] * 4294967296;
 }
 
 class WebGPURenderPassCommandStream {
@@ -64144,6 +65603,8 @@ class WebGPURenderPassCommandStream {
     this._scratchVertexBufferIds = [];
     this._scratchVertexBufferOffsets = [];
     this._scratchBindGroupIds = [];
+    this._pendingResources = [];
+    this._pendingResourceCount = 0;
     this._disabledAfterFailure = false;
   }
   flush() {
@@ -64154,19 +65615,32 @@ class WebGPURenderPassCommandStream {
     }
     const recordCommands = renderPass._recordCommands;
     if (typeof recordCommands !== "function") {
+      this._recoverFromRejectedBatch(renderPass, "recorder-missing", "WebGPU render pass command stream cannot flush: the active render pass does not support command recording.");
+      return false;
+    }
+    let recorded = false;
+    let didThrow = false;
+    let thrown;
+    try {
+      recorded = recordCommands.call(renderPass, this._commandWords, this._drawCount, 0, 0, wordCount) === true;
+    } catch (error) {
+      didThrow = true;
+      thrown = error;
+    }
+    if (recorded) {
       this.reset();
-      this._disable("WebGPU render pass command stream cannot flush: the active render pass does not support command recording.");
-      return false;
+      return true;
     }
-    const success = recordCommands.call(renderPass, this._commandWords, this._drawCount, 0, 0, wordCount) === true;
-    this.reset();
-    if (!success) {
-      const lastError = this._options.getProvider()?.getLastError?.();
-      const detail = lastError && lastError.length > 0 ? `: ${lastError}` : "";
-      this._disable(`WebGPU render pass command stream recording failed${detail}. The draws batched for this flush were dropped.`);
-      return false;
+    const hostError = this._options.getProvider()?.getLastError?.();
+    const hostDetail = hostError && hostError.length > 0 ? `: ${hostError}` : "";
+    if (didThrow) {
+      const thrownText = thrown instanceof Error ? thrown.message : String(thrown);
+      const thrownDetail = thrownText.length > 0 ? thrownText : "an empty value";
+      this._recoverFromRejectedBatch(renderPass, "recording-threw", `WebGPU render pass command stream recording threw: ${thrownDetail}${hostDetail}.`, hostError);
+    } else {
+      this._recoverFromRejectedBatch(renderPass, "recording-rejected", `WebGPU render pass command stream recording failed${hostDetail}.`, hostError);
     }
-    return true;
+    return false;
   }
   reset() {
     this._commandWordCount = 0;
@@ -64178,6 +65652,11 @@ class WebGPURenderPassCommandStream {
     this._vertexBufferIds.length = 0;
     this._vertexBufferOffsets.length = 0;
     this._bindGroupIds.length = 0;
+    const pendingResources = this._pendingResources;
+    for (let index = 0;index < this._pendingResourceCount; index++) {
+      pendingResources[index] = null;
+    }
+    this._pendingResourceCount = 0;
   }
   tryAppend(command) {
     if (this._disabledAfterFailure) {
@@ -64188,7 +65667,11 @@ class WebGPURenderPassCommandStream {
       return false;
     }
     if (provider.protocolVersion !== WebGPURenderPassCommandStreamProtocolVersion) {
-      this._disable(`WebGPU render pass command stream protocol mismatch: the host decoder reports version ${provider.protocolVersion} but the engine encodes version ${WebGPURenderPassCommandStreamProtocolVersion}.`);
+      this._disable("protocol-mismatch", `WebGPU render pass command stream protocol mismatch: the host decoder reports version ${provider.protocolVersion} but the engine encodes version ${WebGPURenderPassCommandStreamProtocolVersion}.`);
+      return false;
+    }
+    if (provider.recordsAtomically !== true) {
+      this._disable("atomic-recording-unsupported", "WebGPU render pass command stream requires a host decoder that records each batch atomically (IWebGPURenderPassCommandRecorderProvider.recordsAtomically); this provider does not declare it.");
       return false;
     }
     const recordCommands = command.renderPass._recordCommands;
@@ -64233,7 +65716,7 @@ class WebGPURenderPassCommandStream {
     if (command.indirectDrawBuffer && indirectDrawBufferId === 0) {
       return false;
     }
-    if (this._renderPass && this._renderPass !== command.renderPass) {
+    if (this._renderPass && (this._renderPass !== command.renderPass || this._drawCount >= WebGPURenderPassCommandStreamMaxDrawsPerBatch)) {
       this.flush();
       if (this._disabledAfterFailure) {
         return false;
@@ -64243,6 +65726,7 @@ class WebGPURenderPassCommandStream {
     if (this._pipelineId !== pipelineId) {
       this._pushU32(WebGPURenderPassCommandOpcode.setPipeline);
       this._pushU64(pipelineId);
+      this._retain(command.pipeline);
       this._pipelineId = pipelineId;
     }
     if (isIndexedDraw) {
@@ -64252,6 +65736,7 @@ class WebGPURenderPassCommandStream {
         this._pushU32(command.indexFormat === "uint32" ? 1 : 0);
         this._pushU64(DefaultBufferOffset);
         this._pushU64Max();
+        this._retain(command.indexBuffer.underlyingResource);
         this._indexBufferId = indexBufferId;
         this._indexFormat = command.indexFormat;
       }
@@ -64268,6 +65753,7 @@ class WebGPURenderPassCommandStream {
         this._pushU64(bufferId);
         this._pushU64(offset);
         this._pushU64Max();
+        this._retain(command.vertexBuffers[index].effectiveBuffer.underlyingResource);
         this._vertexBufferIds[index] = bufferId;
         this._vertexBufferOffsets[index] = offset;
       }
@@ -64279,13 +65765,15 @@ class WebGPURenderPassCommandStream {
         this._pushU32(i);
         this._pushU64(bindGroupId);
         this._pushU32(NoDynamicOffsets);
+        this._retain(command.bindGroups[i]);
         this._bindGroupIds[i] = bindGroupId;
       }
     }
     if (command.indirectDrawBuffer) {
       this._pushU32(isIndexedDraw ? WebGPURenderPassCommandOpcode.drawIndexedIndirect : WebGPURenderPassCommandOpcode.drawIndirect);
       this._pushU64(indirectDrawBufferId);
-      this._pushU64(DefaultBufferOffset);
+      this._pushU64(command.indirectDrawByteOffset);
+      this._retain(command.indirectDrawBuffer);
     } else if (isIndexedDraw) {
       this._pushU32(WebGPURenderPassCommandOpcode.drawIndexed);
       this._pushU32(command.count);
@@ -64303,13 +65791,107 @@ class WebGPURenderPassCommandStream {
     this._drawCount++;
     return true;
   }
+  _recoverFromRejectedBatch(renderPass, reason, message, hostError) {
+    const replayedDrawCount = this._drawCount;
+    try {
+      this._replayPending(renderPass);
+    } finally {
+      this.reset();
+      this._disable(reason, `${message} The ${replayedDrawCount} draw(s) of this batch were replayed through direct encoder calls.`, hostError, replayedDrawCount);
+    }
+  }
+  _replayPending(renderPass) {
+    const words = this._commandWords;
+    const wordCount = this._commandWordCount;
+    const resources = this._pendingResources;
+    let resourceIndex = 0;
+    let index = 0;
+    while (index < wordCount) {
+      const opcode = words[index++];
+      switch (opcode) {
+        case WebGPURenderPassCommandOpcode.setPipeline: {
+          index += U64WordCount;
+          renderPass.setPipeline(resources[resourceIndex++]);
+          break;
+        }
+        case WebGPURenderPassCommandOpcode.setBindGroup: {
+          const slot = words[index++];
+          index += U64WordCount;
+          const dynamicOffsetCount = words[index++];
+          const bindGroup = resources[resourceIndex++];
+          if (dynamicOffsetCount === 0) {
+            renderPass.setBindGroup(slot, bindGroup);
+          } else {
+            renderPass.setBindGroup(slot, bindGroup, words, index, dynamicOffsetCount);
+            index += dynamicOffsetCount;
+          }
+          break;
+        }
+        case WebGPURenderPassCommandOpcode.setVertexBuffer: {
+          const slot = words[index++];
+          index += U64WordCount;
+          const offset = ReadU64(words, index);
+          index += U64WordCount * 2;
+          renderPass.setVertexBuffer(slot, resources[resourceIndex++], offset);
+          break;
+        }
+        case WebGPURenderPassCommandOpcode.setIndexBuffer: {
+          index += U64WordCount;
+          const format = words[index++] === 1 ? "uint32" : "uint16";
+          const offset = ReadU64(words, index);
+          index += U64WordCount * 2;
+          renderPass.setIndexBuffer(resources[resourceIndex++], format, offset);
+          break;
+        }
+        case WebGPURenderPassCommandOpcode.draw: {
+          renderPass.draw(words[index], words[index + 1], words[index + 2], words[index + 3]);
+          index += 4;
+          break;
+        }
+        case WebGPURenderPassCommandOpcode.drawIndexed: {
+          renderPass.drawIndexed(words[index], words[index + 1], words[index + 2], words[index + 3] | 0, words[index + 4]);
+          index += 5;
+          break;
+        }
+        case WebGPURenderPassCommandOpcode.drawIndirect:
+        case WebGPURenderPassCommandOpcode.drawIndexedIndirect: {
+          index += U64WordCount;
+          const offset = ReadU64(words, index);
+          index += U64WordCount;
+          const buffer = resources[resourceIndex++];
+          if (opcode === WebGPURenderPassCommandOpcode.drawIndexedIndirect) {
+            renderPass.drawIndexedIndirect(buffer, offset);
+          } else {
+            renderPass.drawIndirect(buffer, offset);
+          }
+          break;
+        }
+        default: {
+          Logger.Error(`WebGPU render pass command stream replay stopped at word ${index - 1}: unknown opcode ${opcode}.`);
+          return;
+        }
+      }
+    }
+  }
+  _retain(resource) {
+    this._pendingResources[this._pendingResourceCount++] = resource;
+  }
   _getValidResourceId(provider, resource) {
     const id = provider.getResourceId(resource);
     return id > 0 && Number.isSafeInteger(id) ? id : 0;
   }
-  _disable(message) {
+  _disable(reason, message, hostError, replayedDrawCount = 0) {
     this._disabledAfterFailure = true;
-    Logger.Error(`${message} Subsequent draws fall back to direct encoder calls.`);
+    const loggedMessage = `${message} Subsequent draws fall back to direct encoder calls.`;
+    Logger.Error(loggedMessage);
+    const provider = this._options.getProvider();
+    if (provider?.onDisabled) {
+      try {
+        provider.onDisabled({ reason, message: loggedMessage, hostError, replayedDrawCount });
+      } catch (error) {
+        Logger.Error(`WebGPU render pass command stream onDisabled handler threw: ${error instanceof Error ? error.message : String(error)}`);
+      }
+    }
   }
   _ensureCapacity(additionalWords) {
     const requiredWords = this._commandWordCount + additionalWords;
@@ -64330,17 +65912,17 @@ class WebGPURenderPassCommandStream {
   }
   _pushU64(value) {
     const normalized = Number.isFinite(value) && value > 0 ? value : 0;
-    this._ensureCapacity(2);
+    this._ensureCapacity(U64WordCount);
     this._commandWords[this._commandWordCount++] = normalized >>> 0;
     this._commandWords[this._commandWordCount++] = Math.floor(normalized / 4294967296) >>> 0;
   }
   _pushU64Max() {
-    this._ensureCapacity(2);
+    this._ensureCapacity(U64WordCount);
     this._commandWords[this._commandWordCount++] = 4294967295;
     this._commandWords[this._commandWordCount++] = 4294967295;
   }
 }
-var WebGPURenderPassCommandStreamProtocolVersion = 1, WebGPURenderPassCommandOpcode, WebGPURenderPassDrawKind, DefaultBufferOffset = 0, DefaultBaseVertex = 0, DefaultFirstInstance = 0, NoDynamicOffsets = 0;
+var WebGPURenderPassCommandStreamProtocolVersion = 1, WebGPURenderPassCommandStreamMaxDrawsPerBatch = 1024, WebGPURenderPassCommandOpcode, WebGPURenderPassDrawKind, DefaultBufferOffset = 0, DefaultBaseVertex = 0, DefaultFirstInstance = 0, NoDynamicOffsets = 0, U64WordCount = 2;
 var init_webgpuRenderPassCommandStream = __esm(() => {
   init_logger();
   WebGPURenderPassCommandOpcode = {
@@ -64360,6 +65942,12 @@ var init_webgpuRenderPassCommandStream = __esm(() => {
 });
 
 // ../../node_modules/@babylonjs/core/Engines/webgpuEngine.pure.js
+function CopyInto(source, target) {
+  target.length = source.length;
+  for (let i = 0;i < source.length; i++) {
+    target[i] = source[i];
+  }
+}
 var ViewDescriptorSwapChainAntialiasing, ViewDescriptorSwapChain, TempColor4, TempColor4SignedInteger, WebGPUEngine;
 var init_webgpuEngine_pure = __esm(() => {
   init_logger();
@@ -64427,6 +66015,16 @@ var init_webgpuEngine_pure = __esm(() => {
     set renderPassCommandRecorderProvider(provider) {
       this._flushRenderPassCommands();
       this._renderPassCommandRecorderProvider = provider;
+      if (provider && !this._renderPassCommandBatching) {
+        const lowering = new WebGPURenderPassCommandStream({
+          getProvider: () => this._renderPassCommandRecorderProvider
+        });
+        this._renderPassCommandBatching = {
+          batcher: new RenderCommandBatcher(lowering, ApplyWebGPURenderPassDrawCommand),
+          indexedDrawCommand: CreateWebGPURenderPassIndexedDrawCommand(),
+          nonIndexedDrawCommand: CreateWebGPURenderPassNonIndexedDrawCommand()
+        };
+      }
     }
     get snapshotRenderingMode() {
       return this._snapshotRendering.mode;
@@ -64434,8 +66032,37 @@ var init_webgpuEngine_pure = __esm(() => {
     set snapshotRenderingMode(mode) {
       this._snapshotRendering.mode = mode;
     }
-    snapshotRenderingReset() {
+    snapshotRenderingReset(forceFullRecording = false) {
+      if (forceFullRecording) {
+        this._recordedDrawsGeneration++;
+      }
       this._snapshotRendering.reset();
+    }
+    get _recordsDraws() {
+      return this._snapshotRendering.record && this.snapshotRenderingReuseDraws;
+    }
+    _keepInheritedState(drawWrapper) {
+      super._keepInheritedState(drawWrapper);
+      const drawContext = drawWrapper.drawContext;
+      if (drawContext?._recordedDraw) {
+        drawContext._recordedDraw.kept = false;
+      }
+      this._recordedDrawContext = drawContext;
+    }
+    _getInheritedState(target) {
+      let length = super._getInheritedState(target);
+      let attachments = 0;
+      const mrtAttachments = this._mrtAttachments;
+      if (mrtAttachments) {
+        for (let i = 0;i < mrtAttachments.length; i++) {
+          if (mrtAttachments[i] !== 0) {
+            attachments += 1 << i;
+          }
+        }
+      }
+      target[length++] = this._cacheRenderPipeline._alphaToCoverageEnabled ? 1 : 0;
+      target[length++] = attachments;
+      return length;
     }
     get snapshotRendering() {
       return this._snapshotRendering.enabled;
@@ -64586,15 +66213,13 @@ var init_webgpuEngine_pure = __esm(() => {
       this._currentOverrideVertexBuffers = null;
       this._currentIndexBuffer = null;
       this._renderPassCommandRecorderProvider = null;
-      this._renderPassCommandLowering = new WebGPURenderPassCommandStream({
-        getProvider: () => this._renderPassCommandRecorderProvider
-      });
-      this._renderPassDrawBatcher = new RenderCommandBatcher(this._renderPassCommandLowering, ApplyWebGPURenderPassDrawCommand);
-      this._scratchIndexedDrawCommand = CreateWebGPURenderPassIndexedDrawCommand();
-      this._scratchNonIndexedDrawCommand = CreateWebGPURenderPassNonIndexedDrawCommand();
+      this._renderPassCommandBatching = null;
       this._colorWriteLocal = true;
       this._forceEnableEffect = false;
       this._internalFrameCounter = 0;
+      this.snapshotRenderingReuseDraws = false;
+      this._recordedDrawsGeneration = 0;
+      this._recordedDrawContext = null;
       this._useOwnerKeyedUniformBufferSlots = true;
       this.isNDCHalfZRange = true;
       this.hasOriginBottomLeft = false;
@@ -64605,6 +66230,10 @@ var init_webgpuEngine_pure = __esm(() => {
       this._stencilRefsCurrent = -1;
       this._blendColorsCurrent = [null, null, null, null];
       this._performanceMonitor = new PerformanceMonitor;
+      this.maxFramesInFlight = 0;
+      this._framesInFlight = 0;
+      this._framesInFlightDevice = null;
+      this._framesInFlightDone = null;
       this._name = "WebGPU";
       this._drawCalls = new PerfCounter;
       options.deviceDescriptor = options.deviceDescriptor || {};
@@ -65123,7 +66752,7 @@ var init_webgpuEngine_pure = __esm(() => {
       return this._currentRenderTarget ? this._rttRenderPassWrapper : this._mainRenderPassWrapper;
     }
     _flushRenderPassCommands() {
-      this._renderPassDrawBatcher.flush();
+      this._renderPassCommandBatching?.batcher.flush();
     }
     applyStates() {
       this._stencilStateComposer.apply();
@@ -65659,6 +67288,9 @@ var init_webgpuEngine_pure = __esm(() => {
       }
       this._stencilStateComposer.stencilMaterial = undefined;
       this._forceEnableEffect = false;
+      if (this._currentEffect.onBind || this._currentEffect._onBindObservable?.hasObservers()) {
+        this._recordedDrawReferencesEpoch++;
+      }
       if (this._currentEffect.onBind) {
         this._currentEffect.onBind(this._currentEffect);
       }
@@ -65864,9 +67496,14 @@ var init_webgpuEngine_pure = __esm(() => {
       if (texture.width === width && texture.height === height && texture.depth === depth) {
         return;
       }
-      const additionalUsages = texture._hardwareTexture.textureAdditionalUsages;
-      texture._hardwareTexture.release();
-      this._textureHelper.createGPUTextureForInternalTexture(texture, width, height, depth, additionalUsages);
+      const previousHardwareTexture = texture._hardwareTexture;
+      const additionalUsages = previousHardwareTexture.textureAdditionalUsages;
+      const originalFormatIsRGB = previousHardwareTexture._originalFormatIsRGB;
+      texture._hardwareTexture = null;
+      this._textureHelper.releaseHardwareTexture(previousHardwareTexture);
+      const hardwareTexture = this._textureHelper.createGPUTextureForInternalTexture(texture, width, height, depth, additionalUsages);
+      hardwareTexture._originalFormatIsRGB = originalFormatIsRGB;
+      texture._setUniqueId(InternalTexture._Counter++);
     }
     _setInternalTexture(name, texture, baseName) {
       baseName = baseName ?? name;
@@ -66040,6 +67677,13 @@ var init_webgpuEngine_pure = __esm(() => {
     get performanceMonitor() {
       return this._performanceMonitor;
     }
+    _processFrame(timestamp) {
+      if (this.maxFramesInFlight > 0 && this._framesInFlightDevice === this._device && this._framesInFlight >= this.maxFramesInFlight) {
+        this._frameHandler = 0;
+        return;
+      }
+      super._processFrame(timestamp);
+    }
     beginFrame() {
       this._measureFps();
       super.beginFrame();
@@ -66051,6 +67695,9 @@ var init_webgpuEngine_pure = __esm(() => {
       this._timestampIndex = 0;
       this._internalFrameCounter = 0;
       this.flushFramebuffer(true);
+      if (this.maxFramesInFlight > 0) {
+        this._countFrameInFlight();
+      }
       this._textureHelper.destroyDeferredTextures();
       this._bufferManager.destroyDeferredBuffers();
       this.countersLastFrame.numEnableEffects = this._counters.numEnableEffects;
@@ -66064,6 +67711,21 @@ var init_webgpuEngine_pure = __esm(() => {
       this._cacheRenderPipeline.endFrame();
       this._cacheBindGroups.endFrame();
       super.endFrame();
+    }
+    _countFrameInFlight() {
+      const device = this._device;
+      if (this._framesInFlightDevice !== device) {
+        this._framesInFlightDevice = device;
+        this._framesInFlight = 0;
+        this._framesInFlightDone = () => {
+          if (this._framesInFlightDevice === device) {
+            this._framesInFlight--;
+          }
+        };
+      }
+      this._framesInFlight++;
+      const done = this._framesInFlightDone;
+      device.queue.onSubmittedWorkDone().then(done, done);
     }
     extractDriverInfo() {
       return "";
@@ -66430,6 +68092,28 @@ var init_webgpuEngine_pure = __esm(() => {
         this._depthCullingState.cullFace = cullFace;
       }
     }
+    _getFrontFace(reverseSide) {
+      const invertYRenderTarget = !!this._currentRenderTarget && !this._currentRenderTarget._disableEngineYFlip;
+      return reverseSide ? invertYRenderTarget ? 1 : 2 : invertYRenderTarget ? 2 : 1;
+    }
+    _getMeshFrontFace(mesh, effect, subMesh) {
+      const subMeshes = mesh.subMeshes;
+      if (!subMesh && subMeshes) {
+        subMesh = subMeshes[0];
+        for (const candidate of subMeshes) {
+          if (candidate.effect === effect) {
+            subMesh = candidate;
+            break;
+          }
+        }
+      }
+      const material = subMesh?.getMaterial();
+      if (!subMesh || !material) {
+        return this._getFrontFace(false);
+      }
+      mesh.computeWorldMatrix(true);
+      return this._getFrontFace(material._isReverseSide(subMesh.getRenderingMesh()._getDrawSideOrientation(material, mesh)));
+    }
     setState(culling, zOffset = 0, force, reverseSide = false, cullBackFaces, stencil, zOffsetUnits = 0) {
       if (this._depthCullingState.cull !== culling || force) {
         this._depthCullingState.cull = culling;
@@ -66437,8 +68121,7 @@ var init_webgpuEngine_pure = __esm(() => {
       this.setStateCullFaceType(cullBackFaces, force);
       this.setZOffset(zOffset);
       this.setZOffsetUnits(zOffsetUnits);
-      const invertYRenderTarget = !!this._currentRenderTarget && !this._currentRenderTarget._disableEngineYFlip;
-      const frontFace = reverseSide ? invertYRenderTarget ? 1 : 2 : invertYRenderTarget ? 2 : 1;
+      const frontFace = this._getFrontFace(reverseSide);
       if (this._depthCullingState.frontFace !== frontFace || force) {
         this._depthCullingState.frontFace = frontFace;
       }
@@ -66464,6 +68147,22 @@ var init_webgpuEngine_pure = __esm(() => {
       if (mustUpdateBlendColor) {
         this._applyBlendColor(bundleList);
       }
+    }
+    _getTextureState(webgpuPipelineContext, materialContext) {
+      let textureState = 0;
+      if (materialContext.hasFloatOrDepthTextures) {
+        let bitVal = 1;
+        for (let i = 0;i < webgpuPipelineContext.shaderProcessingContext.textureNames.length; ++i) {
+          const textureName = webgpuPipelineContext.shaderProcessingContext.textureNames[i];
+          const texture = materialContext.textures[textureName]?.texture;
+          const textureIsDepth = texture && texture.format >= 13 && texture.format <= 18;
+          if (texture?.type === 1 && !this._caps.textureFloatLinearFiltering || textureIsDepth) {
+            textureState |= bitVal;
+          }
+          bitVal = bitVal << 1;
+        }
+      }
+      return textureState;
     }
     _draw(drawKind, fillMode, start, count, instancesCount) {
       const renderPass = this._getCurrentRenderPass();
@@ -66494,7 +68193,7 @@ var init_webgpuEngine_pure = __esm(() => {
         this._applyRenderPassChanges(bundleList);
         if (!this._snapshotRendering.record) {
           this._counters.numBundleReuseNonCompatMode++;
-          if (this._currentDrawContext.indirectDrawBuffer) {
+          if (this._currentDrawContext.indirectDrawBuffer && !this._currentDrawContext._externalIndirectDrawBuffer) {
             this._currentDrawContext.setIndirectData(count, instancesCount || 1, start);
           }
           bundleList.addBundle(this._currentDrawContext.fastBundle);
@@ -66504,23 +68203,17 @@ var init_webgpuEngine_pure = __esm(() => {
         renderPass2 = bundleList.getBundleEncoder(this._cacheRenderPipeline.colorFormats, this._depthTextureFormat, this.currentSampleCount);
         bundleList.numDrawCalls++;
       }
-      let textureState = 0;
-      if (this._currentMaterialContext.hasFloatOrDepthTextures) {
-        let bitVal = 1;
-        for (let i = 0;i < webgpuPipelineContext.shaderProcessingContext.textureNames.length; ++i) {
-          const textureName = webgpuPipelineContext.shaderProcessingContext.textureNames[i];
-          const texture = this._currentMaterialContext.textures[textureName]?.texture;
-          const textureIsDepth = texture && texture.format >= 13 && texture.format <= 18;
-          if (texture?.type === 1 && !this._caps.textureFloatLinearFiltering || textureIsDepth) {
-            textureState |= bitVal;
-          }
-          bitVal = bitVal << 1;
-        }
-      }
+      const textureState = this._getTextureState(webgpuPipelineContext, this._currentMaterialContext);
       this._currentMaterialContext.textureState = textureState;
       const pipeline = this._cacheRenderPipeline.getRenderPipeline(fillMode, this._currentEffect, this.currentSampleCount, textureState);
       const bindGroups = this._cacheBindGroups.getBindGroups(webgpuPipelineContext, this._currentDrawContext, this._currentMaterialContext);
       const vertexBuffers = this._cacheRenderPipeline.vertexBuffers;
+      if (this._recordedDrawContext) {
+        if (this._recordedDrawContext === this._currentDrawContext) {
+          this._keepRecordedDraw(pipeline, bindGroups, drawKind, count, instancesCount, start);
+        }
+        this._recordedDrawContext = null;
+      }
       if (!this._snapshotRendering.record) {
         this._applyRenderPassChanges(!this.compatibilityMode ? bundleList : null);
         if (!this.compatibilityMode) {
@@ -66533,39 +68226,179 @@ var init_webgpuEngine_pure = __esm(() => {
         }
       }
       const nonCompatMode = !this.compatibilityMode && !this._snapshotRendering.record;
-      const indirectDrawBuffer = (nonCompatMode || this._currentDrawContext._enableIndirectDrawInCompatMode) && this._currentDrawContext.indirectDrawBuffer ? this._currentDrawContext.indirectDrawBuffer : null;
-      if (indirectDrawBuffer) {
+      const externalIndirectDrawBuffer = this._currentDrawContext._externalIndirectDrawBuffer;
+      const indirectDrawBuffer = externalIndirectDrawBuffer ? externalIndirectDrawBuffer.underlyingResource : (nonCompatMode || this._currentDrawContext._enableIndirectDrawInCompatMode) && this._currentDrawContext.indirectDrawBuffer ? this._currentDrawContext.indirectDrawBuffer : null;
+      if (indirectDrawBuffer && !externalIndirectDrawBuffer) {
         this._currentDrawContext.setIndirectData(count, instancesCount || 1, start);
       }
-      let drawCommand;
-      if (drawKind === WebGPURenderPassDrawKind.INDEXED) {
-        const indexedDrawCommand = this._scratchIndexedDrawCommand;
-        indexedDrawCommand.indexBuffer = this._currentIndexBuffer;
-        indexedDrawCommand.indexFormat = this._currentIndexBuffer.is32Bits ? "uint32" : "uint16";
-        drawCommand = indexedDrawCommand;
-      } else {
-        drawCommand = this._scratchNonIndexedDrawCommand;
-      }
-      drawCommand.renderPass = renderPass2;
-      drawCommand.pipeline = pipeline;
-      drawCommand.bindGroups = bindGroups;
-      drawCommand.vertexBuffers = vertexBuffers;
-      drawCommand.count = count;
-      drawCommand.instancesCount = instancesCount;
-      drawCommand.start = start;
-      drawCommand.indirectDrawBuffer = indirectDrawBuffer;
-      if (this.compatibilityMode && !this._snapshotRendering.record) {
-        this._renderPassDrawBatcher.submit(drawCommand);
+      const indirectDrawByteOffset = externalIndirectDrawBuffer ? this._currentDrawContext._externalIndirectDrawByteOffset : 0;
+      const commandBatching = this._renderPassCommandRecorderProvider && this._renderPassCommandBatching;
+      if (commandBatching && this.compatibilityMode && !this._snapshotRendering.record) {
+        let drawCommand;
+        if (drawKind === WebGPURenderPassDrawKind.INDEXED) {
+          const indexedDrawCommand = commandBatching.indexedDrawCommand;
+          indexedDrawCommand.indexBuffer = this._currentIndexBuffer;
+          indexedDrawCommand.indexFormat = this._currentIndexBuffer.is32Bits ? "uint32" : "uint16";
+          drawCommand = indexedDrawCommand;
+        } else {
+          drawCommand = commandBatching.nonIndexedDrawCommand;
+        }
+        drawCommand.renderPass = renderPass2;
+        drawCommand.pipeline = pipeline;
+        drawCommand.bindGroups = bindGroups;
+        drawCommand.vertexBuffers = vertexBuffers;
+        drawCommand.count = count;
+        drawCommand.instancesCount = instancesCount;
+        drawCommand.start = start;
+        drawCommand.indirectDrawBuffer = indirectDrawBuffer;
+        drawCommand.indirectDrawByteOffset = indirectDrawByteOffset;
+        commandBatching.batcher.submit(drawCommand);
         this._reportDrawCall();
         return;
       }
-      this._flushRenderPassCommands();
-      ApplyWebGPURenderPassDrawCommand(drawCommand);
+      if (commandBatching) {
+        commandBatching.batcher.flush();
+      }
+      renderPass2.setPipeline(pipeline);
+      if (this._currentIndexBuffer) {
+        renderPass2.setIndexBuffer(this._currentIndexBuffer.underlyingResource, this._currentIndexBuffer.is32Bits ? "uint32" : "uint16", 0);
+      }
+      for (let index = 0;index < vertexBuffers.length; index++) {
+        const vertexBuffer = vertexBuffers[index];
+        const buffer = vertexBuffer.effectiveBuffer;
+        if (buffer) {
+          renderPass2.setVertexBuffer(index, buffer.underlyingResource, vertexBuffer._validOffsetRange ? 0 : vertexBuffer.byteOffset);
+        }
+      }
+      for (let i = 0;i < bindGroups.length; i++) {
+        renderPass2.setBindGroup(i, bindGroups[i]);
+      }
+      if (indirectDrawBuffer) {
+        if (drawKind === WebGPURenderPassDrawKind.INDEXED) {
+          renderPass2.drawIndexedIndirect(indirectDrawBuffer, indirectDrawByteOffset);
+        } else {
+          renderPass2.drawIndirect(indirectDrawBuffer, indirectDrawByteOffset);
+        }
+      } else if (drawKind === WebGPURenderPassDrawKind.INDEXED) {
+        renderPass2.drawIndexed(count, instancesCount || 1, start, 0, 0);
+      } else {
+        renderPass2.draw(count, instancesCount || 1, start, 0);
+      }
       if (nonCompatMode) {
         this._currentDrawContext.fastBundle = renderPass2.finish();
         bundleList.addBundle(this._currentDrawContext.fastBundle);
       }
       this._reportDrawCall();
+    }
+    _keepRecordedDraw(pipeline, bindGroups, drawKind, count, instancesCount, start) {
+      const drawContext = this._currentDrawContext;
+      const leftOver = this._currentEffect._pipelineContext.uniformBuffer;
+      if (leftOver && (!this._useOwnerKeyedUniformBufferSlots || !leftOver._isOwnerSlotBound(drawContext))) {
+        return;
+      }
+      const vertexBuffers = this._cacheRenderPipeline.vertexBuffers;
+      const indexBuffer = this._currentIndexBuffer;
+      const draw = drawContext._recordedDraw ?? (drawContext._recordedDraw = { bindGroups: [], vertexBuffers: [], vertexOffsets: [], colorFormats: [] });
+      draw.renderTarget = this._currentRenderTarget;
+      draw.sampleCount = this.currentSampleCount;
+      CopyInto(this._cacheRenderPipeline.colorFormats, draw.colorFormats);
+      draw.depthFormat = this._depthTextureFormat;
+      draw.pipeline = pipeline;
+      CopyInto(bindGroups, draw.bindGroups);
+      draw.indexBuffer = indexBuffer ? indexBuffer.underlyingResource : null;
+      draw.indexFormat = indexBuffer?.is32Bits ? "uint32" : "uint16";
+      const length = vertexBuffers.length;
+      draw.vertexBuffers.length = draw.vertexOffsets.length = length;
+      for (let i = 0;i < length; i++) {
+        const vertexBuffer = vertexBuffers[i];
+        draw.vertexBuffers[i] = vertexBuffer.effectiveBuffer?.underlyingResource ?? null;
+        draw.vertexOffsets[i] = vertexBuffer._validOffsetRange ? 0 : vertexBuffer.byteOffset;
+      }
+      const externalIndirectDrawBuffer = drawContext._externalIndirectDrawBuffer;
+      draw.indirectBuffer = externalIndirectDrawBuffer ? externalIndirectDrawBuffer.underlyingResource : drawContext._enableIndirectDrawInCompatMode ? drawContext.indirectDrawBuffer ?? null : null;
+      draw.indirectByteOffset = externalIndirectDrawBuffer ? drawContext._externalIndirectDrawByteOffset : 0;
+      draw.indexed = drawKind === WebGPURenderPassDrawKind.INDEXED;
+      draw.count = count;
+      draw.instances = instancesCount || 1;
+      draw.start = start;
+      draw.generation = this._recordedDrawsGeneration;
+      draw.kept = true;
+    }
+    static _HasSameFormats(recorded, current) {
+      if (recorded.length !== current.length) {
+        return false;
+      }
+      for (let i = 0;i < recorded.length; i++) {
+        if (recorded[i] !== current[i]) {
+          return false;
+        }
+      }
+      return true;
+    }
+    _canEncodeRecordedDraw(drawWrapper) {
+      const drawContext = drawWrapper.drawContext;
+      const materialContext = drawWrapper.materialContext;
+      const draw = drawContext?._recordedDraw;
+      const effect = drawWrapper.effect;
+      if (!this._snapshotRendering.record || !draw?.kept || draw.generation !== this._recordedDrawsGeneration || !materialContext || effect?.onBind || effect?._onBindObservable?.hasObservers() || draw.renderTarget !== this._currentRenderTarget || draw.sampleCount !== this.currentSampleCount || draw.depthFormat !== this._depthTextureFormat || !WebGPUEngine._HasSameFormats(draw.colorFormats, this._cacheRenderPipeline.colorFormats) || drawContext.isDirty(materialContext.updateId) || materialContext.isDirty || materialContext.forceBindGroupCreation) {
+        return false;
+      }
+      return true;
+    }
+    _replayRecordedDraw(drawWrapper) {
+      if (!this._canEncodeRecordedDraw(drawWrapper)) {
+        return false;
+      }
+      const drawContext = drawWrapper.drawContext;
+      const draw = drawContext._recordedDraw;
+      drawWrapper.effect?._pipelineContext?.uniformBuffer?._markOwnerSlotUsed(drawContext);
+      const bundleList = this._bundleList;
+      this._getCurrentRenderPass();
+      this.applyStates();
+      this._applyRenderPassChanges(bundleList);
+      this._flushRenderPassCommands();
+      const encoder = bundleList.getBundleEncoder(this._cacheRenderPipeline.colorFormats, this._depthTextureFormat, this.currentSampleCount);
+      bundleList.numDrawCalls++;
+      encoder.setPipeline(draw.pipeline);
+      if (draw.indexBuffer) {
+        encoder.setIndexBuffer(draw.indexBuffer, draw.indexFormat, 0);
+      }
+      for (let i = 0;i < draw.vertexBuffers.length; i++) {
+        const buffer = draw.vertexBuffers[i];
+        if (buffer) {
+          encoder.setVertexBuffer(i, buffer, draw.vertexOffsets[i]);
+        }
+      }
+      for (let i = 0;i < draw.bindGroups.length; i++) {
+        encoder.setBindGroup(i, draw.bindGroups[i]);
+      }
+      if (draw.indirectBuffer) {
+        if (draw.indexed) {
+          encoder.drawIndexedIndirect(draw.indirectBuffer, draw.indirectByteOffset);
+        } else {
+          encoder.drawIndirect(draw.indirectBuffer, draw.indirectByteOffset);
+        }
+      } else if (draw.indexed) {
+        encoder.drawIndexed(draw.count, draw.instances, draw.start, 0, 0);
+      } else {
+        encoder.draw(draw.count, draw.instances, draw.start, 0);
+      }
+      this._reportDrawCall();
+      return true;
+    }
+    _canKeepRecordedDraw(drawWrapper) {
+      const drawContext = drawWrapper.drawContext;
+      const leftOver = drawWrapper.effect?._pipelineContext?.uniformBuffer;
+      return !!drawContext && (!leftOver || this._useOwnerKeyedUniformBufferSlots && leftOver._isOwnerSlotBound(drawContext));
+    }
+    _hasSameDrawValues(drawWrapper, reference) {
+      const leftOver = drawWrapper.effect?._pipelineContext?.uniformBuffer;
+      if (!leftOver) {
+        return true;
+      }
+      const drawContext = drawWrapper.drawContext;
+      const referenceContext = reference.drawContext;
+      return !!drawContext && !!referenceContext && leftOver._isOwnerSlotEqual(drawContext, referenceContext);
     }
     drawElementsType(fillMode, indexStart, indexCount, instancesCount = 1) {
       this._draw(WebGPURenderPassDrawKind.INDEXED, fillMode, indexStart, indexCount, instancesCount);
@@ -66604,12 +68437,20 @@ var init_webgpuEngine_pure = __esm(() => {
         cache.setDepthCompare(entry.depthCompare ?? 515);
         cache.setCullEnabled(entry.cullEnabled ?? true);
         cache.setCullFace(entry.cullFace ?? 1);
-        cache.setFrontFace(entry.frontFace ?? 2);
+        cache.setFrontFace(entry.frontFace ?? this._getMeshFrontFace(entry.mesh, entry.effect, entry.subMesh));
         cache.setWriteMask(entry.writeMask ?? 15);
         cache.setStencilEnabled(entry.stencilEnabled ?? false);
         const fillMode = entry.fillMode ?? 0;
         const sampleCount = entry.sampleCount ?? this.currentSampleCount;
-        const promise = cache.preWarmPipeline(fillMode, entry.effect, sampleCount, 0);
+        let textureState = 0;
+        if (entry.textures) {
+          const materialContext = new WebGPUMaterialContext;
+          for (const name in entry.textures) {
+            materialContext.setTexture(name, entry.textures[name]);
+          }
+          textureState = this._getTextureState(entry.effect._pipelineContext, materialContext);
+        }
+        const promise = cache.preWarmPipeline(fillMode, entry.effect, sampleCount, textureState);
         if (promise) {
           promises.push(promise);
         }
@@ -66917,7 +68758,6 @@ function RegisterEnginesWebGPUExtensionsEngineMultiRender() {
     if (depthStencilTexture) {
       depthStencilTexture.incrementReferences();
       textures[textureCount] = depthStencilTexture;
-      this._internalTexturesCache.push(depthStencilTexture);
     }
     rtWrapper.setTextures(textures);
     rtWrapper.setLayerAndFaceIndices(layerIndex, faceIndex);
@@ -67335,6 +69175,20 @@ function IsVectorClassName(className) {
 function IsMatrixClassName(className) {
   return className === "Matrix" || className === "Matrix2D" || className === "Matrix3D";
 }
+function IsSerializableObjectReference(value) {
+  return !!value && typeof value.getClassName === "function" && !!(value.id || value.name);
+}
+function SerializeObjectReference(value) {
+  return {
+    id: value.id,
+    name: value.name,
+    className: value.getClassName(),
+    uniqueId: value.uniqueId
+  };
+}
+function _IsSerializedNodeReference(value) {
+  return !!value && typeof value === "object" && typeof value.className === "string" && !!(value.id || value.name) && value.value === undefined;
+}
 function GetSceneNodeFromSerializedReference(serializedReference, scene) {
   if (!serializedReference || !serializedReference.id && !serializedReference.name) {
     return;
@@ -67362,12 +69216,9 @@ function defaultValueSerializationFunction(key, value, serializationObject) {
     };
   } else {
     if (className && (value.id || value.name)) {
-      serializationObject[key] = {
-        id: value.id,
-        name: value.name,
-        className,
-        uniqueId: value.uniqueId
-      };
+      serializationObject[key] = SerializeObjectReference(value);
+    } else if (Array.isArray(value) && value.length > 0 && value.every((entry) => IsSerializableObjectReference(entry) || _IsSerializedNodeReference(entry))) {
+      serializationObject[key] = value.map((entry) => IsSerializableObjectReference(entry) ? SerializeObjectReference(entry) : { ...entry });
     } else {
       if (typeof value !== "object" || value === null) {
         serializationObject[key] = value;
@@ -67905,6 +69756,23 @@ var init_flowGraphConnection = __esm(() => {
 });
 
 // ../../node_modules/@babylonjs/core/FlowGraph/flowGraphDataConnection.pure.js
+function _ReresolveNodeReference(value, scene) {
+  if (!value || typeof value !== "object") {
+    return;
+  }
+  let reference;
+  if (typeof value.getClassName === "function" && typeof value.getScene === "function") {
+    if (value.getScene() === scene) {
+      return;
+    }
+    reference = { id: value.id, name: value.name, className: value.getClassName(), uniqueId: value.uniqueId };
+  } else if (_IsSerializedNodeReference(value)) {
+    reference = value;
+  } else {
+    return;
+  }
+  return GetSceneNodeFromSerializedReference(reference, scene);
+}
 function RegisterFlowGraphDataConnection() {
   if (_Registered147) {
     return;
@@ -67962,18 +69830,22 @@ var init_flowGraphDataConnection_pure = __esm(() => {
       if (!value || typeof value !== "object") {
         return;
       }
-      let reference;
-      if (typeof value.getClassName === "function" && typeof value.getScene === "function") {
-        if (value.getScene() === scene) {
-          return;
+      if (Array.isArray(value)) {
+        let changed = false;
+        const resolved = value.map((entry) => {
+          const node = _ReresolveNodeReference(entry, scene);
+          if (node) {
+            changed = true;
+            return node;
+          }
+          return entry;
+        });
+        if (changed) {
+          this._defaultValue = resolved;
         }
-        reference = { id: value.id, name: value.name, className: value.getClassName(), uniqueId: value.uniqueId };
-      } else if (typeof value.className === "string" && (value.id || value.name) && value.value === undefined) {
-        reference = value;
-      } else {
         return;
       }
-      const node = GetSceneNodeFromSerializedReference(reference, scene);
+      const node = _ReresolveNodeReference(value, scene);
       if (node) {
         this._defaultValue = node;
       }
@@ -69082,6 +70954,35 @@ class FlowGraph {
       context.serialize(serializedContext, valueSerializeFunction);
       serializationObject.executionContexts.push(serializedContext);
     }
+    if (this._referenceProvenance) {
+      const nodes = this._scene.getNodes();
+      for (let index = 0;index < this._referenceProvenance.length; index++) {
+        const [uniqueId, location2] = this._referenceProvenance[index];
+        const candidates = nodes.filter((candidate) => candidate.uniqueId === uniqueId && candidate.getClassName() === location2.className);
+        const node = candidates.find((candidate) => candidate.id === location2.id && candidate.name === location2.name) ?? candidates.find((candidate) => candidate.id === location2.id) ?? candidates.find((candidate) => candidate.name === location2.name) ?? (candidates.length === 1 ? candidates[0] : undefined);
+        if (!node) {
+          continue;
+        }
+        const sameClassNodes = nodes.filter((candidate) => candidate.getClassName() === node.getClassName());
+        this._referenceProvenance[index] = [
+          node.uniqueId,
+          {
+            id: node.id,
+            name: node.name,
+            className: node.getClassName(),
+            idIndex: sameClassNodes.filter((candidate) => candidate.id === node.id).indexOf(node),
+            nameIndex: sameClassNodes.filter((candidate) => candidate.name === node.name).indexOf(node),
+            sceneUid: this._scene.uid
+          }
+        ];
+      }
+      serializationObject.referenceProvenance = this._referenceProvenance;
+    } else {
+      delete serializationObject.referenceProvenance;
+    }
+  }
+  _setReferenceProvenance(provenance) {
+    this._referenceProvenance = provenance;
   }
   async edit(config) {
     return await new Promise((resolve) => {
@@ -69299,6 +71200,33 @@ function GetDefaultEventReferenceKey(reference) {
 var FlowGraphDefaultEventReferencePrefix = "flowgraph://events/";
 
 // ../../node_modules/@babylonjs/core/FlowGraph/flowGraphCoordinator.js
+function DisposeUnusedFallbackAudioEngine() {
+  if (FallbackAudioEngineUsers > 0 || !FallbackAudioEngine) {
+    return;
+  }
+  const engine = FallbackAudioEngine;
+  FallbackAudioEngine = null;
+  FallbackAudioEnginePromise = null;
+  engine.dispose();
+}
+async function GetFallbackAudioEngineAsync() {
+  if (!FallbackAudioEnginePromise) {
+    FallbackAudioEnginePromise = (async () => {
+      try {
+        await Promise.resolve().then(() => init_webAudioEngine());
+        const engine = await CreateAudioEngineAsync();
+        FallbackAudioEngine = engine;
+        DisposeUnusedFallbackAudioEngine();
+        return engine;
+      } catch (e) {
+        FallbackAudioEnginePromise = null;
+        throw e;
+      }
+    })();
+  }
+  return await FallbackAudioEnginePromise;
+}
+
 class FlowGraphCoordinator {
   static get OnFlowGraphAddedObservable() {
     return this._OnFlowGraphAddedObservable;
@@ -69311,6 +71239,9 @@ class FlowGraphCoordinator {
     this.dispatchEventsSynchronously = true;
     this._flowGraphs = [];
     this._customEventsMap = new Map;
+    this._soundAssets = new Map;
+    this._usesFallbackAudioEngine = false;
+    this.onSoundAssetChangedObservable = new Observable;
     this._eventExecutionCounter = new Map;
     this._executeOnNextFrame = [];
     this._eventUniqueId = 0;
@@ -69393,7 +71324,70 @@ class FlowGraphCoordinator {
       FlowGraphCoordinator._OnFlowGraphRemovedObservable.notifyObservers(graph);
     }
     this._flowGraphs.length = 0;
+    for (const entry of this._soundAssets.values()) {
+      entry.sound?.dispose();
+    }
+    this._soundAssets.clear();
+    this.onSoundAssetChangedObservable.clear();
+    if (this._usesFallbackAudioEngine) {
+      this._usesFallbackAudioEngine = false;
+      FallbackAudioEngineUsers--;
+      DisposeUnusedFallbackAudioEngine();
+    }
     this._detachFromScene(this.config.scene);
+  }
+  get soundAssets() {
+    return Array.from(this._soundAssets.values(), (entry) => ({ ...entry.asset }));
+  }
+  getSoundAsset(name) {
+    return this._soundAssets.get(name)?.sound ?? null;
+  }
+  async addSoundAssetAsync(asset, audioEngine) {
+    const entry = { asset: { name: asset.name, url: asset.url }, sound: null };
+    const { name, url } = entry.asset;
+    this.removeSoundAsset(name);
+    this._soundAssets.set(name, entry);
+    await Promise.resolve().then(() => init_audioEngineV2());
+    this._throwIfSoundAssetChanged(entry);
+    let engine;
+    if (audioEngine && audioEngine !== FallbackAudioEngine) {
+      engine = audioEngine;
+    } else {
+      const isFallbackPending = !!FallbackAudioEnginePromise && !FallbackAudioEngine;
+      const lastEngine = audioEngine ?? (isFallbackPending ? null : LastCreatedAudioEngine());
+      if (lastEngine && lastEngine !== FallbackAudioEngine) {
+        engine = lastEngine;
+      } else {
+        if (!this._usesFallbackAudioEngine) {
+          this._usesFallbackAudioEngine = true;
+          FallbackAudioEngineUsers++;
+        }
+        engine = await GetFallbackAudioEngineAsync();
+        this._throwIfSoundAssetChanged(entry);
+      }
+    }
+    const sound = await CreateSoundAsync(name, url, {}, engine);
+    if (this._soundAssets.get(name) !== entry) {
+      sound.dispose();
+      this._throwIfSoundAssetChanged(entry);
+    }
+    entry.sound = sound;
+    this.onSoundAssetChangedObservable.notifyObservers(name);
+    return sound;
+  }
+  _throwIfSoundAssetChanged(entry) {
+    if (this._soundAssets.get(entry.asset.name) !== entry) {
+      throw new Error(`Sound asset "${entry.asset.name}" was removed or replaced before it finished loading.`);
+    }
+  }
+  removeSoundAsset(name) {
+    const entry = this._soundAssets.get(name);
+    if (!entry) {
+      return;
+    }
+    entry.sound?.dispose();
+    this._soundAssets.delete(name);
+    this.onSoundAssetChangedObservable.notifyObservers(name);
   }
   serialize(serializationObject, valueSerializeFunction) {
     serializationObject._flowGraphs = [];
@@ -69403,6 +71397,12 @@ class FlowGraphCoordinator {
       serializationObject._flowGraphs.push(serializedGraph);
     }
     serializationObject.dispatchEventsSynchronously = this.dispatchEventsSynchronously;
+    if (this._soundAssets.size > 0) {
+      serializationObject.soundAssets = this.soundAssets;
+    } else {
+      delete serializationObject.soundAssets;
+    }
+    delete serializationObject.referenceProvenance;
   }
   get flowGraphs() {
     return this._flowGraphs;
@@ -69467,6 +71467,7 @@ class FlowGraphCoordinator {
     return encode ? encode(key) : GetDefaultEventReference(key);
   }
 }
+var FallbackAudioEnginePromise = null, FallbackAudioEngine = null, FallbackAudioEngineUsers = 0;
 var init_flowGraphCoordinator = __esm(() => {
   init_observable();
   init_flowGraph();
@@ -69477,6 +71478,28 @@ var init_flowGraphCoordinator = __esm(() => {
   FlowGraphCoordinator._OnFlowGraphAddedObservable = new Observable;
   FlowGraphCoordinator._OnFlowGraphRemovedObservable = new Observable;
 });
+
+// ../../node_modules/@babylonjs/core/FlowGraph/flowGraphSoundAssets.js
+function GetFlowGraphSoundAssetName(reference) {
+  if (!reference) {
+    return null;
+  }
+  if (typeof reference === "string") {
+    return reference;
+  }
+  if (typeof reference.play === "function") {
+    return null;
+  }
+  const name = reference.name;
+  return typeof name === "string" ? name : null;
+}
+function ResolveFlowGraphSound(context, reference) {
+  if (reference && typeof reference.play === "function") {
+    return reference;
+  }
+  const name = GetFlowGraphSoundAssetName(reference);
+  return name !== null ? context.configuration.coordinator.getSoundAsset(name) : null;
+}
 
 // ../../node_modules/@babylonjs/core/FlowGraph/flowGraphPathConverterComponent.js
 class FlowGraphPathConverterComponent {
@@ -71514,7 +73537,7 @@ var init_flowGraphPlaySoundBlock_pure = __esm(() => {
       this.loop = this.registerDataInput("loop", RichTypeBoolean, false);
     }
     _execute(context, _callingSignal) {
-      const soundValue = this.sound.getValue(context);
+      const soundValue = ResolveFlowGraphSound(context, this.sound.getValue(context));
       if (!soundValue) {
         this._reportError(context, "No sound provided");
         this.out._activateSignal(context);
@@ -71551,7 +73574,7 @@ var init_flowGraphStopSoundBlock_pure = __esm(() => {
       this.sound = this.registerDataInput("sound", RichTypeAny);
     }
     _execute(context, _callingSignal) {
-      const soundValue = this.sound.getValue(context);
+      const soundValue = ResolveFlowGraphSound(context, this.sound.getValue(context));
       if (!soundValue) {
         this._reportError(context, "No sound provided");
         this.out._activateSignal(context);
@@ -71585,7 +73608,7 @@ var init_flowGraphPauseSoundBlock_pure = __esm(() => {
       this.sound = this.registerDataInput("sound", RichTypeAny);
     }
     _execute(context, _callingSignal) {
-      const soundValue = this.sound.getValue(context);
+      const soundValue = ResolveFlowGraphSound(context, this.sound.getValue(context));
       if (!soundValue) {
         this._reportError(context, "No sound provided");
         this.out._activateSignal(context);
@@ -71624,7 +73647,7 @@ var init_flowGraphSetSoundVolumeBlock_pure = __esm(() => {
       this.volume = this.registerDataInput("volume", RichTypeNumber, 1);
     }
     _execute(context, _callingSignal) {
-      const soundValue = this.sound.getValue(context);
+      const soundValue = ResolveFlowGraphSound(context, this.sound.getValue(context));
       if (!soundValue) {
         this._reportError(context, "No sound provided");
         this.out._activateSignal(context);
@@ -74540,7 +76563,7 @@ var init_flowGraphGetSoundVolumeBlock_pure = __esm(() => {
       this.sound = this.registerDataInput("sound", RichTypeAny);
     }
     _doOperation(context) {
-      const soundValue = this.sound.getValue(context);
+      const soundValue = ResolveFlowGraphSound(context, this.sound.getValue(context));
       if (!soundValue) {
         return;
       }
@@ -74571,7 +76594,7 @@ var init_flowGraphIsSoundPlayingBlock_pure = __esm(() => {
       this.sound = this.registerDataInput("sound", RichTypeAny);
     }
     _doOperation(context) {
-      const soundValue = this.sound.getValue(context);
+      const soundValue = ResolveFlowGraphSound(context, this.sound.getValue(context));
       if (!soundValue) {
         return;
       }
@@ -75022,15 +77045,121 @@ var init_flowGraphPointerOverEventBlock_pure = __esm(() => {
   };
 });
 
-// ../../node_modules/@babylonjs/core/FlowGraph/Blocks/Event/flowGraphPhysicsCollisionEventBlock.pure.js
-function RegisterFlowGraphPhysicsCollisionEventBlock() {
+// ../../node_modules/@babylonjs/core/FlowGraph/Blocks/Event/flowGraphMeshIntersectionEventBlock.pure.js
+function IsCheckableMesh(value) {
+  return !!value && typeof value.intersectsMesh === "function" && !value.isDisposed() && value.isEnabled();
+}
+function RegisterFlowGraphMeshIntersectionEventBlock() {
   if (_Registered213) {
     return;
   }
   _Registered213 = true;
+  RegisterClass("FlowGraphMeshIntersectionEventBlock", FlowGraphMeshIntersectionEventBlock);
+}
+var EventKey3 = "meshIntersection", FlowGraphMeshIntersectionEventBlock, _Registered213 = false;
+var init_flowGraphMeshIntersectionEventBlock_pure = __esm(() => {
+  init_flowGraphEventBlock();
+  init_flowGraphRichTypes_pure();
+  init_typeStore();
+  FlowGraphMeshIntersectionEventBlock = class FlowGraphMeshIntersectionEventBlock extends FlowGraphEventBlock {
+    get eventKey() {
+      return EventKey3;
+    }
+    constructor(config) {
+      super(config);
+      this.type = "SceneBeforeRender";
+      this.sourceMesh = this.registerDataInput("sourceMesh", RichTypeAny);
+      this.targetMeshes = this.registerDataInput("targetMeshes", RichTypeAny);
+      this.usePreciseIntersection = this.registerDataInput("usePreciseIntersection", RichTypeBoolean, false);
+      this.otherMesh = this.registerDataOutput("otherMesh", RichTypeAny);
+      this.isIntersecting = this.registerDataOutput("isIntersecting", RichTypeBoolean, false);
+      this.onEnter = this._registerSignalOutput("onEnter");
+      this.onExit = this._registerSignalOutput("onExit");
+    }
+    _preparePendingTasks(_context) {}
+    _executeEvent(context, _payload) {
+      let state = context._getExecutionVariable(this, "_intersectionState", null);
+      if (!state) {
+        state = { intersecting: [], intersectingSet: new Set, scratch: [], scratchSet: new Set, visited: new Set };
+        context._setExecutionVariable(this, "_intersectionState", state);
+      }
+      const previous = state.intersecting;
+      const previousSet = state.intersectingSet;
+      const current = state.scratch;
+      const currentSet = state.scratchSet;
+      current.length = 0;
+      currentSet.clear();
+      state.visited.clear();
+      context._increaseExecutionId();
+      const source = this.sourceMesh.getValue(context);
+      if (IsCheckableMesh(source)) {
+        const targets = this.targetMeshes.getValue(context);
+        const precise = !!this.usePreciseIntersection.getValue(context);
+        source.computeWorldMatrix(true);
+        if (Array.isArray(targets)) {
+          for (let i = 0;i < targets.length; i++) {
+            this._checkTarget(source, targets[i], precise, state);
+          }
+        } else {
+          this._checkTarget(source, targets, precise, state);
+        }
+      }
+      state.intersecting = current;
+      state.intersectingSet = currentSet;
+      state.scratch = previous;
+      state.scratchSet = previousSet;
+      for (let i = 0;i < previous.length; i++) {
+        if (!currentSet.has(previous[i])) {
+          this._fireTransition(context, previous[i], false);
+        }
+      }
+      for (let i = 0;i < current.length; i++) {
+        if (!previousSet.has(current[i])) {
+          this._fireTransition(context, current[i], true);
+        }
+      }
+      return true;
+    }
+    _checkTarget(source, target, precise, state) {
+      if (target === source || state.visited.has(target)) {
+        return;
+      }
+      state.visited.add(target);
+      if (!IsCheckableMesh(target)) {
+        return;
+      }
+      target.computeWorldMatrix(true);
+      if (source.intersectsMesh(target, precise)) {
+        state.scratch.push(target);
+        state.scratchSet.add(target);
+      }
+    }
+    _fireTransition(context, other, entered) {
+      this.otherMesh.setValue(other, context);
+      this.isIntersecting.setValue(entered, context);
+      context._notifyExecuteNode(this);
+      (entered ? this.onEnter : this.onExit)._activateSignal(context);
+      this.done._activateSignal(context);
+      this.out._activateSignal(context);
+    }
+    _cancelPendingTasks(context) {
+      context._setExecutionVariable(this, "_intersectionState", null);
+    }
+    getClassName() {
+      return "FlowGraphMeshIntersectionEventBlock";
+    }
+  };
+});
+
+// ../../node_modules/@babylonjs/core/FlowGraph/Blocks/Event/flowGraphPhysicsCollisionEventBlock.pure.js
+function RegisterFlowGraphPhysicsCollisionEventBlock() {
+  if (_Registered214) {
+    return;
+  }
+  _Registered214 = true;
   RegisterClass("FlowGraphPhysicsCollisionEventBlock", FlowGraphPhysicsCollisionEventBlock);
 }
-var FlowGraphPhysicsCollisionEventBlock, _Registered213 = false;
+var FlowGraphPhysicsCollisionEventBlock, _Registered214 = false;
 var init_flowGraphPhysicsCollisionEventBlock_pure = __esm(() => {
   init_flowGraphEventBlock();
   init_flowGraphRichTypes_pure();
@@ -75097,13 +77226,13 @@ var init_flowGraphPhysicsCollisionEventBlock_pure = __esm(() => {
 
 // ../../node_modules/@babylonjs/core/FlowGraph/Blocks/Event/flowGraphSoundEndedEventBlock.pure.js
 function RegisterFlowGraphSoundEndedEventBlock() {
-  if (_Registered214) {
+  if (_Registered215) {
     return;
   }
-  _Registered214 = true;
+  _Registered215 = true;
   RegisterClass("FlowGraphSoundEndedEventBlock", FlowGraphSoundEndedEventBlock);
 }
-var FlowGraphSoundEndedEventBlock, _Registered214 = false;
+var FlowGraphSoundEndedEventBlock, _Registered215 = false;
 var init_flowGraphSoundEndedEventBlock_pure = __esm(() => {
   init_flowGraphEventBlock();
   init_flowGraphRichTypes_pure();
@@ -75114,9 +77243,28 @@ var init_flowGraphSoundEndedEventBlock_pure = __esm(() => {
       this.sound = this.registerDataInput("sound", RichTypeAny);
     }
     _preparePendingTasks(context) {
-      const soundValue = this.sound.getValue(context);
+      const reference = this.sound.getValue(context);
+      const assetName = GetFlowGraphSoundAssetName(reference);
+      if (assetName !== null) {
+        const coordinator = context.configuration.coordinator;
+        const assetObserver = coordinator.onSoundAssetChangedObservable.add((name) => {
+          if (name === assetName) {
+            this._subscribeToSound(context, coordinator.getSoundAsset(name));
+          }
+        });
+        context._setExecutionVariable(this, "_soundAssetObserver", assetObserver);
+        context._setExecutionVariable(this, "_soundAssetCoordinator", coordinator);
+      }
+      const soundValue = ResolveFlowGraphSound(context, reference);
       if (!soundValue) {
         this._reportError(context, "No sound provided for sound-ended event");
+        return;
+      }
+      this._subscribeToSound(context, soundValue);
+    }
+    _subscribeToSound(context, soundValue) {
+      this._unsubscribeFromSound(context);
+      if (!soundValue) {
         return;
       }
       const observer = soundValue.onEndedObservable.add(() => {
@@ -75125,10 +77273,7 @@ var init_flowGraphSoundEndedEventBlock_pure = __esm(() => {
       context._setExecutionVariable(this, "_soundEndedObserver", observer);
       context._setExecutionVariable(this, "_subscribedSound", soundValue);
     }
-    _executeEvent(_context, _payload) {
-      return true;
-    }
-    _cancelPendingTasks(context) {
+    _unsubscribeFromSound(context) {
       const observer = context._getExecutionVariable(this, "_soundEndedObserver", null);
       const subscribedSound = context._getExecutionVariable(this, "_subscribedSound", null);
       if (observer && subscribedSound) {
@@ -75136,6 +77281,19 @@ var init_flowGraphSoundEndedEventBlock_pure = __esm(() => {
       }
       context._setExecutionVariable(this, "_soundEndedObserver", null);
       context._setExecutionVariable(this, "_subscribedSound", null);
+    }
+    _executeEvent(_context, _payload) {
+      return true;
+    }
+    _cancelPendingTasks(context) {
+      this._unsubscribeFromSound(context);
+      const assetObserver = context._getExecutionVariable(this, "_soundAssetObserver", null);
+      const coordinator = context._getExecutionVariable(this, "_soundAssetCoordinator", null);
+      if (assetObserver && coordinator) {
+        coordinator.onSoundAssetChangedObservable.remove(assetObserver);
+      }
+      context._setExecutionVariable(this, "_soundAssetObserver", null);
+      context._setExecutionVariable(this, "_soundAssetCoordinator", null);
     }
     getClassName() {
       return "FlowGraphSoundEndedEventBlock";
@@ -75184,13 +77342,13 @@ var init_flowGraphKeyboardEventBlock = __esm(() => {
 
 // ../../node_modules/@babylonjs/core/FlowGraph/Blocks/Event/flowGraphKeyDownEventBlock.pure.js
 function RegisterFlowGraphKeyDownEventBlock() {
-  if (_Registered215) {
+  if (_Registered216) {
     return;
   }
-  _Registered215 = true;
+  _Registered216 = true;
   RegisterClass("FlowGraphKeyDownEventBlock", FlowGraphKeyDownEventBlock);
 }
-var FlowGraphKeyDownEventBlock, _Registered215 = false;
+var FlowGraphKeyDownEventBlock, _Registered216 = false;
 var init_flowGraphKeyDownEventBlock_pure = __esm(() => {
   init_typeStore();
   init_flowGraphRichTypes_pure();
@@ -75217,13 +77375,13 @@ var init_flowGraphKeyDownEventBlock_pure = __esm(() => {
 
 // ../../node_modules/@babylonjs/core/FlowGraph/Blocks/Event/flowGraphKeyUpEventBlock.pure.js
 function RegisterFlowGraphKeyUpEventBlock() {
-  if (_Registered216) {
+  if (_Registered217) {
     return;
   }
-  _Registered216 = true;
+  _Registered217 = true;
   RegisterClass("FlowGraphKeyUpEventBlock", FlowGraphKeyUpEventBlock);
 }
-var FlowGraphKeyUpEventBlock, _Registered216 = false;
+var FlowGraphKeyUpEventBlock, _Registered217 = false;
 var init_flowGraphKeyUpEventBlock_pure = __esm(() => {
   init_typeStore();
   init_flowGraphKeyboardEventBlock();
@@ -75259,15 +77417,15 @@ if (uniforms.conversion==1.) {color=toLinearSpaceVec4(color);} else if (uniforms
 fragmentOutputs.color=color;
 #endif
 }
-`, includes25;
+`, includes31;
 var init_copyTextureToTexture_fragment = __esm(() => {
   init_shaderStore();
   init_helperFunctions2();
   if (!ShaderStore.ShadersStoreWGSL[name188]) {
     ShaderStore.ShadersStoreWGSL[name188] = shader188;
   }
-  includes25 = [helperFunctionsWGSL];
-  for (const inc of includes25) {
+  includes31 = [helperFunctionsWGSL];
+  for (const inc of includes31) {
     if (!ShaderStore.IncludesShadersStoreWGSL[inc.name]) {
       ShaderStore.IncludesShadersStoreWGSL[inc.name] = inc.shader;
     }
@@ -75291,15 +77449,15 @@ if (conversion==1.) {color=toLinearSpace(color);} else if (conversion==2.) {colo
 gl_FragColor=color;
 #endif
 }
-`, includes26;
+`, includes32;
 var init_copyTextureToTexture_fragment2 = __esm(() => {
   init_shaderStore();
   init_helperFunctions();
   if (!ShaderStore.ShadersStore[name189]) {
     ShaderStore.ShadersStore[name189] = shader189;
   }
-  includes26 = [helperFunctions];
-  for (const inc of includes26) {
+  includes32 = [helperFunctions];
+  for (const inc of includes32) {
     if (!ShaderStore.IncludesShadersStore[inc.name]) {
       ShaderStore.IncludesShadersStore[inc.name] = inc.shader;
     }
@@ -75467,7 +77625,7 @@ vertexOutputs.vUVEmissive= (uniforms.emissiveMatrix* vec4f(uv2Updated,1.0,0.0)).
 vertexOutputs.vColor=vertexInputs.color;
 #endif
 #include<clipPlaneVertex>
-}`, includes27, glowMapGenerationVertexShaderWGSL;
+}`, includes33, glowMapGenerationVertexShaderWGSL;
 var init_glowMapGeneration_vertex = __esm(() => {
   init_shaderStore();
   init_bonesDeclaration();
@@ -75485,8 +77643,8 @@ var init_glowMapGeneration_vertex = __esm(() => {
   if (!ShaderStore.ShadersStoreWGSL[name196]) {
     ShaderStore.ShadersStoreWGSL[name196] = shader196;
   }
-  includes27 = [bonesDeclarationWGSL, bakedVertexAnimationDeclarationWGSL, morphTargetsVertexGlobalDeclarationWGSL, morphTargetsVertexDeclarationWGSL, clipPlaneVertexDeclarationWGSL, instancesDeclarationWGSL, morphTargetsVertexGlobalWGSL, morphTargetsVertexWGSL, instancesVertexWGSL, bonesVertexWGSL, bakedVertexAnimationWGSL, clipPlaneVertexWGSL];
-  for (const inc of includes27) {
+  includes33 = [bonesDeclarationWGSL, bakedVertexAnimationDeclarationWGSL, morphTargetsVertexGlobalDeclarationWGSL, morphTargetsVertexDeclarationWGSL, clipPlaneVertexDeclarationWGSL, instancesDeclarationWGSL, morphTargetsVertexGlobalWGSL, morphTargetsVertexWGSL, instancesVertexWGSL, bonesVertexWGSL, bakedVertexAnimationWGSL, clipPlaneVertexWGSL];
+  for (const inc of includes33) {
     if (!ShaderStore.IncludesShadersStoreWGSL[inc.name]) {
       ShaderStore.IncludesShadersStoreWGSL[inc.name] = inc.shader;
     }
@@ -75561,7 +77719,7 @@ fragmentOutputs.color=finalColor*uniforms.glowIntensity;
 fragmentOutputs.color=vec4f(fragmentOutputs.color.rgb,uniforms.glowColor.a);
 #endif
 }
-`, includes28, glowMapGenerationPixelShaderWGSL;
+`, includes34, glowMapGenerationPixelShaderWGSL;
 var init_glowMapGeneration_fragment = __esm(() => {
   init_shaderStore();
   init_helperFunctions2();
@@ -75570,8 +77728,8 @@ var init_glowMapGeneration_fragment = __esm(() => {
   if (!ShaderStore.ShadersStoreWGSL[name197]) {
     ShaderStore.ShadersStoreWGSL[name197] = shader197;
   }
-  includes28 = [helperFunctionsWGSL, clipPlaneFragmentDeclarationWGSL, clipPlaneFragmentWGSL];
-  for (const inc of includes28) {
+  includes34 = [helperFunctionsWGSL, clipPlaneFragmentDeclarationWGSL, clipPlaneFragmentWGSL];
+  for (const inc of includes34) {
     if (!ShaderStore.IncludesShadersStoreWGSL[inc.name]) {
       ShaderStore.IncludesShadersStoreWGSL[inc.name] = inc.shader;
     }
@@ -75658,7 +77816,7 @@ vUVEmissive=vec2(emissiveMatrix*vec4(uv2Updated,1.0,0.0));
 vColor=color;
 #endif
 #include<clipPlaneVertex>
-}`, includes29, glowMapGenerationVertexShader;
+}`, includes35, glowMapGenerationVertexShader;
 var init_glowMapGeneration_vertex2 = __esm(() => {
   init_shaderStore();
   init_bonesDeclaration2();
@@ -75676,8 +77834,8 @@ var init_glowMapGeneration_vertex2 = __esm(() => {
   if (!ShaderStore.ShadersStore[name198]) {
     ShaderStore.ShadersStore[name198] = shader198;
   }
-  includes29 = [bonesDeclaration, bakedVertexAnimationDeclaration, morphTargetsVertexGlobalDeclaration, morphTargetsVertexDeclaration, clipPlaneVertexDeclaration, instancesDeclaration, morphTargetsVertexGlobal, morphTargetsVertex, instancesVertex, bonesVertex, bakedVertexAnimation, clipPlaneVertex];
-  for (const inc of includes29) {
+  includes35 = [bonesDeclaration, bakedVertexAnimationDeclaration, morphTargetsVertexGlobalDeclaration, morphTargetsVertexDeclaration, clipPlaneVertexDeclaration, instancesDeclaration, morphTargetsVertexGlobal, morphTargetsVertex, instancesVertex, bonesVertex, bakedVertexAnimation, clipPlaneVertex];
+  for (const inc of includes35) {
     if (!ShaderStore.IncludesShadersStore[inc.name]) {
       ShaderStore.IncludesShadersStore[inc.name] = inc.shader;
     }
@@ -75752,7 +77910,7 @@ gl_FragColor=finalColor*glowIntensity;
 #ifdef HIGHLIGHT
 gl_FragColor.a=glowColor.a;
 #endif
-}`, includes30, glowMapGenerationPixelShader;
+}`, includes36, glowMapGenerationPixelShader;
 var init_glowMapGeneration_fragment2 = __esm(() => {
   init_shaderStore();
   init_helperFunctions();
@@ -75761,8 +77919,8 @@ var init_glowMapGeneration_fragment2 = __esm(() => {
   if (!ShaderStore.ShadersStore[name199]) {
     ShaderStore.ShadersStore[name199] = shader199;
   }
-  includes30 = [helperFunctions, clipPlaneFragmentDeclaration, clipPlaneFragment];
-  for (const inc of includes30) {
+  includes36 = [helperFunctions, clipPlaneFragmentDeclaration, clipPlaneFragment];
+  for (const inc of includes36) {
     if (!ShaderStore.IncludesShadersStore[inc.name]) {
       ShaderStore.IncludesShadersStore[inc.name] = inc.shader;
     }
@@ -75861,7 +78019,7 @@ fragmentOutputs.color=blend;
 #ifdef DOF
 fragmentOutputs.color/=sumOfWeights;
 #endif
-}`, includes31, kernelBlurPixelShaderWGSL;
+}`, includes37, kernelBlurPixelShaderWGSL;
 var init_kernelBlur_fragment = __esm(() => {
   init_shaderStore();
   init_kernelBlurVaryingDeclaration();
@@ -75871,8 +78029,8 @@ var init_kernelBlur_fragment = __esm(() => {
   if (!ShaderStore.ShadersStoreWGSL[name203]) {
     ShaderStore.ShadersStoreWGSL[name203] = shader203;
   }
-  includes31 = [kernelBlurVaryingDeclarationWGSL, packingFunctionsWGSL, kernelBlurFragmentWGSL, kernelBlurFragment2WGSL];
-  for (const inc of includes31) {
+  includes37 = [kernelBlurVaryingDeclarationWGSL, packingFunctionsWGSL, kernelBlurFragmentWGSL, kernelBlurFragment2WGSL];
+  for (const inc of includes37) {
     if (!ShaderStore.IncludesShadersStoreWGSL[inc.name]) {
       ShaderStore.IncludesShadersStoreWGSL[inc.name] = inc.shader;
     }
@@ -75905,7 +78063,7 @@ vertexOutputs.sampleCenter=(vertexInputs.position*madd+madd);
 #include<kernelBlurVertex>[0..varyingCount]
 vertexOutputs.position= vec4f(vertexInputs.position,0.0,1.0);
 #define CUSTOM_VERTEX_MAIN_END
-}`, includes32, kernelBlurVertexShaderWGSL;
+}`, includes38, kernelBlurVertexShaderWGSL;
 var init_kernelBlur_vertex = __esm(() => {
   init_shaderStore();
   init_kernelBlurVaryingDeclaration();
@@ -75913,8 +78071,8 @@ var init_kernelBlur_vertex = __esm(() => {
   if (!ShaderStore.ShadersStoreWGSL[name205]) {
     ShaderStore.ShadersStoreWGSL[name205] = shader205;
   }
-  includes32 = [kernelBlurVaryingDeclarationWGSL, kernelBlurVertexWGSL];
-  for (const inc of includes32) {
+  includes38 = [kernelBlurVaryingDeclarationWGSL, kernelBlurVertexWGSL];
+  for (const inc of includes38) {
     if (!ShaderStore.IncludesShadersStoreWGSL[inc.name]) {
       ShaderStore.IncludesShadersStoreWGSL[inc.name] = inc.shader;
     }
@@ -76013,7 +78171,7 @@ gl_FragColor=blend;
 #ifdef DOF
 gl_FragColor/=sumOfWeights;
 #endif
-}`, includes33, kernelBlurPixelShader;
+}`, includes39, kernelBlurPixelShader;
 var init_kernelBlur_fragment2 = __esm(() => {
   init_shaderStore();
   init_kernelBlurVaryingDeclaration2();
@@ -76023,8 +78181,8 @@ var init_kernelBlur_fragment2 = __esm(() => {
   if (!ShaderStore.ShadersStore[name209]) {
     ShaderStore.ShadersStore[name209] = shader209;
   }
-  includes33 = [kernelBlurVaryingDeclaration, packingFunctions, kernelBlurFragment, kernelBlurFragment2];
-  for (const inc of includes33) {
+  includes39 = [kernelBlurVaryingDeclaration, packingFunctions, kernelBlurFragment, kernelBlurFragment2];
+  for (const inc of includes39) {
     if (!ShaderStore.IncludesShadersStore[inc.name]) {
       ShaderStore.IncludesShadersStore[inc.name] = inc.shader;
     }
@@ -76057,7 +78215,7 @@ sampleCenter=(position*madd+madd);
 #include<kernelBlurVertex>[0..varyingCount]
 gl_Position=vec4(position,0.0,1.0);
 #define CUSTOM_VERTEX_MAIN_END
-}`, includes34, kernelBlurVertexShader;
+}`, includes40, kernelBlurVertexShader;
 var init_kernelBlur_vertex2 = __esm(() => {
   init_shaderStore();
   init_kernelBlurVaryingDeclaration2();
@@ -76065,8 +78223,8 @@ var init_kernelBlur_vertex2 = __esm(() => {
   if (!ShaderStore.ShadersStore[name211]) {
     ShaderStore.ShadersStore[name211] = shader211;
   }
-  includes34 = [kernelBlurVaryingDeclaration, kernelBlurVertex];
-  for (const inc of includes34) {
+  includes40 = [kernelBlurVaryingDeclaration, kernelBlurVertex];
+  for (const inc of includes40) {
     if (!ShaderStore.IncludesShadersStore[inc.name]) {
       ShaderStore.IncludesShadersStore[inc.name] = inc.shader;
     }
@@ -76267,7 +78425,7 @@ vertexOutputs.vSelectionId=vertexInputs.instanceSelectionId;
 #include<clipPlaneVertex>
 #define CUSTOM_VERTEX_MAIN_END
 }
-`, includes35, selectionVertexShaderWGSL;
+`, includes41, selectionVertexShaderWGSL;
 var init_selection_vertex = __esm(() => {
   init_shaderStore();
   init_bonesDeclaration();
@@ -76285,8 +78443,8 @@ var init_selection_vertex = __esm(() => {
   if (!ShaderStore.ShadersStoreWGSL[name216]) {
     ShaderStore.ShadersStoreWGSL[name216] = shader216;
   }
-  includes35 = [bonesDeclarationWGSL, bakedVertexAnimationDeclarationWGSL, morphTargetsVertexGlobalDeclarationWGSL, morphTargetsVertexDeclarationWGSL, clipPlaneVertexDeclarationWGSL, instancesDeclarationWGSL, morphTargetsVertexGlobalWGSL, morphTargetsVertexWGSL, instancesVertexWGSL, bonesVertexWGSL, bakedVertexAnimationWGSL, clipPlaneVertexWGSL];
-  for (const inc of includes35) {
+  includes41 = [bonesDeclarationWGSL, bakedVertexAnimationDeclarationWGSL, morphTargetsVertexGlobalDeclarationWGSL, morphTargetsVertexDeclarationWGSL, clipPlaneVertexDeclarationWGSL, instancesDeclarationWGSL, morphTargetsVertexGlobalWGSL, morphTargetsVertexWGSL, instancesVertexWGSL, bonesVertexWGSL, bakedVertexAnimationWGSL, clipPlaneVertexWGSL];
+  for (const inc of includes41) {
     if (!ShaderStore.IncludesShadersStoreWGSL[inc.name]) {
       ShaderStore.IncludesShadersStoreWGSL[inc.name] = inc.shader;
     }
@@ -76333,7 +78491,7 @@ fragmentOutputs.color=vec4(id,fragmentInputs.vDepthMetric,0.0,1.0);
 #endif
 #define CUSTOM_FRAGMENT_MAIN_END
 }
-`, includes36, selectionPixelShaderWGSL;
+`, includes42, selectionPixelShaderWGSL;
 var init_selection_fragment = __esm(() => {
   init_shaderStore();
   init_clipPlaneFragmentDeclaration();
@@ -76341,8 +78499,8 @@ var init_selection_fragment = __esm(() => {
   if (!ShaderStore.ShadersStoreWGSL[name217]) {
     ShaderStore.ShadersStoreWGSL[name217] = shader217;
   }
-  includes36 = [clipPlaneFragmentDeclarationWGSL, clipPlaneFragmentWGSL];
-  for (const inc of includes36) {
+  includes42 = [clipPlaneFragmentDeclarationWGSL, clipPlaneFragmentWGSL];
+  for (const inc of includes42) {
     if (!ShaderStore.IncludesShadersStoreWGSL[inc.name]) {
       ShaderStore.IncludesShadersStoreWGSL[inc.name] = inc.shader;
     }
@@ -76500,7 +78658,7 @@ vSelectionId=instanceSelectionId;
 #include<clipPlaneVertex>
 #define CUSTOM_VERTEX_MAIN_END
 }
-`, includes37, selectionVertexShader;
+`, includes43, selectionVertexShader;
 var init_selection_vertex2 = __esm(() => {
   init_shaderStore();
   init_bonesDeclaration2();
@@ -76518,8 +78676,8 @@ var init_selection_vertex2 = __esm(() => {
   if (!ShaderStore.ShadersStore[name219]) {
     ShaderStore.ShadersStore[name219] = shader219;
   }
-  includes37 = [bonesDeclaration, bakedVertexAnimationDeclaration, morphTargetsVertexGlobalDeclaration, morphTargetsVertexDeclaration, clipPlaneVertexDeclaration, instancesDeclaration, morphTargetsVertexGlobal, morphTargetsVertex, instancesVertex, bonesVertex, bakedVertexAnimation, clipPlaneVertex];
-  for (const inc of includes37) {
+  includes43 = [bonesDeclaration, bakedVertexAnimationDeclaration, morphTargetsVertexGlobalDeclaration, morphTargetsVertexDeclaration, clipPlaneVertexDeclaration, instancesDeclaration, morphTargetsVertexGlobal, morphTargetsVertex, instancesVertex, bonesVertex, bakedVertexAnimation, clipPlaneVertex];
+  for (const inc of includes43) {
     if (!ShaderStore.IncludesShadersStore[inc.name]) {
       ShaderStore.IncludesShadersStore[inc.name] = inc.shader;
     }
@@ -76566,7 +78724,7 @@ gl_FragColor=vec4(id,vDepthMetric,0.0,1.0);
 #endif
 #define CUSTOM_FRAGMENT_MAIN_END
 }
-`, includes38, selectionPixelShader;
+`, includes44, selectionPixelShader;
 var init_selection_fragment2 = __esm(() => {
   init_shaderStore();
   init_clipPlaneFragmentDeclaration2();
@@ -76574,8 +78732,8 @@ var init_selection_fragment2 = __esm(() => {
   if (!ShaderStore.ShadersStore[name220]) {
     ShaderStore.ShadersStore[name220] = shader220;
   }
-  includes38 = [clipPlaneFragmentDeclaration, clipPlaneFragment];
-  for (const inc of includes38) {
+  includes44 = [clipPlaneFragmentDeclaration, clipPlaneFragment];
+  for (const inc of includes44) {
     if (!ShaderStore.IncludesShadersStore[inc.name]) {
       ShaderStore.IncludesShadersStore[inc.name] = inc.shader;
     }
@@ -76736,15 +78894,15 @@ var name226 = "extractHighlightsPixelShader", shader226 = `#include<helperFuncti
 varying vUV: vec2f;var textureSamplerSampler: sampler;var textureSampler: texture_2d<f32>;uniform threshold: f32;uniform exposure: f32;
 #define CUSTOM_FRAGMENT_DEFINITIONS
 @fragment
-fn main(input: FragmentInputs)->FragmentOutputs {fragmentOutputs.color=textureSample(textureSampler,textureSamplerSampler,input.vUV);var luma: f32=dot(LuminanceEncodeApprox,fragmentOutputs.color.rgb*uniforms.exposure);fragmentOutputs.color=vec4f(step(uniforms.threshold,luma)*fragmentOutputs.color.rgb,fragmentOutputs.color.a);}`, includes39, extractHighlightsPixelShaderWGSL;
+fn main(input: FragmentInputs)->FragmentOutputs {fragmentOutputs.color=textureSample(textureSampler,textureSamplerSampler,input.vUV);var luma: f32=dot(LuminanceEncodeApprox,fragmentOutputs.color.rgb*uniforms.exposure);fragmentOutputs.color=vec4f(step(uniforms.threshold,luma)*fragmentOutputs.color.rgb,fragmentOutputs.color.a);}`, includes45, extractHighlightsPixelShaderWGSL;
 var init_extractHighlights_fragment = __esm(() => {
   init_shaderStore();
   init_helperFunctions2();
   if (!ShaderStore.ShadersStoreWGSL[name226]) {
     ShaderStore.ShadersStoreWGSL[name226] = shader226;
   }
-  includes39 = [helperFunctionsWGSL];
-  for (const inc of includes39) {
+  includes45 = [helperFunctionsWGSL];
+  for (const inc of includes45) {
     if (!ShaderStore.IncludesShadersStoreWGSL[inc.name]) {
       ShaderStore.IncludesShadersStoreWGSL[inc.name] = inc.shader;
     }
@@ -76761,15 +78919,15 @@ var name227 = "extractHighlightsPixelShader", shader227 = `#include<helperFuncti
 varying vec2 vUV;uniform sampler2D textureSampler;uniform float threshold;uniform float exposure;
 #define CUSTOM_FRAGMENT_DEFINITIONS
 void main(void) 
-{gl_FragColor=texture2D(textureSampler,vUV);float luma=dot(LuminanceEncodeApprox,gl_FragColor.rgb*exposure);gl_FragColor.rgb=step(threshold,luma)*gl_FragColor.rgb;}`, includes40, extractHighlightsPixelShader;
+{gl_FragColor=texture2D(textureSampler,vUV);float luma=dot(LuminanceEncodeApprox,gl_FragColor.rgb*exposure);gl_FragColor.rgb=step(threshold,luma)*gl_FragColor.rgb;}`, includes46, extractHighlightsPixelShader;
 var init_extractHighlights_fragment2 = __esm(() => {
   init_shaderStore();
   init_helperFunctions();
   if (!ShaderStore.ShadersStore[name227]) {
     ShaderStore.ShadersStore[name227] = shader227;
   }
-  includes40 = [helperFunctions];
-  for (const inc of includes40) {
+  includes46 = [helperFunctions];
+  for (const inc of includes46) {
     if (!ShaderStore.IncludesShadersStore[inc.name]) {
       ShaderStore.IncludesShadersStore[inc.name] = inc.shader;
     }
@@ -77284,15 +79442,15 @@ var name244 = "grainPixelShader", shader244 = `#include<helperFunctions>
 varying vUV: vec2f;var textureSamplerSampler: sampler;var textureSampler: texture_2d<f32>;uniform intensity: f32;uniform animatedSeed: f32;
 #define CUSTOM_FRAGMENT_DEFINITIONS
 @fragment
-fn main(input: FragmentInputs)->FragmentOutputs {fragmentOutputs.color=textureSample(textureSampler,textureSamplerSampler,input.vUV);var seed: vec2f=input.vUV*uniforms.animatedSeed;var grain: f32=dither(seed,uniforms.intensity);var lum: f32=getLuminance(fragmentOutputs.color.rgb);var grainAmount: f32=(cos(-PI+(lum*PI*2.))+1.)/2.;fragmentOutputs.color=vec4f(fragmentOutputs.color.rgb+grain*grainAmount,fragmentOutputs.color.a);fragmentOutputs.color=vec4f(max(fragmentOutputs.color.rgb,vec3f(0.0)),fragmentOutputs.color.a);}`, includes41, grainPixelShaderWGSL;
+fn main(input: FragmentInputs)->FragmentOutputs {fragmentOutputs.color=textureSample(textureSampler,textureSamplerSampler,input.vUV);var seed: vec2f=input.vUV*uniforms.animatedSeed;var grain: f32=dither(seed,uniforms.intensity);var lum: f32=getLuminance(fragmentOutputs.color.rgb);var grainAmount: f32=(cos(-PI+(lum*PI*2.))+1.)/2.;fragmentOutputs.color=vec4f(fragmentOutputs.color.rgb+grain*grainAmount,fragmentOutputs.color.a);fragmentOutputs.color=vec4f(max(fragmentOutputs.color.rgb,vec3f(0.0)),fragmentOutputs.color.a);}`, includes47, grainPixelShaderWGSL;
 var init_grain_fragment = __esm(() => {
   init_shaderStore();
   init_helperFunctions2();
   if (!ShaderStore.ShadersStoreWGSL[name244]) {
     ShaderStore.ShadersStoreWGSL[name244] = shader244;
   }
-  includes41 = [helperFunctionsWGSL];
-  for (const inc of includes41) {
+  includes47 = [helperFunctionsWGSL];
+  for (const inc of includes47) {
     if (!ShaderStore.IncludesShadersStoreWGSL[inc.name]) {
       ShaderStore.IncludesShadersStoreWGSL[inc.name] = inc.shader;
     }
@@ -77310,15 +79468,15 @@ uniform sampler2D textureSampler;
 uniform float intensity;uniform float animatedSeed;varying vec2 vUV;
 #define CUSTOM_FRAGMENT_DEFINITIONS
 void main(void)
-{gl_FragColor=texture2D(textureSampler,vUV);vec2 seed=vUV*(animatedSeed);float grain=dither(seed,intensity);float lum=getLuminance(gl_FragColor.rgb);float grainAmount=(cos(-PI+(lum*PI*2.))+1.)/2.;gl_FragColor.rgb+=grain*grainAmount;gl_FragColor.rgb=max(gl_FragColor.rgb,0.0);}`, includes42, grainPixelShader;
+{gl_FragColor=texture2D(textureSampler,vUV);vec2 seed=vUV*(animatedSeed);float grain=dither(seed,intensity);float lum=getLuminance(gl_FragColor.rgb);float grainAmount=(cos(-PI+(lum*PI*2.))+1.)/2.;gl_FragColor.rgb+=grain*grainAmount;gl_FragColor.rgb=max(gl_FragColor.rgb,0.0);}`, includes48, grainPixelShader;
 var init_grain_fragment2 = __esm(() => {
   init_shaderStore();
   init_helperFunctions();
   if (!ShaderStore.ShadersStore[name245]) {
     ShaderStore.ShadersStore[name245] = shader245;
   }
-  includes42 = [helperFunctions];
-  for (const inc of includes42) {
+  includes48 = [helperFunctions];
+  for (const inc of includes48) {
     if (!ShaderStore.IncludesShadersStore[inc.name]) {
       ShaderStore.IncludesShadersStore[inc.name] = inc.shader;
     }
@@ -77348,7 +79506,7 @@ result=applyImageProcessing(result);
 result=applyImageProcessing(result);
 #endif
 #endif
-fragmentOutputs.color=result;}`, includes43, imageProcessingPixelShaderWGSL;
+fragmentOutputs.color=result;}`, includes49, imageProcessingPixelShaderWGSL;
 var init_imageProcessing_fragment = __esm(() => {
   init_shaderStore();
   init_imageProcessingDeclaration2();
@@ -77357,8 +79515,8 @@ var init_imageProcessing_fragment = __esm(() => {
   if (!ShaderStore.ShadersStoreWGSL[name246]) {
     ShaderStore.ShadersStoreWGSL[name246] = shader246;
   }
-  includes43 = [imageProcessingDeclarationWGSL, helperFunctionsWGSL, imageProcessingFunctionsWGSL];
-  for (const inc of includes43) {
+  includes49 = [imageProcessingDeclarationWGSL, helperFunctionsWGSL, imageProcessingFunctionsWGSL];
+  for (const inc of includes49) {
     if (!ShaderStore.IncludesShadersStoreWGSL[inc.name]) {
       ShaderStore.IncludesShadersStoreWGSL[inc.name] = inc.shader;
     }
@@ -77388,7 +79546,7 @@ result=applyImageProcessing(result);
 result=applyImageProcessing(result);
 #endif
 #endif
-gl_FragColor=result;}`, includes44, imageProcessingPixelShader;
+gl_FragColor=result;}`, includes50, imageProcessingPixelShader;
 var init_imageProcessing_fragment2 = __esm(() => {
   init_shaderStore();
   init_imageProcessingDeclaration();
@@ -77397,8 +79555,8 @@ var init_imageProcessing_fragment2 = __esm(() => {
   if (!ShaderStore.ShadersStore[name247]) {
     ShaderStore.ShadersStore[name247] = shader247;
   }
-  includes44 = [imageProcessingDeclaration, helperFunctions, imageProcessingFunctions];
-  for (const inc of includes44) {
+  includes50 = [imageProcessingDeclaration, helperFunctions, imageProcessingFunctions];
+  for (const inc of includes50) {
     if (!ShaderStore.IncludesShadersStore[inc.name]) {
       ShaderStore.IncludesShadersStore[inc.name] = inc.shader;
     }
@@ -78718,7 +80876,8 @@ uniform depthProjection: mat3x3f;uniform maxZ: f32;uniform minZAspect: f32;unifo
 uniform normalWorldToView: mat3x3f;
 #endif
 @fragment
-fn main(input: FragmentInputs)->FragmentOutputs {var random: vec3f=textureSampleLevel(randomSampler,randomSamplerSampler,input.vUV*uniforms.randTextureTiles,0.0).rgb;var depth: f32=textureSampleLevel(depthSampler,depthSamplerSampler,input.vUV,0.0).r;var depthSign: f32=sign(depth);depth=depth*depthSign;var normal: vec3f=normalize(textureSampleLevel(normalSampler,normalSamplerSampler,input.vUV,0.0).rgb);
+fn main(input: FragmentInputs)->FragmentOutputs {var random: vec3f=textureSampleLevel(randomSampler,randomSamplerSampler,input.vUV*uniforms.randTextureTiles,0.0).rgb;var depth: f32=textureSampleLevel(depthSampler,depthSamplerSampler,input.vUV,0.0).r;var depthSign: f32=sign(depth);depth=depth*depthSign;if (depth==0.0) {fragmentOutputs.color=vec4f(1.0);return fragmentOutputs;}
+var normal: vec3f=normalize(textureSampleLevel(normalSampler,normalSamplerSampler,input.vUV,0.0).rgb);
 #ifdef NORMAL_WORLDSPACE
 normal=normalize(uniforms.normalWorldToView*normal);
 #endif
@@ -78807,7 +80966,8 @@ uniform mat3 depthProjection;uniform float maxZ;uniform float minZAspect;uniform
 uniform mat3 normalWorldToView;
 #endif
 void main()
-{vec3 random=textureLod(randomSampler,vUV*randTextureTiles,0.0).rgb;float depth=textureLod(depthSampler,vUV,0.0).r;float depthSign=sign(depth);depth=depth*depthSign;vec3 normal=normalize(textureLod(normalSampler,vUV,0.0).rgb);
+{vec3 random=textureLod(randomSampler,vUV*randTextureTiles,0.0).rgb;float depth=textureLod(depthSampler,vUV,0.0).r;float depthSign=sign(depth);depth=depth*depthSign;if (depth==0.0) {gl_FragColor=vec4(1.0);return;}
+vec3 normal=normalize(textureLod(normalSampler,vUV,0.0).rgb);
 #ifdef NORMAL_WORLDSPACE
 normal=normalize(normalWorldToView*normal);
 #endif
@@ -79417,7 +81577,7 @@ fragmentOutputs.color= vec4f(finalColor,colorFull.a);
 fragmentOutputs.color=textureSampleLevel(textureSampler,textureSamplerSampler,input.vUV,0.0);
 #endif
 }
-`, includes45, screenSpaceReflection2PixelShaderWGSL;
+`, includes51, screenSpaceReflection2PixelShaderWGSL;
 var init_screenSpaceReflection2_fragment = __esm(() => {
   init_shaderStore();
   init_helperFunctions2();
@@ -79426,8 +81586,8 @@ var init_screenSpaceReflection2_fragment = __esm(() => {
   if (!ShaderStore.ShadersStoreWGSL[name262]) {
     ShaderStore.ShadersStoreWGSL[name262] = shader262;
   }
-  includes45 = [helperFunctionsWGSL, pbrBRDFFunctionsWGSL, screenSpaceRayTraceWGSL];
-  for (const inc of includes45) {
+  includes51 = [helperFunctionsWGSL, pbrBRDFFunctionsWGSL, screenSpaceRayTraceWGSL];
+  for (const inc of includes51) {
     if (!ShaderStore.IncludesShadersStoreWGSL[inc.name]) {
       ShaderStore.IncludesShadersStoreWGSL[inc.name] = inc.shader;
     }
@@ -79952,7 +82112,7 @@ gl_FragColor=vec4(finalColor,colorFull.a);
 gl_FragColor=TEXTUREFUNC(textureSampler,vUV,0.0);
 #endif
 }
-`, includes46, screenSpaceReflection2PixelShader;
+`, includes52, screenSpaceReflection2PixelShader;
 var init_screenSpaceReflection2_fragment2 = __esm(() => {
   init_shaderStore();
   init_helperFunctions();
@@ -79961,8 +82121,8 @@ var init_screenSpaceReflection2_fragment2 = __esm(() => {
   if (!ShaderStore.ShadersStore[name265]) {
     ShaderStore.ShadersStore[name265] = shader265;
   }
-  includes46 = [helperFunctions, pbrBRDFFunctions, screenSpaceRayTrace];
-  for (const inc of includes46) {
+  includes52 = [helperFunctions, pbrBRDFFunctions, screenSpaceRayTrace];
+  for (const inc of includes52) {
     if (!ShaderStore.IncludesShadersStore[inc.name]) {
       ShaderStore.IncludesShadersStore[inc.name] = inc.shader;
     }
@@ -80070,7 +82230,7 @@ finalColor=toGammaSpaceVec3(finalColor);
 fragmentOutputs.color= vec4f(finalColor,color.a);
 #endif
 }
-`, includes47, screenSpaceReflection2BlurCombinerPixelShaderWGSL;
+`, includes53, screenSpaceReflection2BlurCombinerPixelShaderWGSL;
 var init_screenSpaceReflection2BlurCombiner_fragment = __esm(() => {
   init_shaderStore();
   init_helperFunctions2();
@@ -80079,8 +82239,8 @@ var init_screenSpaceReflection2BlurCombiner_fragment = __esm(() => {
   if (!ShaderStore.ShadersStoreWGSL[name268]) {
     ShaderStore.ShadersStoreWGSL[name268] = shader268;
   }
-  includes47 = [helperFunctionsWGSL, pbrBRDFFunctionsWGSL, screenSpaceRayTraceWGSL];
-  for (const inc of includes47) {
+  includes53 = [helperFunctionsWGSL, pbrBRDFFunctionsWGSL, screenSpaceRayTraceWGSL];
+  for (const inc of includes53) {
     if (!ShaderStore.IncludesShadersStoreWGSL[inc.name]) {
       ShaderStore.IncludesShadersStoreWGSL[inc.name] = inc.shader;
     }
@@ -80143,7 +82303,7 @@ finalColor=toGammaSpace(finalColor);
 gl_FragColor=vec4(finalColor,color.a);
 #endif
 }
-`, includes48, screenSpaceReflection2BlurCombinerPixelShader;
+`, includes54, screenSpaceReflection2BlurCombinerPixelShader;
 var init_screenSpaceReflection2BlurCombiner_fragment2 = __esm(() => {
   init_shaderStore();
   init_helperFunctions();
@@ -80152,8 +82312,8 @@ var init_screenSpaceReflection2BlurCombiner_fragment2 = __esm(() => {
   if (!ShaderStore.ShadersStore[name269]) {
     ShaderStore.ShadersStore[name269] = shader269;
   }
-  includes48 = [helperFunctions, pbrBRDFFunctions, screenSpaceRayTrace];
-  for (const inc of includes48) {
+  includes54 = [helperFunctions, pbrBRDFFunctions, screenSpaceRayTrace];
+  for (const inc of includes54) {
     if (!ShaderStore.IncludesShadersStore[inc.name]) {
       ShaderStore.IncludesShadersStore[inc.name] = inc.shader;
     }
@@ -80346,7 +82506,7 @@ var name276 = "volumetricLightingRenderVolumeVertexShader", shader276 = `#includ
 #include<meshUboDeclaration>
 attribute position : vec3f;varying vWorldPos: vec4f;@vertex
 fn main(input : VertexInputs)->FragmentInputs {let worldPos=mesh.world*vec4f(vertexInputs.position,1.0);vertexOutputs.vWorldPos=worldPos;vertexOutputs.position=scene.viewProjection*worldPos;}
-`, includes49, volumetricLightingRenderVolumeVertexShaderWGSL;
+`, includes55, volumetricLightingRenderVolumeVertexShaderWGSL;
 var init_volumetricLightingRenderVolume_vertex = __esm(() => {
   init_shaderStore();
   init_sceneUboDeclaration2();
@@ -80354,8 +82514,8 @@ var init_volumetricLightingRenderVolume_vertex = __esm(() => {
   if (!ShaderStore.ShadersStoreWGSL[name276]) {
     ShaderStore.ShadersStoreWGSL[name276] = shader276;
   }
-  includes49 = [sceneUboDeclarationWGSL, meshUboDeclarationWGSL];
-  for (const inc of includes49) {
+  includes55 = [sceneUboDeclarationWGSL, meshUboDeclarationWGSL];
+  for (const inc of includes55) {
     if (!ShaderStore.IncludesShadersStoreWGSL[inc.name]) {
       ShaderStore.IncludesShadersStoreWGSL[inc.name] = inc.shader;
     }
@@ -80382,7 +82542,7 @@ return vec3f(henyeyGreenstein(phaseG,dot(viewDir,lightDir)))*vec3f(eyeDist);
 @fragment
 fn main(input: FragmentInputs)->FragmentOutputs {let depth=textureLoad(depthTexture,vec2u(fragmentInputs.position.xy*uniforms.textureRatio),0).r;var worldPos=fragmentInputs.vWorldPos;if (fragmentInputs.position.z>depth) {let ndc=vec4f((fragmentInputs.position.xy/uniforms.outputTextureSize)*2.-1.,depth,1.0);worldPos=uniforms.invViewProjection*ndc;worldPos=worldPos/worldPos.w;}
 var viewDir=worldPos.xyz-scene.vEyePosition.xyz;let eyeDist=length(viewDir);viewDir=viewDir/eyeDist;let fSign=select(-1.0,1.0,fragmentInputs.frontFacing);let integral=integrateDirectional(eyeDist,-viewDir,uniforms.lightDir);fragmentOutputs.color=vec4f(uniforms.lightPower*integral*fSign,1.0);}
-`, includes50, volumetricLightingRenderVolumePixelShaderWGSL;
+`, includes56, volumetricLightingRenderVolumePixelShaderWGSL;
 var init_volumetricLightingRenderVolume_fragment = __esm(() => {
   init_shaderStore();
   init_sceneUboDeclaration2();
@@ -80390,8 +82550,8 @@ var init_volumetricLightingRenderVolume_fragment = __esm(() => {
   if (!ShaderStore.ShadersStoreWGSL[name277]) {
     ShaderStore.ShadersStoreWGSL[name277] = shader277;
   }
-  includes50 = [sceneUboDeclarationWGSL, meshUboDeclarationWGSL];
-  for (const inc of includes50) {
+  includes56 = [sceneUboDeclarationWGSL, meshUboDeclarationWGSL];
+  for (const inc of includes56) {
     if (!ShaderStore.IncludesShadersStoreWGSL[inc.name]) {
       ShaderStore.IncludesShadersStoreWGSL[inc.name] = inc.shader;
     }
@@ -80433,7 +82593,7 @@ __export(exports_volumetricLightingRenderVolume_vertex2, {
 var name280 = "volumetricLightingRenderVolumeVertexShader", shader280 = `#include<__decl__sceneVertex>
 #include<__decl__meshVertex>
 attribute vec3 position;varying vec4 vWorldPos;void main(void) {vec4 worldPos=world*vec4(position,1.0);vWorldPos=worldPos;gl_Position=viewProjection*worldPos;}
-`, includes51, volumetricLightingRenderVolumeVertexShader;
+`, includes57, volumetricLightingRenderVolumeVertexShader;
 var init_volumetricLightingRenderVolume_vertex2 = __esm(() => {
   init_shaderStore();
   init_sceneVertexDeclaration();
@@ -80443,8 +82603,8 @@ var init_volumetricLightingRenderVolume_vertex2 = __esm(() => {
   if (!ShaderStore.ShadersStore[name280]) {
     ShaderStore.ShadersStore[name280] = shader280;
   }
-  includes51 = [sceneVertexDeclaration, sceneUboDeclaration, meshVertexDeclaration, meshUboDeclaration];
-  for (const inc of includes51) {
+  includes57 = [sceneVertexDeclaration, sceneUboDeclaration, meshVertexDeclaration, meshUboDeclaration];
+  for (const inc of includes57) {
     if (!ShaderStore.IncludesShadersStore[inc.name]) {
       ShaderStore.IncludesShadersStore[inc.name] = inc.shader;
     }
@@ -80484,7 +82644,7 @@ return vec3(henyeyGreenstein(phaseG,dot(viewDir,lightDir)))*vec3(eyeDist);
 }
 void main(void) {float depth=texelFetch(depthTexture,ivec2(gl_FragCoord.xy*textureRatio),0).r;vec4 worldPos=vWorldPos;if (gl_FragCoord.z>depth) {vec4 ndc=vec4((gl_FragCoord.xy/outputTextureSize)*2.0-1.0,depth*2.0-1.0,1.0);worldPos=invViewProjection*ndc;worldPos=worldPos/worldPos.w;}
 vec3 viewDir=worldPos.xyz-vEyePosition.xyz;float eyeDist=length(viewDir);viewDir=viewDir/eyeDist;float fSign=gl_FrontFacing ? 1.0 : -1.0;vec3 integral=integrateDirectional(eyeDist,-viewDir,lightDir);gl_FragColor=vec4(lightPower*integral*fSign,1.0);}
-`, includes52, volumetricLightingRenderVolumePixelShader;
+`, includes58, volumetricLightingRenderVolumePixelShader;
 var init_volumetricLightingRenderVolume_fragment2 = __esm(() => {
   init_shaderStore();
   init_sceneFragmentDeclaration();
@@ -80492,8 +82652,8 @@ var init_volumetricLightingRenderVolume_fragment2 = __esm(() => {
   if (!ShaderStore.ShadersStore[name282]) {
     ShaderStore.ShadersStore[name282] = shader282;
   }
-  includes52 = [sceneFragmentDeclaration, sceneUboDeclaration];
-  for (const inc of includes52) {
+  includes58 = [sceneFragmentDeclaration, sceneUboDeclaration];
+  for (const inc of includes58) {
     if (!ShaderStore.IncludesShadersStore[inc.name]) {
       ShaderStore.IncludesShadersStore[inc.name] = inc.shader;
     }
@@ -80619,7 +82779,7 @@ if ((bayerDither8(floor(((fragmentInputs.position.xy)%(8.0)))))/64.0>=uniforms.s
 #endif
 #endif
 #include<shadowMapFragment>
-}`, includes53, shadowMapPixelShaderWGSL;
+}`, includes59, shadowMapPixelShaderWGSL;
 var init_shadowMap_fragment = __esm(() => {
   init_shaderStore();
   init_packingFunctions();
@@ -80631,8 +82791,8 @@ var init_shadowMap_fragment = __esm(() => {
   if (!ShaderStore.ShadersStoreWGSL[name286]) {
     ShaderStore.ShadersStoreWGSL[name286] = shader286;
   }
-  includes53 = [packingFunctionsWGSL, bayerDitherFunctionsWGSL, shadowMapFragmentExtraDeclarationWGSL, clipPlaneFragmentDeclarationWGSL, clipPlaneFragmentWGSL, shadowMapFragmentWGSL];
-  for (const inc of includes53) {
+  includes59 = [packingFunctionsWGSL, bayerDitherFunctionsWGSL, shadowMapFragmentExtraDeclarationWGSL, clipPlaneFragmentDeclarationWGSL, clipPlaneFragmentWGSL, shadowMapFragmentWGSL];
+  for (const inc of includes59) {
     if (!ShaderStore.IncludesShadersStoreWGSL[inc.name]) {
       ShaderStore.IncludesShadersStoreWGSL[inc.name] = inc.shader;
     }
@@ -80787,7 +82947,7 @@ vertexOutputs.vUV= (uniforms.diffuseMatrix* vec4f(uv2Updated,1.0,0.0)).xy;
 #endif
 #endif
 #include<clipPlaneVertex>
-}`, includes54, shadowMapVertexShaderWGSL;
+}`, includes60, shadowMapVertexShaderWGSL;
 var init_shadowMap_vertex = __esm(() => {
   init_shaderStore();
   init_bonesDeclaration();
@@ -80810,8 +82970,8 @@ var init_shadowMap_vertex = __esm(() => {
   if (!ShaderStore.ShadersStoreWGSL[name290]) {
     ShaderStore.ShadersStoreWGSL[name290] = shader290;
   }
-  includes54 = [bonesDeclarationWGSL, bakedVertexAnimationDeclarationWGSL, morphTargetsVertexGlobalDeclarationWGSL, morphTargetsVertexDeclarationWGSL, helperFunctionsWGSL, sceneUboDeclarationWGSL, meshUboDeclarationWGSL, shadowMapVertexExtraDeclarationWGSL, clipPlaneVertexDeclarationWGSL, morphTargetsVertexGlobalWGSL, morphTargetsVertexWGSL, instancesVertexWGSL, bonesVertexWGSL, bakedVertexAnimationWGSL, shadowMapVertexNormalBiasWGSL, shadowMapVertexMetricWGSL, clipPlaneVertexWGSL];
-  for (const inc of includes54) {
+  includes60 = [bonesDeclarationWGSL, bakedVertexAnimationDeclarationWGSL, morphTargetsVertexGlobalDeclarationWGSL, morphTargetsVertexDeclarationWGSL, helperFunctionsWGSL, sceneUboDeclarationWGSL, meshUboDeclarationWGSL, shadowMapVertexExtraDeclarationWGSL, clipPlaneVertexDeclarationWGSL, morphTargetsVertexGlobalWGSL, morphTargetsVertexWGSL, instancesVertexWGSL, bonesVertexWGSL, bakedVertexAnimationWGSL, shadowMapVertexNormalBiasWGSL, shadowMapVertexMetricWGSL, clipPlaneVertexWGSL];
+  for (const inc of includes60) {
     if (!ShaderStore.IncludesShadersStoreWGSL[inc.name]) {
       ShaderStore.IncludesShadersStoreWGSL[inc.name] = inc.shader;
     }
@@ -80973,7 +83133,7 @@ if ((bayerDither8(floor(mod(gl_FragCoord.xy,8.0))))/64.0>=softTransparentShadowS
 #endif
 #endif
 #include<shadowMapFragment>
-}`, includes55, shadowMapPixelShader;
+}`, includes61, shadowMapPixelShader;
 var init_shadowMap_fragment2 = __esm(() => {
   init_shaderStore();
   init_packingFunctions2();
@@ -80985,8 +83145,8 @@ var init_shadowMap_fragment2 = __esm(() => {
   if (!ShaderStore.ShadersStore[name296]) {
     ShaderStore.ShadersStore[name296] = shader296;
   }
-  includes55 = [packingFunctions, bayerDitherFunctions, shadowMapFragmentExtraDeclaration, clipPlaneFragmentDeclaration, clipPlaneFragment, shadowMapFragment];
-  for (const inc of includes55) {
+  includes61 = [packingFunctions, bayerDitherFunctions, shadowMapFragmentExtraDeclaration, clipPlaneFragmentDeclaration, clipPlaneFragment, shadowMapFragment];
+  for (const inc of includes61) {
     if (!ShaderStore.IncludesShadersStore[inc.name]) {
       ShaderStore.IncludesShadersStore[inc.name] = inc.shader;
     }
@@ -81169,7 +83329,7 @@ vUV=vec2(diffuseMatrix*vec4(uv2Updated,1.0,0.0));
 #endif
 #endif
 #include<clipPlaneVertex>
-}`, includes56, shadowMapVertexShader;
+}`, includes62, shadowMapVertexShader;
 var init_shadowMap_vertex2 = __esm(() => {
   init_shaderStore();
   init_bonesDeclaration2();
@@ -81196,8 +83356,8 @@ var init_shadowMap_vertex2 = __esm(() => {
   if (!ShaderStore.ShadersStore[name302]) {
     ShaderStore.ShadersStore[name302] = shader302;
   }
-  includes56 = [bonesDeclaration, bakedVertexAnimationDeclaration, morphTargetsVertexGlobalDeclaration, morphTargetsVertexDeclaration, helperFunctions, sceneVertexDeclaration, meshVertexDeclaration, shadowMapVertexDeclaration, sceneUboDeclaration, meshUboDeclaration, shadowMapUboDeclaration, shadowMapVertexExtraDeclaration, clipPlaneVertexDeclaration, morphTargetsVertexGlobal, morphTargetsVertex, instancesVertex, bonesVertex, bakedVertexAnimation, shadowMapVertexNormalBias, shadowMapVertexMetric, clipPlaneVertex];
-  for (const inc of includes56) {
+  includes62 = [bonesDeclaration, bakedVertexAnimationDeclaration, morphTargetsVertexGlobalDeclaration, morphTargetsVertexDeclaration, helperFunctions, sceneVertexDeclaration, meshVertexDeclaration, shadowMapVertexDeclaration, sceneUboDeclaration, meshUboDeclaration, shadowMapUboDeclaration, shadowMapVertexExtraDeclaration, clipPlaneVertexDeclaration, morphTargetsVertexGlobal, morphTargetsVertex, instancesVertex, bonesVertex, bakedVertexAnimation, shadowMapVertexNormalBias, shadowMapVertexMetric, clipPlaneVertex];
+  for (const inc of includes62) {
     if (!ShaderStore.IncludesShadersStore[inc.name]) {
       ShaderStore.IncludesShadersStore[inc.name] = inc.shader;
     }
@@ -81302,7 +83462,7 @@ vertexOutputs.vUV= (uniforms.diffuseMatrix* vec4f(uv2Updated,1.0,0.0)).xy;
 #endif
 #endif
 }
-`, includes57, depthVertexShaderWGSL;
+`, includes63, depthVertexShaderWGSL;
 var init_depth_vertex = __esm(() => {
   init_shaderStore();
   init_bonesDeclaration();
@@ -81320,8 +83480,8 @@ var init_depth_vertex = __esm(() => {
   if (!ShaderStore.ShadersStoreWGSL[name305]) {
     ShaderStore.ShadersStoreWGSL[name305] = shader305;
   }
-  includes57 = [bonesDeclarationWGSL, bakedVertexAnimationDeclarationWGSL, morphTargetsVertexGlobalDeclarationWGSL, morphTargetsVertexDeclarationWGSL, clipPlaneVertexDeclarationWGSL, instancesDeclarationWGSL, morphTargetsVertexGlobalWGSL, morphTargetsVertexWGSL, instancesVertexWGSL, bonesVertexWGSL, bakedVertexAnimationWGSL, clipPlaneVertexWGSL];
-  for (const inc of includes57) {
+  includes63 = [bonesDeclarationWGSL, bakedVertexAnimationDeclarationWGSL, morphTargetsVertexGlobalDeclarationWGSL, morphTargetsVertexDeclarationWGSL, clipPlaneVertexDeclarationWGSL, instancesDeclarationWGSL, morphTargetsVertexGlobalWGSL, morphTargetsVertexWGSL, instancesVertexWGSL, bonesVertexWGSL, bakedVertexAnimationWGSL, clipPlaneVertexWGSL];
+  for (const inc of includes63) {
     if (!ShaderStore.IncludesShadersStoreWGSL[inc.name]) {
       ShaderStore.IncludesShadersStoreWGSL[inc.name] = inc.shader;
     }
@@ -81373,7 +83533,7 @@ fragmentOutputs.color= vec4f(input.vDepthMetric,0.0,0.0,1.0);
 #endif
 #endif
 #endif
-}`, includes58, depthPixelShaderWGSL;
+}`, includes64, depthPixelShaderWGSL;
 var init_depth_fragment = __esm(() => {
   init_shaderStore();
   init_clipPlaneFragmentDeclaration();
@@ -81382,8 +83542,8 @@ var init_depth_fragment = __esm(() => {
   if (!ShaderStore.ShadersStoreWGSL[name306]) {
     ShaderStore.ShadersStoreWGSL[name306] = shader306;
   }
-  includes58 = [clipPlaneFragmentDeclarationWGSL, packingFunctionsWGSL, clipPlaneFragmentWGSL];
-  for (const inc of includes58) {
+  includes64 = [clipPlaneFragmentDeclarationWGSL, packingFunctionsWGSL, clipPlaneFragmentWGSL];
+  for (const inc of includes64) {
     if (!ShaderStore.IncludesShadersStoreWGSL[inc.name]) {
       ShaderStore.IncludesShadersStoreWGSL[inc.name] = inc.shader;
     }
@@ -81467,7 +83627,7 @@ vUV=vec2(diffuseMatrix*vec4(uv2Updated,1.0,0.0));
 #endif
 #include<pointCloudVertex>
 }
-`, includes59, depthVertexShader;
+`, includes65, depthVertexShader;
 var init_depth_vertex2 = __esm(() => {
   init_shaderStore();
   init_bonesDeclaration2();
@@ -81487,8 +83647,8 @@ var init_depth_vertex2 = __esm(() => {
   if (!ShaderStore.ShadersStore[name308]) {
     ShaderStore.ShadersStore[name308] = shader308;
   }
-  includes59 = [bonesDeclaration, bakedVertexAnimationDeclaration, morphTargetsVertexGlobalDeclaration, morphTargetsVertexDeclaration, clipPlaneVertexDeclaration, instancesDeclaration, pointCloudVertexDeclaration, morphTargetsVertexGlobal, morphTargetsVertex, instancesVertex, bonesVertex, bakedVertexAnimation, clipPlaneVertex, pointCloudVertex];
-  for (const inc of includes59) {
+  includes65 = [bonesDeclaration, bakedVertexAnimationDeclaration, morphTargetsVertexGlobalDeclaration, morphTargetsVertexDeclaration, clipPlaneVertexDeclaration, instancesDeclaration, pointCloudVertexDeclaration, morphTargetsVertexGlobal, morphTargetsVertex, instancesVertex, bonesVertex, bakedVertexAnimation, clipPlaneVertex, pointCloudVertex];
+  for (const inc of includes65) {
     if (!ShaderStore.IncludesShadersStore[inc.name]) {
       ShaderStore.IncludesShadersStore[inc.name] = inc.shader;
     }
@@ -81541,7 +83701,7 @@ gl_FragColor=vec4(vDepthMetric,0.0,0.0,1.0);
 #endif
 #endif
 #endif
-}`, includes60, depthPixelShader;
+}`, includes66, depthPixelShader;
 var init_depth_fragment2 = __esm(() => {
   init_shaderStore();
   init_clipPlaneFragmentDeclaration2();
@@ -81550,8 +83710,8 @@ var init_depth_fragment2 = __esm(() => {
   if (!ShaderStore.ShadersStore[name309]) {
     ShaderStore.ShadersStore[name309] = shader309;
   }
-  includes60 = [clipPlaneFragmentDeclaration, packingFunctions, clipPlaneFragment];
-  for (const inc of includes60) {
+  includes66 = [clipPlaneFragmentDeclaration, packingFunctions, clipPlaneFragment];
+  for (const inc of includes66) {
     if (!ShaderStore.IncludesShadersStore[inc.name]) {
       ShaderStore.IncludesShadersStore[inc.name] = inc.shader;
     }
@@ -81685,6 +83845,9 @@ uniform mat4 baseDiffuseRoughnessMatrix;uniform vec2 vBaseDiffuseRoughnessInfos;
 #ifdef AMBIENT
 uniform mat4 ambientMatrix;uniform vec4 vAmbientInfos;
 #endif
+#ifdef BENTNORMAL
+uniform mat4 bentNormalMatrix;uniform vec2 vBentNormalInfos;
+#endif
 #ifdef OPACITY
 uniform mat4 opacityMatrix;uniform vec2 vOpacityInfos;
 #endif
@@ -81804,7 +83967,7 @@ var init_pbrVertexDeclaration = __esm(() => {
 });
 
 // ../../node_modules/@babylonjs/core/Shaders/ShadersInclude/pbrUboDeclaration.js
-var name313 = "pbrUboDeclaration", shader313 = `layout(std140,column_major) uniform;uniform Material {vec2 vAlbedoInfos;vec2 vBaseWeightInfos;vec2 vBaseDiffuseRoughnessInfos;vec4 vAmbientInfos;vec2 vOpacityInfos;vec2 vEmissiveInfos;vec2 vLightmapInfos;vec3 vReflectivityInfos;vec2 vMicroSurfaceSamplerInfos;vec3 vBumpInfos;mat4 albedoMatrix;mat4 baseWeightMatrix;mat4 baseDiffuseRoughnessMatrix;mat4 ambientMatrix;mat4 opacityMatrix;mat4 emissiveMatrix;mat4 lightmapMatrix;mat4 reflectivityMatrix;mat4 microSurfaceSamplerMatrix;mat4 bumpMatrix;vec2 vTangentSpaceParams;vec4 vAlbedoColor;float baseWeight;float baseDiffuseRoughness;vec4 vLightingIntensity;float pointSize;vec4 vReflectivityColor;vec3 vEmissiveColor;vec3 vAmbientColor;vec2 vDebugMode;vec4 vMetallicReflectanceFactors;vec2 vMetallicReflectanceInfos;mat4 metallicReflectanceMatrix;vec2 vReflectanceInfos;mat4 reflectanceMatrix;vec4 cameraInfo;vec4 vTextureRepetitionHexTilingParams;vec2 vReflectionInfos;mat4 reflectionMatrix;vec3 vReflectionMicrosurfaceInfos;vec3 vReflectionPosition;vec3 vReflectionSize;vec2 vReflectionFilteringInfo;vec3 vReflectionDominantDirection;vec3 vReflectionColor;vec3 vSphericalL00;vec3 vSphericalL1_1;vec3 vSphericalL10;vec3 vSphericalL11;vec3 vSphericalL2_2;vec3 vSphericalL2_1;vec3 vSphericalL20;vec3 vSphericalL21;vec3 vSphericalL22;vec3 vSphericalX;vec3 vSphericalY;vec3 vSphericalZ;vec3 vSphericalXX_ZZ;vec3 vSphericalYY_ZZ;vec3 vSphericalZZ;vec3 vSphericalXY;vec3 vSphericalYZ;vec3 vSphericalZX;
+var name313 = "pbrUboDeclaration", shader313 = `layout(std140,column_major) uniform;uniform Material {vec2 vAlbedoInfos;vec2 vBaseWeightInfos;vec2 vBaseDiffuseRoughnessInfos;vec4 vAmbientInfos;vec2 vBentNormalInfos;vec2 vOpacityInfos;vec2 vEmissiveInfos;vec2 vLightmapInfos;vec3 vReflectivityInfos;vec2 vMicroSurfaceSamplerInfos;vec3 vBumpInfos;mat4 albedoMatrix;mat4 baseWeightMatrix;mat4 baseDiffuseRoughnessMatrix;mat4 ambientMatrix;mat4 bentNormalMatrix;mat4 opacityMatrix;mat4 emissiveMatrix;mat4 lightmapMatrix;mat4 reflectivityMatrix;mat4 microSurfaceSamplerMatrix;mat4 bumpMatrix;vec2 vTangentSpaceParams;vec4 vAlbedoColor;float baseWeight;float baseDiffuseRoughness;vec4 vLightingIntensity;float pointSize;vec4 vReflectivityColor;vec3 vEmissiveColor;vec3 vAmbientColor;vec2 vDebugMode;vec4 vMetallicReflectanceFactors;vec2 vMetallicReflectanceInfos;mat4 metallicReflectanceMatrix;vec2 vReflectanceInfos;mat4 reflectanceMatrix;vec4 cameraInfo;vec4 vTextureRepetitionHexTilingParams;vec2 vReflectionInfos;mat4 reflectionMatrix;vec3 vReflectionMicrosurfaceInfos;vec3 vReflectionPosition;vec3 vReflectionSize;vec2 vReflectionFilteringInfo;vec3 vReflectionDominantDirection;vec3 vReflectionColor;vec3 vSphericalL00;vec3 vSphericalL1_1;vec3 vSphericalL10;vec3 vSphericalL11;vec3 vSphericalL2_2;vec3 vSphericalL2_1;vec3 vSphericalL20;vec3 vSphericalL21;vec3 vSphericalL22;vec3 vSphericalX;vec3 vSphericalY;vec3 vSphericalZ;vec3 vSphericalXX_ZZ;vec3 vSphericalYY_ZZ;vec3 vSphericalZZ;vec3 vSphericalXY;vec3 vSphericalYZ;vec3 vSphericalZX;
 #define ADDITIONAL_UBO_DECLARATION
 };
 #include<sceneUboDeclaration>
@@ -81885,6 +84048,7 @@ attribute vec4 color;
 #include<samplerVertexDeclaration>(_DEFINENAME_,BASE_DIFFUSE_ROUGHNESS,_VARYINGNAME_,BaseDiffuseRoughness)
 #include<samplerVertexDeclaration>(_DEFINENAME_,DETAIL,_VARYINGNAME_,Detail)
 #include<samplerVertexDeclaration>(_DEFINENAME_,AMBIENT,_VARYINGNAME_,Ambient)
+#include<samplerVertexDeclaration>(_DEFINENAME_,BENTNORMAL,_VARYINGNAME_,BentNormal)
 #include<samplerVertexDeclaration>(_DEFINENAME_,OPACITY,_VARYINGNAME_,Opacity)
 #include<samplerVertexDeclaration>(_DEFINENAME_,EMISSIVE,_VARYINGNAME_,Emissive)
 #include<samplerVertexDeclaration>(_DEFINENAME_,LIGHTMAP,_VARYINGNAME_,Lightmap)
@@ -82042,6 +84206,7 @@ vMainUV2=uv2Updated;
 #include<samplerVertexImplementation>(_DEFINENAME_,BASE_DIFFUSE_ROUGHNESS,_VARYINGNAME_,BaseDiffuseRoughness,_MATRIXNAME_,baseDiffuseRoughness,_INFONAME_,BaseDiffuseRoughnessInfos.x)
 #include<samplerVertexImplementation>(_DEFINENAME_,DETAIL,_VARYINGNAME_,Detail,_MATRIXNAME_,detail,_INFONAME_,DetailInfos.x)
 #include<samplerVertexImplementation>(_DEFINENAME_,AMBIENT,_VARYINGNAME_,Ambient,_MATRIXNAME_,ambient,_INFONAME_,AmbientInfos.x)
+#include<samplerVertexImplementation>(_DEFINENAME_,BENTNORMAL,_VARYINGNAME_,BentNormal,_MATRIXNAME_,bentNormal,_INFONAME_,BentNormalInfos.x)
 #include<samplerVertexImplementation>(_DEFINENAME_,OPACITY,_VARYINGNAME_,Opacity,_MATRIXNAME_,opacity,_INFONAME_,OpacityInfos.x)
 #include<samplerVertexImplementation>(_DEFINENAME_,EMISSIVE,_VARYINGNAME_,Emissive,_MATRIXNAME_,emissive,_INFONAME_,EmissiveInfos.x)
 #include<samplerVertexImplementation>(_DEFINENAME_,LIGHTMAP,_VARYINGNAME_,Lightmap,_MATRIXNAME_,lightmap,_INFONAME_,LightmapInfos.x)
@@ -82085,7 +84250,7 @@ gl_PointSize=pointSize;
 #include<logDepthVertex>
 #define CUSTOM_VERTEX_MAIN_END
 }
-`, includes61, pbrVertexShader;
+`, includes67, pbrVertexShader;
 var init_pbr_vertex = __esm(() => {
   init_shaderStore();
   init_decalVertexDeclaration();
@@ -82128,8 +84293,8 @@ var init_pbr_vertex = __esm(() => {
   if (!ShaderStore.ShadersStore[name315]) {
     ShaderStore.ShadersStore[name315] = shader315;
   }
-  includes61 = [decalVertexDeclaration, pbrVertexDeclaration, sceneUboDeclaration, meshUboDeclaration, pbrUboDeclaration, uvAttributeDeclaration, mainUVVaryingDeclaration, helperFunctions, pbrBRDFFunctions, bonesDeclaration, bakedVertexAnimationDeclaration, instancesDeclaration, prePassVertexDeclaration, samplerVertexDeclaration, harmonicsFunctions, bumpVertexDeclaration, clipPlaneVertexDeclaration, fogVertexDeclaration, lightVxFragmentDeclaration, lightVxUboDeclaration, morphTargetsVertexGlobalDeclaration, morphTargetsVertexDeclaration, logDepthDeclaration, morphTargetsVertexGlobal, morphTargetsVertex, instancesVertex, bonesVertex, bakedVertexAnimation, prePassVertex, uvVariableDeclaration, samplerVertexImplementation, bumpVertex, clipPlaneVertex, fogVertex, shadowsVertex, vertexColorMixing, logDepthVertex];
-  for (const inc of includes61) {
+  includes67 = [decalVertexDeclaration, pbrVertexDeclaration, sceneUboDeclaration, meshUboDeclaration, pbrUboDeclaration, uvAttributeDeclaration, mainUVVaryingDeclaration, helperFunctions, pbrBRDFFunctions, bonesDeclaration, bakedVertexAnimationDeclaration, instancesDeclaration, prePassVertexDeclaration, samplerVertexDeclaration, harmonicsFunctions, bumpVertexDeclaration, clipPlaneVertexDeclaration, fogVertexDeclaration, lightVxFragmentDeclaration, lightVxUboDeclaration, morphTargetsVertexGlobalDeclaration, morphTargetsVertexDeclaration, logDepthDeclaration, morphTargetsVertexGlobal, morphTargetsVertex, instancesVertex, bonesVertex, bakedVertexAnimation, prePassVertex, uvVariableDeclaration, samplerVertexImplementation, bumpVertex, clipPlaneVertex, fogVertex, shadowsVertex, vertexColorMixing, logDepthVertex];
+  for (const inc of includes67) {
     if (!ShaderStore.IncludesShadersStore[inc.name]) {
       ShaderStore.IncludesShadersStore[inc.name] = inc.shader;
     }
@@ -82151,8 +84316,14 @@ uniform vec2 vBaseDiffuseRoughnessInfos;
 #ifdef AMBIENT
 uniform vec4 vAmbientInfos;
 #endif
+#if defined(BUMP) || defined(BENTNORMAL)
+uniform vec2 vTangentSpaceParams;
+#endif
+#ifdef BENTNORMAL
+uniform vec2 vBentNormalInfos;
+#endif
 #ifdef BUMP
-uniform vec3 vBumpInfos;uniform vec2 vTangentSpaceParams;
+uniform vec3 vBumpInfos;
 #endif
 #ifdef OPACITY
 uniform vec2 vOpacityInfos;
@@ -82401,6 +84572,7 @@ var name320 = "pbrFragmentSamplersDeclaration", shader320 = `#include<samplerFra
 #include<samplerFragmentDeclaration>(_DEFINENAME_,BASE_WEIGHT,_VARYINGNAME_,BaseWeight,_SAMPLERNAME_,baseWeight)
 #include<samplerFragmentDeclaration>(_DEFINENAME_,BASE_DIFFUSE_ROUGHNESS,_VARYINGNAME_,BaseDiffuseRoughness,_SAMPLERNAME_,baseDiffuseRoughness)
 #include<samplerFragmentDeclaration>(_DEFINENAME_,AMBIENT,_VARYINGNAME_,Ambient,_SAMPLERNAME_,ambient)
+#include<samplerFragmentDeclaration>(_DEFINENAME_,BENTNORMAL,_VARYINGNAME_,BentNormal,_SAMPLERNAME_,bentNormal)
 #include<samplerFragmentDeclaration>(_DEFINENAME_,OPACITY,_VARYINGNAME_,Opacity,_SAMPLERNAME_,opacity)
 #include<samplerFragmentDeclaration>(_DEFINENAME_,EMISSIVE,_VARYINGNAME_,Emissive,_SAMPLERNAME_,emissive)
 #include<samplerFragmentDeclaration>(_DEFINENAME_,LIGHTMAP,_VARYINGNAME_,Lightmap,_SAMPLERNAME_,lightmap)
@@ -82690,7 +84862,11 @@ for(int i=0; i<NUM_SAMPLES; ++i)
 #endif
 {vec2 Xi=hammersley(i,NUM_SAMPLES);
 #if IBL_CDF_FILTERING
-vec2 T;T.x=texture2D(icdfSampler,vec2(Xi.x,0.)).x;T.y=texture2D(icdfSampler,vec2(T.x,Xi.y)).y;vec3 Ls=uv_to_normal(vec2(1.0-fract(T.x+0.25),T.y));float NoL=dot(n,Ls);float NoV=dot(n,inputV);
+vec2 T;T.x=texture2D(icdfSampler,vec2(Xi.x,0.)).x;T.y=texture2D(icdfSampler,vec2(T.x,Xi.y)).y;
+#if defined(WEBGL2) || defined(WEBGPU) || defined(NATIVE)
+vec2 icdfSize=vec2(textureSize(icdfSampler,0));T=(min(floor(T*icdfSize),icdfSize-1.0)+0.5)/icdfSize;
+#endif
+vec3 Ls=uv_to_normal(vec2(1.0-fract(T.x+0.25),T.y));float NoL=dot(n,Ls);float NoV=dot(n,inputV);
 #if BASE_DIFFUSE_MODEL==BRDF_DIFFUSE_MODEL_EON
 float LoV=dot (Ls,inputV);
 #elif BASE_DIFFUSE_MODEL==BRDF_DIFFUSE_MODEL_BURLEY
@@ -82926,6 +85102,18 @@ float getLinearLodFromRoughness(float cubeMapDimensionPixels,float roughness) {f
 #endif
 #if defined(ENVIRONMENTBRDF) && defined(RADIANCEOCCLUSION)
 float environmentRadianceOcclusion(float ambientOcclusion,float NdotVUnclamped) {float temp=NdotVUnclamped+ambientOcclusion;return saturate(square(temp)-1.0+ambientOcclusion);}
+#endif
+#if defined(BENTNORMAL) && defined(REFLECTION)
+#ifdef GL_FRAGMENT_PRECISION_HIGH
+highp float bentNormalSGOverlap(highp float axisDistanceSquared,highp float spread,highp float reflectionSpread) {highp float distanceSquared=clamp(axisDistanceSquared,0.0,4.0);highp float spreadProduct=spread*reflectionSpread;highp float spreadDifference=spread-reflectionSpread;highp float productLength=sqrt(spreadDifference*spreadDifference+spreadProduct*(4.0-distanceSquared));highp float exponent=-distanceSquared/max(productLength+spread+reflectionSpread,1e-30);highp float x=2.0*productLength/max(spreadProduct,1e-30);highp float overlap=spread*(1.0-exp(-x))/max(productLength,1e-30);if (x<0.01) {overlap=2.0*spread/max(spreadProduct,1e-30)*(1.0-x*(0.5-x/6.0));}
+return exp(exponent)*overlap;}
+highp float bentNormalSGOcclusion(highp float bentDistanceSquared,highp float normalDistanceSquared,highp float NdotV,highp float ambientOcclusion,highp float alphaG) {highp float visibility=saturate(ambientOcclusion);highp float coneCos=sqrt(1.0-visibility);highp float visibilitySpread=visibility/(1.0+coneCos);highp float reflectionSpread=2.0*alphaG*alphaG*saturate(NdotV);highp float visible=bentNormalSGOverlap(bentDistanceSquared,visibilitySpread,reflectionSpread);highp float hemisphere=bentNormalSGOverlap(normalDistanceSquared,1.0,reflectionSpread);return min(1.0,visible/hemisphere);}
+highp float environmentBentNormalOcclusion(highp vec3 bentNormal,highp vec3 reflectionDirection,highp vec3 normal,highp float NdotV,highp float ambientOcclusion,highp float alphaG) {highp float visibility=saturate(ambientOcclusion);if (visibility==0.0 || visibility==1.0) {return visibility;}
+highp float coneSin=sqrt(visibility);highp float cosBentNormal=dot(bentNormal,normal);highp vec3 axis=bentNormal;if (cosBentNormal<coneSin) {highp vec3 tangent=bentNormal-cosBentNormal*normal;highp float tangentLength=length(tangent);axis=normal;if (tangentLength>1e-6) {axis=coneSin*normal+sqrt(1.0-visibility)*tangent/tangentLength;}}
+highp vec3 bentDelta=axis-reflectionDirection;highp vec3 normalDelta=normal-reflectionDirection;return bentNormalSGOcclusion(dot(bentDelta,bentDelta),dot(normalDelta,normalDelta),NdotV,visibility,alphaG);}
+#else
+float environmentBentNormalOcclusion(vec3 bentNormal,vec3 reflectionDirection,vec3 normal,float NdotV,float ambientOcclusion,float alphaG) {return saturate(ambientOcclusion);}
+#endif
 #endif
 #if defined(ENVIRONMENTBRDF) && defined(HORIZONOCCLUSION)
 float environmentHorizonOcclusion(vec3 view,vec3 normal,vec3 geometricNormal) {vec3 reflection=reflect(view,normal);float temp=saturate(1.0+1.1*dot(reflection,geometricNormal));return square(temp);}
@@ -84655,13 +86843,22 @@ vec3 faceNormal=normalize(cross(dFdx(vPositionW),dFdy(vPositionW)))*vEyePosition
 #if defined(TWOSIDEDLIGHTING)
 faceNormal=gl_FrontFacing ? faceNormal : -faceNormal;
 #endif
+#ifdef BENTNORMAL
+bentNormalW*=sign(dot(normalW,faceNormal));
+#endif
 normalW*=sign(dot(normalW,faceNormal));
 #endif
 #if defined(TWOSIDEDLIGHTING) && defined(NORMAL)
 #if defined(MIRRORED)
 normalW=gl_FrontFacing ? -normalW : normalW;
+#ifdef BENTNORMAL
+bentNormalW=gl_FrontFacing ? -bentNormalW : bentNormalW;
+#endif
 #else
 normalW=gl_FrontFacing ? normalW : -normalW;
+#ifdef BENTNORMAL
+bentNormalW=gl_FrontFacing ? bentNormalW : -bentNormalW;
+#endif
 #endif
 #endif
 `, pbrBlockNormalFinal;
@@ -84735,7 +86932,7 @@ vec3 metalEnvironmentReflectance=reflectivityOut.specularWeight*getF82Specular(N
 #else
 vec3 colorSpecularEnvironmentReflectance=getReflectanceFromBRDFLookup(clearcoatOut.specularEnvironmentR0,reflectivityOut.colorReflectanceF90,environmentBrdf);
 #endif
-#ifdef RADIANCEOCCLUSION
+#if defined(RADIANCEOCCLUSION) && !defined(BENTNORMAL)
 colorSpecularEnvironmentReflectance*=seo;
 #endif
 #ifdef HORIZONOCCLUSION
@@ -84854,7 +87051,17 @@ finalSpecularScaled*=sheenOut.sheenAlbedoScaling;
 #endif
 #endif
 #ifdef REFLECTION
-vec3 finalRadiance=reflectionOut.environmentRadiance.rgb;finalRadiance*=colorSpecularEnvironmentReflectance;vec3 finalRadianceScaled=finalRadiance*vLightingIntensity.z;
+vec3 finalRadiance=reflectionOut.environmentRadiance.rgb;finalRadiance*=colorSpecularEnvironmentReflectance;
+#ifdef BENTNORMAL
+float bentAO=saturate(getLuminance(aoOut.ambientOcclusionColor));
+#ifdef ANISOTROPIC
+vec3 reflectedDirection=reflect(-viewDirectionW,anisotropicOut.anisotropicNormal);
+#else
+vec3 reflectedDirection=reflect(-viewDirectionW,normalW);
+#endif
+finalRadiance*=mix(1.0,environmentBentNormalOcclusion(bentNormalW,reflectedDirection,normalW,NdotVUnclamped,bentAO,alphaG),bentNormalStrength);
+#endif
+vec3 finalRadianceScaled=finalRadiance*vLightingIntensity.z;
 #if defined(ENVIRONMENTBRDF) && defined(MS_BRDF_ENERGY_CONSERVATION)
 finalRadianceScaled*=coloredEnergyConservationFactor;
 #endif
@@ -85324,7 +87531,7 @@ __export(exports_pbr_fragment, {
 });
 var name353 = "pbrPixelShader", shader353 = `#define PBR_FRAGMENT_SHADER
 #define CUSTOM_FRAGMENT_EXTENSION
-#if defined(BUMP) || !defined(NORMAL) || defined(FORCENORMALFORWARD) || defined(SPECULARAA) || defined(CLEARCOAT_BUMP) || defined(ANISOTROPIC)
+#if defined(BUMP) || defined(BENTNORMAL) || !defined(NORMAL) || defined(FORCENORMALFORWARD) || defined(SPECULARAA) || defined(CLEARCOAT_BUMP) || defined(ANISOTROPIC)
 #extension GL_OES_standard_derivatives : enable
 #endif
 #ifdef LODBASEDMICROSFURACE
@@ -85385,7 +87592,18 @@ void main(void) {
 #define CUSTOM_FRAGMENT_MAIN_BEGIN
 #include<clipPlaneFragment>
 #include<pbrBlockNormalGeometric>
+#ifdef BENTNORMAL
+vec3 bentNormalBaseW=normalW;
+#endif
 #include<bumpFragment>
+#ifdef BENTNORMAL
+#if defined(TANGENT) && defined(NORMAL) && BENTNORMALDIRECTUV==1 && (!defined(BUMP) || BUMPDIRECTUV==1) && !defined(NONUNIFORMSCALING) && !defined(THIN_INSTANCES)
+mat3 bentNormalTBN=vTBN;
+#else
+vec2 bentNormalUV=gl_FrontFacing ? vBentNormalUV : -vBentNormalUV;mat3 bentNormalTBN=cotangent_frame(bentNormalBaseW,vPositionW,bentNormalUV,vTangentSpaceParams);
+#endif
+vec3 bentNormalW=normalize(bentNormalTBN*(TEXRD(bentNormalSampler,vBentNormalUV+uvOffset).rgb*2.0-1.0));float bentNormalStrength=saturate(vBentNormalInfos.y);
+#endif
 #include<pbrBlockNormalFinal>
 albedoOpacityOutParams albedoOpacityOut;
 #ifdef ALBEDO
@@ -85886,7 +88104,7 @@ if (fragDepth==nearestDepth) {frontColor.rgb+=finalColor.rgb*finalColor.a*alphaM
 #include<pbrDebug>
 #define CUSTOM_FRAGMENT_MAIN_END
 }
-`, includes62, pbrPixelShader;
+`, includes68, pbrPixelShader;
 var init_pbr_fragment = __esm(() => {
   init_shaderStore();
   init_objectIdFunctions();
@@ -85963,8 +88181,8 @@ var init_pbr_fragment = __esm(() => {
   if (!ShaderStore.ShadersStore[name353]) {
     ShaderStore.ShadersStore[name353] = shader353;
   }
-  includes62 = [objectIdFunctions, prePassDeclaration, oitDeclaration, decalFragmentDeclaration, pbrFragmentDeclaration, sceneUboDeclaration, meshUboDeclaration, pbrUboDeclaration, mainUVVaryingDeclaration, pbrFragmentExtraDeclaration, lightFragmentDeclaration, lightUboDeclaration, samplerFragmentDeclaration, samplerFragmentAlternateDeclaration, pbrFragmentReflectionDeclaration, pbrFragmentSamplersDeclaration, imageProcessingDeclaration, clipPlaneFragmentDeclaration, logDepthDeclaration, fogFragmentDeclaration, textureRepetitionFunctions, helperFunctions, subSurfaceScatteringFunctions, importanceSampling, pbrHelperFunctions, imageProcessingFunctions, shadowsFragmentFunctions, harmonicsFunctions, ltcHelperFunctions, pbrDirectLightingSetupFunctions, pbrDirectLightingFalloffFunctions, pbrBRDFFunctions, hdrFilteringFunctions, pbrDirectLightingFunctions, pbrIBLFunctions, bumpFragmentMainFunctions, bumpFragmentFunctions, reflectionFunction, decalFragment, pbrBlockAlbedoOpacity, pbrBlockReflectivity, pbrBlockAmbientOcclusion, pbrBlockAlphaFresnel, pbrBlockAnisotropic, pbrBlockReflection, pbrBlockSheen, pbrBlockClearcoat, pbrBlockIridescence, pbrBlockSubSurface, clusteredLightingFunctions, pbrBlockReflectance0, pbrClusteredLightingFunctions, clipPlaneFragment, pbrBlockNormalGeometric, bumpFragment, pbrBlockNormalFinal, depthPrePass, pbrBlockLightmapInit, pbrBlockGeometryInfo, pbrBlockReflectance, pbrBlockDirectLighting, lightFragment, pbrBlockFinalLitComponents, pbrBlockFinalUnlitComponents, pbrBlockFinalColorComposition, logDepthFragment, fogFragment, pbrBlockImageProcessing, pbrBlockPrePass, oitFragment, pbrDebug];
-  for (const inc of includes62) {
+  includes68 = [objectIdFunctions, prePassDeclaration, oitDeclaration, decalFragmentDeclaration, pbrFragmentDeclaration, sceneUboDeclaration, meshUboDeclaration, pbrUboDeclaration, mainUVVaryingDeclaration, pbrFragmentExtraDeclaration, lightFragmentDeclaration, lightUboDeclaration, samplerFragmentDeclaration, samplerFragmentAlternateDeclaration, pbrFragmentReflectionDeclaration, pbrFragmentSamplersDeclaration, imageProcessingDeclaration, clipPlaneFragmentDeclaration, logDepthDeclaration, fogFragmentDeclaration, textureRepetitionFunctions, helperFunctions, subSurfaceScatteringFunctions, importanceSampling, pbrHelperFunctions, imageProcessingFunctions, shadowsFragmentFunctions, harmonicsFunctions, ltcHelperFunctions, pbrDirectLightingSetupFunctions, pbrDirectLightingFalloffFunctions, pbrBRDFFunctions, hdrFilteringFunctions, pbrDirectLightingFunctions, pbrIBLFunctions, bumpFragmentMainFunctions, bumpFragmentFunctions, reflectionFunction, decalFragment, pbrBlockAlbedoOpacity, pbrBlockReflectivity, pbrBlockAmbientOcclusion, pbrBlockAlphaFresnel, pbrBlockAnisotropic, pbrBlockReflection, pbrBlockSheen, pbrBlockClearcoat, pbrBlockIridescence, pbrBlockSubSurface, clusteredLightingFunctions, pbrBlockReflectance0, pbrClusteredLightingFunctions, clipPlaneFragment, pbrBlockNormalGeometric, bumpFragment, pbrBlockNormalFinal, depthPrePass, pbrBlockLightmapInit, pbrBlockGeometryInfo, pbrBlockReflectance, pbrBlockDirectLighting, lightFragment, pbrBlockFinalLitComponents, pbrBlockFinalUnlitComponents, pbrBlockFinalColorComposition, logDepthFragment, fogFragment, pbrBlockImageProcessing, pbrBlockPrePass, oitFragment, pbrDebug];
+  for (const inc of includes68) {
     if (!ShaderStore.IncludesShadersStore[inc.name]) {
       ShaderStore.IncludesShadersStore[inc.name] = inc.shader;
     }
@@ -85973,7 +88191,7 @@ var init_pbr_fragment = __esm(() => {
 });
 
 // ../../node_modules/@babylonjs/core/ShadersWGSL/ShadersInclude/pbrUboDeclaration.js
-var name354 = "pbrUboDeclaration", shader354 = `uniform vAlbedoInfos: vec2f;uniform vBaseWeightInfos: vec2f;uniform vBaseDiffuseRoughnessInfos: vec2f;uniform vAmbientInfos: vec4f;uniform vOpacityInfos: vec2f;uniform vEmissiveInfos: vec2f;uniform vLightmapInfos: vec2f;uniform vReflectivityInfos: vec3f;uniform vMicroSurfaceSamplerInfos: vec2f;uniform vBumpInfos: vec3f;uniform albedoMatrix: mat4x4f;uniform baseWeightMatrix: mat4x4f;uniform baseDiffuseRoughnessMatrix: mat4x4f;uniform ambientMatrix: mat4x4f;uniform opacityMatrix: mat4x4f;uniform emissiveMatrix: mat4x4f;uniform lightmapMatrix: mat4x4f;uniform reflectivityMatrix: mat4x4f;uniform microSurfaceSamplerMatrix: mat4x4f;uniform bumpMatrix: mat4x4f;uniform vTangentSpaceParams: vec2f;uniform vAlbedoColor: vec4f;uniform baseWeight: f32;uniform baseDiffuseRoughness: f32;uniform vLightingIntensity: vec4f;uniform pointSize: f32;uniform vReflectivityColor: vec4f;uniform vEmissiveColor: vec3f;uniform vAmbientColor: vec3f;uniform vDebugMode: vec2f;uniform vMetallicReflectanceFactors: vec4f;uniform vMetallicReflectanceInfos: vec2f;uniform metallicReflectanceMatrix: mat4x4f;uniform vReflectanceInfos: vec2f;uniform reflectanceMatrix: mat4x4f;uniform cameraInfo: vec4f;uniform vTextureRepetitionHexTilingParams: vec4f;uniform vReflectionInfos: vec2f;uniform reflectionMatrix: mat4x4f;uniform vReflectionMicrosurfaceInfos: vec3f;uniform vReflectionPosition: vec3f;uniform vReflectionSize: vec3f;uniform vReflectionFilteringInfo: vec2f;uniform vReflectionDominantDirection: vec3f;uniform vReflectionColor: vec3f;uniform vSphericalL00: vec3f;uniform vSphericalL1_1: vec3f;uniform vSphericalL10: vec3f;uniform vSphericalL11: vec3f;uniform vSphericalL2_2: vec3f;uniform vSphericalL2_1: vec3f;uniform vSphericalL20: vec3f;uniform vSphericalL21: vec3f;uniform vSphericalL22: vec3f;uniform vSphericalX: vec3f;uniform vSphericalY: vec3f;uniform vSphericalZ: vec3f;uniform vSphericalXX_ZZ: vec3f;uniform vSphericalYY_ZZ: vec3f;uniform vSphericalZZ: vec3f;uniform vSphericalXY: vec3f;uniform vSphericalYZ: vec3f;uniform vSphericalZX: vec3f;
+var name354 = "pbrUboDeclaration", shader354 = `uniform vAlbedoInfos: vec2f;uniform vBaseWeightInfos: vec2f;uniform vBaseDiffuseRoughnessInfos: vec2f;uniform vAmbientInfos: vec4f;uniform vBentNormalInfos: vec2f;uniform vOpacityInfos: vec2f;uniform vEmissiveInfos: vec2f;uniform vLightmapInfos: vec2f;uniform vReflectivityInfos: vec3f;uniform vMicroSurfaceSamplerInfos: vec2f;uniform vBumpInfos: vec3f;uniform albedoMatrix: mat4x4f;uniform baseWeightMatrix: mat4x4f;uniform baseDiffuseRoughnessMatrix: mat4x4f;uniform ambientMatrix: mat4x4f;uniform bentNormalMatrix: mat4x4f;uniform opacityMatrix: mat4x4f;uniform emissiveMatrix: mat4x4f;uniform lightmapMatrix: mat4x4f;uniform reflectivityMatrix: mat4x4f;uniform microSurfaceSamplerMatrix: mat4x4f;uniform bumpMatrix: mat4x4f;uniform vTangentSpaceParams: vec2f;uniform vAlbedoColor: vec4f;uniform baseWeight: f32;uniform baseDiffuseRoughness: f32;uniform vLightingIntensity: vec4f;uniform pointSize: f32;uniform vReflectivityColor: vec4f;uniform vEmissiveColor: vec3f;uniform vAmbientColor: vec3f;uniform vDebugMode: vec2f;uniform vMetallicReflectanceFactors: vec4f;uniform vMetallicReflectanceInfos: vec2f;uniform metallicReflectanceMatrix: mat4x4f;uniform vReflectanceInfos: vec2f;uniform reflectanceMatrix: mat4x4f;uniform cameraInfo: vec4f;uniform vTextureRepetitionHexTilingParams: vec4f;uniform vReflectionInfos: vec2f;uniform reflectionMatrix: mat4x4f;uniform vReflectionMicrosurfaceInfos: vec3f;uniform vReflectionPosition: vec3f;uniform vReflectionSize: vec3f;uniform vReflectionFilteringInfo: vec2f;uniform vReflectionDominantDirection: vec3f;uniform vReflectionColor: vec3f;uniform vSphericalL00: vec3f;uniform vSphericalL1_1: vec3f;uniform vSphericalL10: vec3f;uniform vSphericalL11: vec3f;uniform vSphericalL2_2: vec3f;uniform vSphericalL2_1: vec3f;uniform vSphericalL20: vec3f;uniform vSphericalL21: vec3f;uniform vSphericalL22: vec3f;uniform vSphericalX: vec3f;uniform vSphericalY: vec3f;uniform vSphericalZ: vec3f;uniform vSphericalXX_ZZ: vec3f;uniform vSphericalYY_ZZ: vec3f;uniform vSphericalZZ: vec3f;uniform vSphericalXY: vec3f;uniform vSphericalYZ: vec3f;uniform vSphericalZX: vec3f;
 #define ADDITIONAL_UBO_DECLARATION
 #include<sceneUboDeclaration>
 #include<meshUboDeclaration>
@@ -86053,6 +88271,7 @@ attribute color: vec4f;
 #include<samplerVertexDeclaration>(_DEFINENAME_,BASE_DIFFUSE_ROUGHNESS,_VARYINGNAME_,BaseDiffuseRoughness)
 #include<samplerVertexDeclaration>(_DEFINENAME_,DETAIL,_VARYINGNAME_,Detail)
 #include<samplerVertexDeclaration>(_DEFINENAME_,AMBIENT,_VARYINGNAME_,Ambient)
+#include<samplerVertexDeclaration>(_DEFINENAME_,BENTNORMAL,_VARYINGNAME_,BentNormal)
 #include<samplerVertexDeclaration>(_DEFINENAME_,OPACITY,_VARYINGNAME_,Opacity)
 #include<samplerVertexDeclaration>(_DEFINENAME_,EMISSIVE,_VARYINGNAME_,Emissive)
 #include<samplerVertexDeclaration>(_DEFINENAME_,LIGHTMAP,_VARYINGNAME_,Lightmap)
@@ -86237,6 +88456,7 @@ vertexOutputs.vMainUV2=uv2Updated;
 #include<samplerVertexImplementation>(_DEFINENAME_,BASE_DIFFUSE_ROUGHNESS,_VARYINGNAME_,BaseDiffuseRoughness,_MATRIXNAME_,baseDiffuseRoughness,_INFONAME_,BaseDiffuseRoughnessInfos.x)
 #include<samplerVertexImplementation>(_DEFINENAME_,DETAIL,_VARYINGNAME_,Detail,_MATRIXNAME_,detail,_INFONAME_,DetailInfos.x)
 #include<samplerVertexImplementation>(_DEFINENAME_,AMBIENT,_VARYINGNAME_,Ambient,_MATRIXNAME_,ambient,_INFONAME_,AmbientInfos.x)
+#include<samplerVertexImplementation>(_DEFINENAME_,BENTNORMAL,_VARYINGNAME_,BentNormal,_MATRIXNAME_,bentNormal,_INFONAME_,BentNormalInfos.x)
 #include<samplerVertexImplementation>(_DEFINENAME_,OPACITY,_VARYINGNAME_,Opacity,_MATRIXNAME_,opacity,_INFONAME_,OpacityInfos.x)
 #include<samplerVertexImplementation>(_DEFINENAME_,EMISSIVE,_VARYINGNAME_,Emissive,_MATRIXNAME_,emissive,_INFONAME_,EmissiveInfos.x)
 #include<samplerVertexImplementation>(_DEFINENAME_,LIGHTMAP,_VARYINGNAME_,Lightmap,_MATRIXNAME_,lightmap,_INFONAME_,LightmapInfos.x)
@@ -86276,7 +88496,7 @@ vertexOutputs.vMainUV2=uv2Updated;
 #include<vertexColorMixing>
 #include<logDepthVertex>
 #define CUSTOM_VERTEX_MAIN_END
-}`, includes63, pbrVertexShaderWGSL;
+}`, includes69, pbrVertexShaderWGSL;
 var init_pbr_vertex2 = __esm(() => {
   init_shaderStore();
   init_sceneUboDeclaration2();
@@ -86318,8 +88538,8 @@ var init_pbr_vertex2 = __esm(() => {
   if (!ShaderStore.ShadersStoreWGSL[name356]) {
     ShaderStore.ShadersStoreWGSL[name356] = shader356;
   }
-  includes63 = [sceneUboDeclarationWGSL, meshUboDeclarationWGSL, pbrUboDeclarationWGSL, uvAttributeDeclarationWGSL, mainUVVaryingDeclarationWGSL, helperFunctionsWGSL, pbrBRDFFunctionsWGSL, bonesDeclarationWGSL, bakedVertexAnimationDeclarationWGSL, instancesDeclarationWGSL, prePassVertexDeclarationWGSL, samplerVertexDeclarationWGSL, harmonicsFunctionsWGSL, bumpVertexDeclarationWGSL, clipPlaneVertexDeclarationWGSL, fogVertexDeclarationWGSL, lightVxUboDeclarationWGSL, morphTargetsVertexGlobalDeclarationWGSL, morphTargetsVertexDeclarationWGSL, logDepthDeclarationWGSL, vertexPullingDeclarationWGSL, vertexPullingVertexWGSL, morphTargetsVertexGlobalWGSL, morphTargetsVertexWGSL, instancesVertexWGSL, bonesVertexWGSL, bakedVertexAnimationWGSL, prePassVertexWGSL, uvVariableDeclarationWGSL, samplerVertexImplementationWGSL, bumpVertexWGSL, clipPlaneVertexWGSL, fogVertexWGSL, shadowsVertexWGSL, vertexColorMixingWGSL, logDepthVertexWGSL];
-  for (const inc of includes63) {
+  includes69 = [sceneUboDeclarationWGSL, meshUboDeclarationWGSL, pbrUboDeclarationWGSL, uvAttributeDeclarationWGSL, mainUVVaryingDeclarationWGSL, helperFunctionsWGSL, pbrBRDFFunctionsWGSL, bonesDeclarationWGSL, bakedVertexAnimationDeclarationWGSL, instancesDeclarationWGSL, prePassVertexDeclarationWGSL, samplerVertexDeclarationWGSL, harmonicsFunctionsWGSL, bumpVertexDeclarationWGSL, clipPlaneVertexDeclarationWGSL, fogVertexDeclarationWGSL, lightVxUboDeclarationWGSL, morphTargetsVertexGlobalDeclarationWGSL, morphTargetsVertexDeclarationWGSL, logDepthDeclarationWGSL, vertexPullingDeclarationWGSL, vertexPullingVertexWGSL, morphTargetsVertexGlobalWGSL, morphTargetsVertexWGSL, instancesVertexWGSL, bonesVertexWGSL, bakedVertexAnimationWGSL, prePassVertexWGSL, uvVariableDeclarationWGSL, samplerVertexImplementationWGSL, bumpVertexWGSL, clipPlaneVertexWGSL, fogVertexWGSL, shadowsVertexWGSL, vertexColorMixingWGSL, logDepthVertexWGSL];
+  for (const inc of includes69) {
     if (!ShaderStore.IncludesShadersStoreWGSL[inc.name]) {
       ShaderStore.IncludesShadersStoreWGSL[inc.name] = inc.shader;
     }
@@ -86425,6 +88645,7 @@ var name360 = "pbrFragmentSamplersDeclaration", shader360 = `#include<samplerFra
 #include<samplerFragmentDeclaration>(_DEFINENAME_,BASE_WEIGHT,_VARYINGNAME_,BaseWeight,_SAMPLERNAME_,baseWeight)
 #include<samplerFragmentDeclaration>(_DEFINENAME_,BASE_DIFFUSE_ROUGHNESS,_VARYINGNAME_,BaseDiffuseRoughness,_SAMPLERNAME_,baseDiffuseRoughness)
 #include<samplerFragmentDeclaration>(_DEFINENAME_,AMBIENT,_VARYINGNAME_,Ambient,_SAMPLERNAME_,ambient)
+#include<samplerFragmentDeclaration>(_DEFINENAME_,BENTNORMAL,_VARYINGNAME_,BentNormal,_SAMPLERNAME_,bentNormal)
 #include<samplerFragmentDeclaration>(_DEFINENAME_,OPACITY,_VARYINGNAME_,Opacity,_SAMPLERNAME_,opacity)
 #include<samplerFragmentDeclaration>(_DEFINENAME_,EMISSIVE,_VARYINGNAME_,Emissive,_SAMPLERNAME_,emissive)
 #include<samplerFragmentDeclaration>(_DEFINENAME_,LIGHTMAP,_VARYINGNAME_,Lightmap,_SAMPLERNAME_,lightmap)
@@ -86705,7 +88926,7 @@ var tangent: vec3f=select(vec3f(1.,0.,0.),vec3f(0.,0.,1.),abs(n.z)<0.999);tangen
 var maxLevel: f32=filteringInfo.y;var dim0: f32=filteringInfo.x;var omegaP: f32=(4.*PI)/(6.*dim0*dim0);var clampedAlbedo: vec3f=clamp(surfaceAlbedo,vec3f(0.1),vec3f(1.0));for(var i: u32=0u; i<NUM_SAMPLES; i++)
 {var Xi: vec2f=hammersley(i,NUM_SAMPLES);
 #ifdef IBL_CDF_FILTERING
-var T: vec2f;T.x=textureSampleLevel(icdfSampler,icdfSamplerSampler,vec2(Xi.x,0.0),0.0).x;T.y=textureSampleLevel(icdfSampler,icdfSamplerSampler,vec2(T.x,Xi.y),0.0).y;var Ls: vec3f=uv_to_normal(vec2f(1.0-fract(T.x+0.25),T.y));var NoL: f32=dot(n,Ls);var NoV: f32=dot(n,inputV);
+var T: vec2f;T.x=textureSampleLevel(icdfSampler,icdfSamplerSampler,vec2(Xi.x,0.0),0.0).x;T.y=textureSampleLevel(icdfSampler,icdfSamplerSampler,vec2(T.x,Xi.y),0.0).y;let icdfSize: vec2f=vec2f(textureDimensions(icdfSampler,0));T=(min(floor(T*icdfSize),icdfSize-vec2f(1.0))+vec2f(0.5))/icdfSize;var Ls: vec3f=uv_to_normal(vec2f(1.0-fract(T.x+0.25),T.y));var NoL: f32=dot(n,Ls);var NoV: f32=dot(n,inputV);
 #if BASE_DIFFUSE_MODEL==BRDF_DIFFUSE_MODEL_EON
 var LoV: f32=dot(Ls,inputV);
 #elif BASE_DIFFUSE_MODEL==BRDF_DIFFUSE_MODEL_BURLEY
@@ -87074,6 +89295,14 @@ fn getLinearLodFromRoughness(cubeMapDimensionPixels: f32,roughness: f32)->f32 {v
 #endif
 #if defined(ENVIRONMENTBRDF) && defined(RADIANCEOCCLUSION)
 fn environmentRadianceOcclusion(ambientOcclusion: f32,NdotVUnclamped: f32)->f32 {var temp: f32=NdotVUnclamped+ambientOcclusion;return saturate(temp*temp-1.0+ambientOcclusion);}
+#endif
+#if defined(BENTNORMAL) && defined(REFLECTION)
+fn bentNormalSGOverlap(axisDistanceSquared: f32,spread: f32,reflectionSpread: f32)->f32 {let distanceSquared: f32=clamp(axisDistanceSquared,0.0,4.0);let spreadProduct: f32=spread*reflectionSpread;let spreadDifference: f32=spread-reflectionSpread;let productLength: f32=sqrt(spreadDifference*spreadDifference+spreadProduct*(4.0-distanceSquared));let exponent: f32=-distanceSquared/max(productLength+spread+reflectionSpread,1e-30);let x: f32=2.0*productLength/max(spreadProduct,1e-30);var overlap: f32=spread*(1.0-exp(-x))/max(productLength,1e-30);if (x<0.01) {overlap=2.0*spread/max(spreadProduct,1e-30)*(1.0-x*(0.5-x/6.0));}
+return exp(exponent)*overlap;}
+fn bentNormalSGOcclusion(bentDistanceSquared: f32,normalDistanceSquared: f32,NdotV: f32,ambientOcclusion: f32,alphaG: f32)->f32 {let visibility: f32=saturate(ambientOcclusion);let coneCos: f32=sqrt(1.0-visibility);let visibilitySpread: f32=visibility/(1.0+coneCos);let reflectionSpread: f32=2.0*alphaG*alphaG*saturate(NdotV);let visible: f32=bentNormalSGOverlap(bentDistanceSquared,visibilitySpread,reflectionSpread);let hemisphere: f32=bentNormalSGOverlap(normalDistanceSquared,1.0,reflectionSpread);return min(1.0,visible/hemisphere);}
+fn environmentBentNormalOcclusion(bentNormal: vec3f,reflectionDirection: vec3f,normal: vec3f,NdotV: f32,ambientOcclusion: f32,alphaG: f32)->f32 {let visibility: f32=saturate(ambientOcclusion);if (visibility==0.0 || visibility==1.0) {return visibility;}
+let coneSin: f32=sqrt(visibility);let cosBentNormal: f32=dot(bentNormal,normal);var axis: vec3f=bentNormal;if (cosBentNormal<coneSin) {let tangent: vec3f=bentNormal-cosBentNormal*normal;let tangentLength: f32=length(tangent);axis=normal;if (tangentLength>1e-6) {axis=coneSin*normal+sqrt(1.0-visibility)*tangent/tangentLength;}}
+let bentDelta: vec3f=axis-reflectionDirection;let normalDelta: vec3f=normal-reflectionDirection;return bentNormalSGOcclusion(dot(bentDelta,bentDelta),dot(normalDelta,normalDelta),NdotV,visibility,alphaG);}
 #endif
 #if defined(ENVIRONMENTBRDF) && defined(HORIZONOCCLUSION)
 fn environmentHorizonOcclusion(view: vec3f,normal: vec3f,geometricNormal: vec3f)->f32 {var reflection: vec3f=reflect(view,normal);var temp: f32=saturate(1.0+1.1*dot(reflection,geometricNormal));return temp*temp;}
@@ -88759,13 +90988,22 @@ var faceNormal: vec3f=normalize(cross(dpdx(fragmentInputs.vPositionW),dpdy(fragm
 #if defined(TWOSIDEDLIGHTING)
 faceNormal=select(-faceNormal,faceNormal,fragmentInputs.frontFacing);
 #endif
+#ifdef BENTNORMAL
+bentNormalW*=sign(dot(normalW,faceNormal));
+#endif
 normalW*=sign(dot(normalW,faceNormal));
 #endif
 #if defined(TWOSIDEDLIGHTING) && defined(NORMAL)
 #if defined(MIRRORED)
 normalW=select(normalW,-normalW,fragmentInputs.frontFacing);
+#ifdef BENTNORMAL
+bentNormalW=select(bentNormalW,-bentNormalW,fragmentInputs.frontFacing);
+#endif
 #else
 normalW=select(-normalW,normalW,fragmentInputs.frontFacing);
+#ifdef BENTNORMAL
+bentNormalW=select(-bentNormalW,bentNormalW,fragmentInputs.frontFacing);
+#endif
 #endif
 #endif
 `, pbrBlockNormalFinalWGSL;
@@ -88839,7 +91077,7 @@ let metalEnvironmentReflectance: vec3f=vec3f(reflectivityOut.specularWeight)*get
 #else
 var colorSpecularEnvironmentReflectance=getReflectanceFromBRDFWithEnvLookup(clearcoatOut.specularEnvironmentR0,reflectivityOut.colorReflectanceF90,environmentBrdf);
 #endif
-#ifdef RADIANCEOCCLUSION
+#if defined(RADIANCEOCCLUSION) && !defined(BENTNORMAL)
 colorSpecularEnvironmentReflectance*=seo;
 #endif
 #ifdef HORIZONOCCLUSION
@@ -88958,7 +91196,17 @@ finalSpecularScaled*=sheenOut.sheenAlbedoScaling;
 #endif
 #endif
 #ifdef REFLECTION
-var finalRadiance: vec3f=reflectionOut.environmentRadiance.rgb;finalRadiance*=colorSpecularEnvironmentReflectance;;var finalRadianceScaled: vec3f=finalRadiance*uniforms.vLightingIntensity.z;
+var finalRadiance: vec3f=reflectionOut.environmentRadiance.rgb;finalRadiance*=colorSpecularEnvironmentReflectance;;
+#ifdef BENTNORMAL
+let bentAO: f32=saturate(getLuminance(aoOut.ambientOcclusionColor));
+#ifdef ANISOTROPIC
+let reflectedDirection: vec3f=reflect(-viewDirectionW,anisotropicOut.anisotropicNormal);
+#else
+let reflectedDirection: vec3f=reflect(-viewDirectionW,normalW);
+#endif
+finalRadiance*=mix(1.0,environmentBentNormalOcclusion(bentNormalW,reflectedDirection,normalW,NdotVUnclamped,bentAO,alphaG),bentNormalStrength);
+#endif
+var finalRadianceScaled: vec3f=finalRadiance*uniforms.vLightingIntensity.z;
 #if defined(ENVIRONMENTBRDF) && defined(MS_BRDF_ENERGY_CONSERVATION)
 finalRadianceScaled*=coloredEnergyConservationFactor;
 #endif
@@ -89479,7 +91727,18 @@ fn main(input: FragmentInputs)->FragmentOutputs {
 #define CUSTOM_FRAGMENT_MAIN_BEGIN
 #include<clipPlaneFragment>
 #include<pbrBlockNormalGeometric>
+#ifdef BENTNORMAL
+let bentNormalBaseW: vec3f=normalW;
+#endif
 #include<bumpFragment>
+#ifdef BENTNORMAL
+#if defined(TANGENT) && defined(NORMAL) && BENTNORMALDIRECTUV==1 && (!defined(BUMP) || BUMPDIRECTUV==1) && !defined(NONUNIFORMSCALING) && !defined(THIN_INSTANCES)
+let bentNormalTBN: mat3x3f=mat3x3f(input.vTBN0,input.vTBN1,input.vTBN2);
+#else
+let bentNormalUV: vec2f=select(-fragmentInputs.vBentNormalUV,fragmentInputs.vBentNormalUV,fragmentInputs.frontFacing);let bentNormalTBN: mat3x3f=cotangent_frame(bentNormalBaseW,input.vPositionW,bentNormalUV,uniforms.vTangentSpaceParams);
+#endif
+var bentNormalW: vec3f=normalize(bentNormalTBN*(TEXRD(bentNormalSampler,bentNormalSamplerSampler,fragmentInputs.vBentNormalUV+uvOffset).rgb*2.0-1.0));let bentNormalStrength: f32=saturate(uniforms.vBentNormalInfos.y);
+#endif
 #include<pbrBlockNormalFinal>
 var albedoOpacityOut: albedoOpacityOutParams;
 #ifdef ALBEDO
@@ -89997,7 +92256,7 @@ if (fragDepth==nearestDepth) {fragmentOutputs.frontColor=vec4f(fragmentOutputs.f
 #define CUSTOM_FRAGMENT_MAIN_END
 #endif
 }
-`, includes64, pbrPixelShaderWGSL;
+`, includes70, pbrPixelShaderWGSL;
 var init_pbr_fragment2 = __esm(() => {
   init_shaderStore();
   init_objectIdFunctions2();
@@ -90072,8 +92331,8 @@ var init_pbr_fragment2 = __esm(() => {
   if (!ShaderStore.ShadersStoreWGSL[name393]) {
     ShaderStore.ShadersStoreWGSL[name393] = shader393;
   }
-  includes64 = [objectIdFunctionsWGSL, prePassDeclarationWGSL, oitDeclarationWGSL, sceneUboDeclarationWGSL, meshUboDeclarationWGSL, pbrUboDeclarationWGSL, mainUVVaryingDeclarationWGSL, pbrFragmentExtraDeclarationWGSL, lightUboDeclarationWGSL, samplerFragmentDeclarationWGSL, samplerFragmentAlternateDeclarationWGSL, pbrFragmentReflectionDeclarationWGSL, pbrFragmentSamplersDeclarationWGSL, imageProcessingDeclarationWGSL, clipPlaneFragmentDeclarationWGSL, logDepthDeclarationWGSL, fogFragmentDeclarationWGSL, textureRepetitionFunctionsWGSL, helperFunctionsWGSL, subSurfaceScatteringFunctionsWGSL, importanceSamplingWGSL, pbrHelperFunctionsWGSL, imageProcessingFunctionsWGSL, shadowsFragmentFunctionsWGSL, harmonicsFunctionsWGSL, ltcHelperFunctionsWGSL, pbrDirectLightingSetupFunctionsWGSL, pbrDirectLightingFalloffFunctionsWGSL, pbrBRDFFunctionsWGSL, hdrFilteringFunctionsWGSL, clusteredLightingFunctionsWGSL, pbrBlockReflectance0WGSL, pbrClusteredLightingFunctionsWGSL, pbrDirectLightingFunctionsWGSL, pbrIBLFunctionsWGSL, bumpFragmentMainFunctionsWGSL, bumpFragmentFunctionsWGSL, reflectionFunctionWGSL, decalFragmentWGSL, pbrBlockAlbedoOpacityWGSL, pbrBlockReflectivityWGSL, pbrBlockAmbientOcclusionWGSL, pbrBlockAlphaFresnelWGSL, pbrBlockAnisotropicWGSL, pbrBlockReflectionWGSL, pbrBlockSheenWGSL, pbrBlockClearcoatWGSL, pbrBlockIridescenceWGSL, pbrBlockSubSurfaceWGSL, clipPlaneFragmentWGSL, pbrBlockNormalGeometricWGSL, bumpFragmentWGSL, pbrBlockNormalFinalWGSL, depthPrePassWGSL, pbrBlockLightmapInitWGSL, pbrBlockGeometryInfoWGSL, pbrBlockReflectanceWGSL, pbrBlockDirectLightingWGSL, lightFragmentWGSL, pbrBlockFinalLitComponentsWGSL, pbrBlockFinalUnlitComponentsWGSL, pbrBlockFinalColorCompositionWGSL, logDepthFragmentWGSL, fogFragmentWGSL, pbrBlockImageProcessingWGSL, meshBlendTagFragmentOutputWGSL, pbrBlockPrePassWGSL, oitFragmentWGSL, pbrDebugWGSL];
-  for (const inc of includes64) {
+  includes70 = [objectIdFunctionsWGSL, prePassDeclarationWGSL, oitDeclarationWGSL, sceneUboDeclarationWGSL, meshUboDeclarationWGSL, pbrUboDeclarationWGSL, mainUVVaryingDeclarationWGSL, pbrFragmentExtraDeclarationWGSL, lightUboDeclarationWGSL, samplerFragmentDeclarationWGSL, samplerFragmentAlternateDeclarationWGSL, pbrFragmentReflectionDeclarationWGSL, pbrFragmentSamplersDeclarationWGSL, imageProcessingDeclarationWGSL, clipPlaneFragmentDeclarationWGSL, logDepthDeclarationWGSL, fogFragmentDeclarationWGSL, textureRepetitionFunctionsWGSL, helperFunctionsWGSL, subSurfaceScatteringFunctionsWGSL, importanceSamplingWGSL, pbrHelperFunctionsWGSL, imageProcessingFunctionsWGSL, shadowsFragmentFunctionsWGSL, harmonicsFunctionsWGSL, ltcHelperFunctionsWGSL, pbrDirectLightingSetupFunctionsWGSL, pbrDirectLightingFalloffFunctionsWGSL, pbrBRDFFunctionsWGSL, hdrFilteringFunctionsWGSL, clusteredLightingFunctionsWGSL, pbrBlockReflectance0WGSL, pbrClusteredLightingFunctionsWGSL, pbrDirectLightingFunctionsWGSL, pbrIBLFunctionsWGSL, bumpFragmentMainFunctionsWGSL, bumpFragmentFunctionsWGSL, reflectionFunctionWGSL, decalFragmentWGSL, pbrBlockAlbedoOpacityWGSL, pbrBlockReflectivityWGSL, pbrBlockAmbientOcclusionWGSL, pbrBlockAlphaFresnelWGSL, pbrBlockAnisotropicWGSL, pbrBlockReflectionWGSL, pbrBlockSheenWGSL, pbrBlockClearcoatWGSL, pbrBlockIridescenceWGSL, pbrBlockSubSurfaceWGSL, clipPlaneFragmentWGSL, pbrBlockNormalGeometricWGSL, bumpFragmentWGSL, pbrBlockNormalFinalWGSL, depthPrePassWGSL, pbrBlockLightmapInitWGSL, pbrBlockGeometryInfoWGSL, pbrBlockReflectanceWGSL, pbrBlockDirectLightingWGSL, lightFragmentWGSL, pbrBlockFinalLitComponentsWGSL, pbrBlockFinalUnlitComponentsWGSL, pbrBlockFinalColorCompositionWGSL, logDepthFragmentWGSL, fogFragmentWGSL, pbrBlockImageProcessingWGSL, meshBlendTagFragmentOutputWGSL, pbrBlockPrePassWGSL, oitFragmentWGSL, pbrDebugWGSL];
+  for (const inc of includes70) {
     if (!ShaderStore.IncludesShadersStoreWGSL[inc.name]) {
       ShaderStore.IncludesShadersStoreWGSL[inc.name] = inc.shader;
     }
@@ -90297,7 +92556,7 @@ vertexOutputs.vEnvironmentIrradiance=computeEnvironmentIrradiance(reflectionVect
 #endif
 #endif
 }
-`, includes65, geometryVertexShaderWGSL;
+`, includes71, geometryVertexShaderWGSL;
 var init_geometry_vertex = __esm(() => {
   init_shaderStore();
   init_bonesDeclaration();
@@ -90318,8 +92577,8 @@ var init_geometry_vertex = __esm(() => {
   if (!ShaderStore.ShadersStoreWGSL[name394]) {
     ShaderStore.ShadersStoreWGSL[name394] = shader394;
   }
-  includes65 = [bonesDeclarationWGSL, bakedVertexAnimationDeclarationWGSL, morphTargetsVertexGlobalDeclarationWGSL, morphTargetsVertexDeclarationWGSL, instancesDeclarationWGSL, sceneUboDeclarationWGSL, clipPlaneVertexDeclarationWGSL, harmonicsFunctionsWGSL, morphTargetsVertexGlobalWGSL, morphTargetsVertexWGSL, instancesVertexWGSL, bonesVertexWGSL, bakedVertexAnimationWGSL, clipPlaneVertexWGSL, bumpVertexWGSL];
-  for (const inc of includes65) {
+  includes71 = [bonesDeclarationWGSL, bakedVertexAnimationDeclarationWGSL, morphTargetsVertexGlobalDeclarationWGSL, morphTargetsVertexDeclarationWGSL, instancesDeclarationWGSL, sceneUboDeclarationWGSL, clipPlaneVertexDeclarationWGSL, harmonicsFunctionsWGSL, morphTargetsVertexGlobalWGSL, morphTargetsVertexWGSL, instancesVertexWGSL, bonesVertexWGSL, bakedVertexAnimationWGSL, clipPlaneVertexWGSL, bumpVertexWGSL];
+  for (const inc of includes71) {
     if (!ShaderStore.IncludesShadersStoreWGSL[inc.name]) {
       ShaderStore.IncludesShadersStoreWGSL[inc.name] = inc.shader;
     }
@@ -91032,7 +93291,7 @@ fragmentOutputs.fragData7=fragData[7];
 #endif
 #endif
 }
-`, includes66, geometryPixelShaderWGSL;
+`, includes72, geometryPixelShaderWGSL;
 var init_geometry_fragment = __esm(() => {
   init_shaderStore();
   init_objectIdFunctions2();
@@ -91056,8 +93315,8 @@ var init_geometry_fragment = __esm(() => {
   if (!ShaderStore.ShadersStoreWGSL[name400]) {
     ShaderStore.ShadersStoreWGSL[name400] = shader400;
   }
-  includes66 = [objectIdFunctionsWGSL, clipPlaneFragmentDeclarationWGSL, bumpFragmentMainFunctionsWGSL, samplerFragmentDeclarationWGSL, bumpFragmentFunctionsWGSL, helperFunctionsWGSL, pbrFragmentReflectionDeclarationWGSL, sceneUboDeclarationWGSL, pbrBRDFFunctionsWGSL, openpbrDielectricReflectanceWGSL, pbrIBLFunctionsWGSL, reflectionFunctionWGSL, openpbrGeometryInfoWGSL, openpbrIblFunctionsWGSL, clipPlaneFragmentWGSL, bumpFragmentWGSL, openpbrSubsurfaceLayerDataWGSL, openpbrTransmissionLayerDataWGSL];
-  for (const inc of includes66) {
+  includes72 = [objectIdFunctionsWGSL, clipPlaneFragmentDeclarationWGSL, bumpFragmentMainFunctionsWGSL, samplerFragmentDeclarationWGSL, bumpFragmentFunctionsWGSL, helperFunctionsWGSL, pbrFragmentReflectionDeclarationWGSL, sceneUboDeclarationWGSL, pbrBRDFFunctionsWGSL, openpbrDielectricReflectanceWGSL, pbrIBLFunctionsWGSL, reflectionFunctionWGSL, openpbrGeometryInfoWGSL, openpbrIblFunctionsWGSL, clipPlaneFragmentWGSL, bumpFragmentWGSL, openpbrSubsurfaceLayerDataWGSL, openpbrTransmissionLayerDataWGSL];
+  for (const inc of includes72) {
     if (!ShaderStore.IncludesShadersStoreWGSL[inc.name]) {
       ShaderStore.IncludesShadersStoreWGSL[inc.name] = inc.shader;
     }
@@ -91304,7 +93563,7 @@ vEnvironmentIrradiance=computeEnvironmentIrradiance(reflectionVector)*vReflectio
 #endif
 #endif
 }
-`, includes67, geometryVertexShader;
+`, includes73, geometryVertexShader;
 var init_geometry_vertex2 = __esm(() => {
   init_shaderStore();
   init_bonesDeclaration2();
@@ -91327,8 +93586,8 @@ var init_geometry_vertex2 = __esm(() => {
   if (!ShaderStore.ShadersStore[name403]) {
     ShaderStore.ShadersStore[name403] = shader403;
   }
-  includes67 = [bonesDeclaration, bakedVertexAnimationDeclaration, morphTargetsVertexGlobalDeclaration, morphTargetsVertexDeclaration, instancesDeclaration, geometryVertexDeclaration, sceneUboDeclaration, geometryUboDeclaration, clipPlaneVertexDeclaration, harmonicsFunctions, morphTargetsVertexGlobal, morphTargetsVertex, instancesVertex, bonesVertex, bakedVertexAnimation, clipPlaneVertex, bumpVertex];
-  for (const inc of includes67) {
+  includes73 = [bonesDeclaration, bakedVertexAnimationDeclaration, morphTargetsVertexGlobalDeclaration, morphTargetsVertexDeclaration, instancesDeclaration, geometryVertexDeclaration, sceneUboDeclaration, geometryUboDeclaration, clipPlaneVertexDeclaration, harmonicsFunctions, morphTargetsVertexGlobal, morphTargetsVertex, instancesVertex, bonesVertex, bakedVertexAnimation, clipPlaneVertex, bumpVertex];
+  for (const inc of includes73) {
     if (!ShaderStore.IncludesShadersStore[inc.name]) {
       ShaderStore.IncludesShadersStore[inc.name] = inc.shader;
     }
@@ -92078,7 +94337,7 @@ irradiance_alpha=min(subsurface_weight+transmission_weight,1.0);
 WRITE_GEOMETRY_FRAGMENT_OUTPUT(IRRADIANCE_INDEX,vec4(irradiance,irradiance_alpha));
 #endif
 }
-`, includes68, geometryPixelShader;
+`, includes74, geometryPixelShader;
 var init_geometry_fragment2 = __esm(() => {
   init_shaderStore();
   init_objectIdFunctions();
@@ -92104,8 +94363,8 @@ var init_geometry_fragment2 = __esm(() => {
   if (!ShaderStore.ShadersStore[name410]) {
     ShaderStore.ShadersStore[name410] = shader410;
   }
-  includes68 = [objectIdFunctions, clipPlaneFragmentDeclaration, mrtFragmentDeclaration, bumpFragmentMainFunctions, samplerFragmentDeclaration, bumpFragmentFunctions, helperFunctions, pbrFragmentReflectionDeclaration, sceneFragmentDeclaration, sceneUboDeclaration, pbrBRDFFunctions, openpbrDielectricReflectance, pbrIBLFunctions, reflectionFunction, openpbrGeometryInfo, openpbrIblFunctions, clipPlaneFragment, bumpFragment, openpbrSubsurfaceLayerData, openpbrTransmissionLayerData];
-  for (const inc of includes68) {
+  includes74 = [objectIdFunctions, clipPlaneFragmentDeclaration, mrtFragmentDeclaration, bumpFragmentMainFunctions, samplerFragmentDeclaration, bumpFragmentFunctions, helperFunctions, pbrFragmentReflectionDeclaration, sceneFragmentDeclaration, sceneUboDeclaration, pbrBRDFFunctions, openpbrDielectricReflectance, pbrIBLFunctions, reflectionFunction, openpbrGeometryInfo, openpbrIblFunctions, clipPlaneFragment, bumpFragment, openpbrSubsurfaceLayerData, openpbrTransmissionLayerData];
+  for (const inc of includes74) {
     if (!ShaderStore.IncludesShadersStore[inc.name]) {
       ShaderStore.IncludesShadersStore[inc.name] = inc.shader;
     }
@@ -92533,7 +94792,7 @@ gl_PointSize=pointSize;
 #include<logDepthVertex>
 #define CUSTOM_VERTEX_MAIN_END
 }
-`, includes69, openpbrVertexShader;
+`, includes75, openpbrVertexShader;
 var init_openpbr_vertex = __esm(() => {
   init_shaderStore();
   init_sceneVertexDeclaration();
@@ -92577,8 +94836,8 @@ var init_openpbr_vertex = __esm(() => {
   if (!ShaderStore.ShadersStore[name415]) {
     ShaderStore.ShadersStore[name415] = shader415;
   }
-  includes69 = [sceneVertexDeclaration, decalVertexDeclaration, openpbrVertexDeclaration, sceneUboDeclaration, meshUboDeclaration, openpbrUboDeclaration, uvAttributeDeclaration, mainUVVaryingDeclaration, helperFunctions, pbrBRDFFunctions, bonesDeclaration, bakedVertexAnimationDeclaration, instancesDeclaration, prePassVertexDeclaration, samplerVertexDeclaration, harmonicsFunctions, openpbrNormalMapVertexDeclaration, clipPlaneVertexDeclaration, fogVertexDeclaration, lightVxFragmentDeclaration, lightVxUboDeclaration, morphTargetsVertexGlobalDeclaration, morphTargetsVertexDeclaration, logDepthDeclaration, morphTargetsVertexGlobal, morphTargetsVertex, instancesVertex, bonesVertex, bakedVertexAnimation, prePassVertex, uvVariableDeclaration, samplerVertexImplementation, openpbrNormalMapVertex, clipPlaneVertex, fogVertex, shadowsVertex, vertexColorMixing, logDepthVertex];
-  for (const inc of includes69) {
+  includes75 = [sceneVertexDeclaration, decalVertexDeclaration, openpbrVertexDeclaration, sceneUboDeclaration, meshUboDeclaration, openpbrUboDeclaration, uvAttributeDeclaration, mainUVVaryingDeclaration, helperFunctions, pbrBRDFFunctions, bonesDeclaration, bakedVertexAnimationDeclaration, instancesDeclaration, prePassVertexDeclaration, samplerVertexDeclaration, harmonicsFunctions, openpbrNormalMapVertexDeclaration, clipPlaneVertexDeclaration, fogVertexDeclaration, lightVxFragmentDeclaration, lightVxUboDeclaration, morphTargetsVertexGlobalDeclaration, morphTargetsVertexDeclaration, logDepthDeclaration, morphTargetsVertexGlobal, morphTargetsVertex, instancesVertex, bonesVertex, bakedVertexAnimation, prePassVertex, uvVariableDeclaration, samplerVertexImplementation, openpbrNormalMapVertex, clipPlaneVertex, fogVertex, shadowsVertex, vertexColorMixing, logDepthVertex];
+  for (const inc of includes75) {
     if (!ShaderStore.IncludesShadersStore[inc.name]) {
       ShaderStore.IncludesShadersStore[inc.name] = inc.shader;
     }
@@ -94355,7 +96614,7 @@ if (fragDepth==nearestDepth) {frontColor.rgb+=finalColor.rgb*finalColor.a*alphaM
 #include<pbrDebug>
 #define CUSTOM_FRAGMENT_MAIN_END
 }
-`, includes70, openpbrPixelShader;
+`, includes76, openpbrPixelShader;
 var init_openpbr_fragment = __esm(() => {
   init_shaderStore();
   init_objectIdFunctions();
@@ -94427,8 +96686,8 @@ var init_openpbr_fragment = __esm(() => {
   if (!ShaderStore.ShadersStore[name435]) {
     ShaderStore.ShadersStore[name435] = shader435;
   }
-  includes70 = [objectIdFunctions, prePassDeclaration, oitDeclaration, sceneFragmentDeclaration, decalFragmentDeclaration, openpbrFragmentDeclaration, sceneUboDeclaration, meshUboDeclaration, openpbrUboDeclaration, mainUVVaryingDeclaration, pbrFragmentExtraDeclaration, lightFragmentDeclaration, lightUboDeclaration, samplerFragmentDeclaration, pbrFragmentReflectionDeclaration, openpbrFragmentSamplersDeclaration, imageProcessingDeclaration, clipPlaneFragmentDeclaration, logDepthDeclaration, fogFragmentDeclaration, textureRepetitionFunctions, helperFunctions, subSurfaceScatteringFunctions, importanceSampling, pbrHelperFunctions, imageProcessingFunctions, shadowsFragmentFunctions, harmonicsFunctions, ltcHelperFunctions, pbrDirectLightingSetupFunctions, pbrDirectLightingFalloffFunctions, pbrBRDFFunctions, hdrFilteringFunctions, pbrDirectLightingFunctions, pbrIBLFunctions, openpbrNormalMapFragmentMainFunctions, openpbrNormalMapFragmentFunctions, reflectionFunction, openpbrDielectricReflectance, openpbrConductorReflectance, openpbrAmbientOcclusionFunctions, openpbrGeometryInfo, openpbrIblFunctions, openpbrVolumeFunctions, clipPlaneFragment, pbrBlockNormalGeometric, openpbrNormalMapFragment, openpbrBlockNormalFinal, openpbrBaseLayerData, openpbrTransmissionLayerData, openpbrSubsurfaceLayerData, openpbrCoatLayerData, openpbrThinFilmLayerData, openpbrFuzzLayerData, openpbrAmbientOcclusionData, depthPrePass, openpbrBackgroundTransmission, openpbrEnvironmentLighting, openpbrDirectLightingInit, openpbrDirectLighting, logDepthFragment, fogFragment, pbrBlockImageProcessing, openpbrBlockPrePass, oitFragment, pbrDebug];
-  for (const inc of includes70) {
+  includes76 = [objectIdFunctions, prePassDeclaration, oitDeclaration, sceneFragmentDeclaration, decalFragmentDeclaration, openpbrFragmentDeclaration, sceneUboDeclaration, meshUboDeclaration, openpbrUboDeclaration, mainUVVaryingDeclaration, pbrFragmentExtraDeclaration, lightFragmentDeclaration, lightUboDeclaration, samplerFragmentDeclaration, pbrFragmentReflectionDeclaration, openpbrFragmentSamplersDeclaration, imageProcessingDeclaration, clipPlaneFragmentDeclaration, logDepthDeclaration, fogFragmentDeclaration, textureRepetitionFunctions, helperFunctions, subSurfaceScatteringFunctions, importanceSampling, pbrHelperFunctions, imageProcessingFunctions, shadowsFragmentFunctions, harmonicsFunctions, ltcHelperFunctions, pbrDirectLightingSetupFunctions, pbrDirectLightingFalloffFunctions, pbrBRDFFunctions, hdrFilteringFunctions, pbrDirectLightingFunctions, pbrIBLFunctions, openpbrNormalMapFragmentMainFunctions, openpbrNormalMapFragmentFunctions, reflectionFunction, openpbrDielectricReflectance, openpbrConductorReflectance, openpbrAmbientOcclusionFunctions, openpbrGeometryInfo, openpbrIblFunctions, openpbrVolumeFunctions, clipPlaneFragment, pbrBlockNormalGeometric, openpbrNormalMapFragment, openpbrBlockNormalFinal, openpbrBaseLayerData, openpbrTransmissionLayerData, openpbrSubsurfaceLayerData, openpbrCoatLayerData, openpbrThinFilmLayerData, openpbrFuzzLayerData, openpbrAmbientOcclusionData, depthPrePass, openpbrBackgroundTransmission, openpbrEnvironmentLighting, openpbrDirectLightingInit, openpbrDirectLighting, logDepthFragment, fogFragment, pbrBlockImageProcessing, openpbrBlockPrePass, oitFragment, pbrDebug];
+  for (const inc of includes76) {
     if (!ShaderStore.IncludesShadersStore[inc.name]) {
       ShaderStore.IncludesShadersStore[inc.name] = inc.shader;
     }
@@ -94729,7 +96988,7 @@ vertexOutputs.vMainUV2=uv2Updated;
 #include<vertexColorMixing>
 #include<logDepthVertex>
 #define CUSTOM_VERTEX_MAIN_END
-}`, includes71, openpbrVertexShaderWGSL;
+}`, includes77, openpbrVertexShaderWGSL;
 var init_openpbr_vertex2 = __esm(() => {
   init_shaderStore();
   init_sceneUboDeclaration2();
@@ -94771,8 +97030,8 @@ var init_openpbr_vertex2 = __esm(() => {
   if (!ShaderStore.ShadersStoreWGSL[name439]) {
     ShaderStore.ShadersStoreWGSL[name439] = shader439;
   }
-  includes71 = [sceneUboDeclarationWGSL, meshUboDeclarationWGSL, openpbrUboDeclarationWGSL, uvAttributeDeclarationWGSL, mainUVVaryingDeclarationWGSL, helperFunctionsWGSL, pbrBRDFFunctionsWGSL, bonesDeclarationWGSL, bakedVertexAnimationDeclarationWGSL, instancesDeclarationWGSL, prePassVertexDeclarationWGSL, samplerVertexDeclarationWGSL, harmonicsFunctionsWGSL, openpbrNormalMapVertexDeclarationWGSL, clipPlaneVertexDeclarationWGSL, fogVertexDeclarationWGSL, lightVxUboDeclarationWGSL, morphTargetsVertexGlobalDeclarationWGSL, morphTargetsVertexDeclarationWGSL, logDepthDeclarationWGSL, vertexPullingDeclarationWGSL, vertexPullingVertexWGSL, morphTargetsVertexGlobalWGSL, morphTargetsVertexWGSL, instancesVertexWGSL, bonesVertexWGSL, bakedVertexAnimationWGSL, prePassVertexWGSL, uvVariableDeclarationWGSL, samplerVertexImplementationWGSL, openpbrNormalMapVertexWGSL, clipPlaneVertexWGSL, fogVertexWGSL, shadowsVertexWGSL, vertexColorMixingWGSL, logDepthVertexWGSL];
-  for (const inc of includes71) {
+  includes77 = [sceneUboDeclarationWGSL, meshUboDeclarationWGSL, openpbrUboDeclarationWGSL, uvAttributeDeclarationWGSL, mainUVVaryingDeclarationWGSL, helperFunctionsWGSL, pbrBRDFFunctionsWGSL, bonesDeclarationWGSL, bakedVertexAnimationDeclarationWGSL, instancesDeclarationWGSL, prePassVertexDeclarationWGSL, samplerVertexDeclarationWGSL, harmonicsFunctionsWGSL, openpbrNormalMapVertexDeclarationWGSL, clipPlaneVertexDeclarationWGSL, fogVertexDeclarationWGSL, lightVxUboDeclarationWGSL, morphTargetsVertexGlobalDeclarationWGSL, morphTargetsVertexDeclarationWGSL, logDepthDeclarationWGSL, vertexPullingDeclarationWGSL, vertexPullingVertexWGSL, morphTargetsVertexGlobalWGSL, morphTargetsVertexWGSL, instancesVertexWGSL, bonesVertexWGSL, bakedVertexAnimationWGSL, prePassVertexWGSL, uvVariableDeclarationWGSL, samplerVertexImplementationWGSL, openpbrNormalMapVertexWGSL, clipPlaneVertexWGSL, fogVertexWGSL, shadowsVertexWGSL, vertexColorMixingWGSL, logDepthVertexWGSL];
+  for (const inc of includes77) {
     if (!ShaderStore.IncludesShadersStoreWGSL[inc.name]) {
       ShaderStore.IncludesShadersStoreWGSL[inc.name] = inc.shader;
     }
@@ -96373,7 +98632,7 @@ if (fragDepth==nearestDepth) {fragmentOutputs.frontColor=vec4f(fragmentOutputs.f
 #define CUSTOM_FRAGMENT_MAIN_END
 #endif
 }
-`, includes72, openpbrPixelShaderWGSL;
+`, includes78, openpbrPixelShaderWGSL;
 var init_openpbr_fragment2 = __esm(() => {
   init_shaderStore();
   init_objectIdFunctions2();
@@ -96445,8 +98704,8 @@ var init_openpbr_fragment2 = __esm(() => {
   if (!ShaderStore.ShadersStoreWGSL[name458]) {
     ShaderStore.ShadersStoreWGSL[name458] = shader458;
   }
-  includes72 = [objectIdFunctionsWGSL, prePassDeclarationWGSL, oitDeclarationWGSL, sceneUboDeclarationWGSL, meshUboDeclarationWGSL, openpbrUboDeclarationWGSL, mainUVVaryingDeclarationWGSL, pbrFragmentExtraDeclarationWGSL, lightUboDeclarationWGSL, samplerFragmentDeclarationWGSL, pbrFragmentReflectionDeclarationWGSL, openpbrFragmentSamplersDeclarationWGSL, imageProcessingDeclarationWGSL, clipPlaneFragmentDeclarationWGSL, logDepthDeclarationWGSL, fogFragmentDeclarationWGSL, textureRepetitionFunctionsWGSL, helperFunctionsWGSL, subSurfaceScatteringFunctionsWGSL, importanceSamplingWGSL, pbrHelperFunctionsWGSL, imageProcessingFunctionsWGSL, shadowsFragmentFunctionsWGSL, harmonicsFunctionsWGSL, ltcHelperFunctionsWGSL, pbrDirectLightingSetupFunctionsWGSL, pbrDirectLightingFalloffFunctionsWGSL, pbrBRDFFunctionsWGSL, hdrFilteringFunctionsWGSL, clusteredLightingFunctionsWGSL, pbrBlockReflectance0WGSL, pbrClusteredLightingFunctionsWGSL, pbrDirectLightingFunctionsWGSL, pbrIBLFunctionsWGSL, openpbrNormalMapFragmentMainFunctionsWGSL, openpbrNormalMapFragmentFunctionsWGSL, reflectionFunctionWGSL, openpbrDielectricReflectanceWGSL, openpbrConductorReflectanceWGSL, openpbrAmbientOcclusionFunctionsWGSL, openpbrGeometryInfoWGSL, openpbrIblFunctionsWGSL, openpbrVolumeFunctionsWGSL, clipPlaneFragmentWGSL, pbrBlockNormalGeometricWGSL, openpbrNormalMapFragmentWGSL, openpbrBlockNormalFinalWGSL, openpbrBaseLayerDataWGSL, openpbrTransmissionLayerDataWGSL, openpbrSubsurfaceLayerDataWGSL, openpbrCoatLayerDataWGSL, openpbrThinFilmLayerDataWGSL, openpbrFuzzLayerDataWGSL, openpbrAmbientOcclusionDataWGSL, depthPrePassWGSL, openpbrBackgroundTransmissionWGSL, openpbrEnvironmentLightingWGSL, openpbrDirectLightingInitWGSL, openpbrDirectLightingWGSL, logDepthFragmentWGSL, fogFragmentWGSL, pbrBlockImageProcessingWGSL, meshBlendTagFragmentOutputWGSL, openpbrBlockPrePassWGSL, oitFragmentWGSL, pbrDebugWGSL];
-  for (const inc of includes72) {
+  includes78 = [objectIdFunctionsWGSL, prePassDeclarationWGSL, oitDeclarationWGSL, sceneUboDeclarationWGSL, meshUboDeclarationWGSL, openpbrUboDeclarationWGSL, mainUVVaryingDeclarationWGSL, pbrFragmentExtraDeclarationWGSL, lightUboDeclarationWGSL, samplerFragmentDeclarationWGSL, pbrFragmentReflectionDeclarationWGSL, openpbrFragmentSamplersDeclarationWGSL, imageProcessingDeclarationWGSL, clipPlaneFragmentDeclarationWGSL, logDepthDeclarationWGSL, fogFragmentDeclarationWGSL, textureRepetitionFunctionsWGSL, helperFunctionsWGSL, subSurfaceScatteringFunctionsWGSL, importanceSamplingWGSL, pbrHelperFunctionsWGSL, imageProcessingFunctionsWGSL, shadowsFragmentFunctionsWGSL, harmonicsFunctionsWGSL, ltcHelperFunctionsWGSL, pbrDirectLightingSetupFunctionsWGSL, pbrDirectLightingFalloffFunctionsWGSL, pbrBRDFFunctionsWGSL, hdrFilteringFunctionsWGSL, clusteredLightingFunctionsWGSL, pbrBlockReflectance0WGSL, pbrClusteredLightingFunctionsWGSL, pbrDirectLightingFunctionsWGSL, pbrIBLFunctionsWGSL, openpbrNormalMapFragmentMainFunctionsWGSL, openpbrNormalMapFragmentFunctionsWGSL, reflectionFunctionWGSL, openpbrDielectricReflectanceWGSL, openpbrConductorReflectanceWGSL, openpbrAmbientOcclusionFunctionsWGSL, openpbrGeometryInfoWGSL, openpbrIblFunctionsWGSL, openpbrVolumeFunctionsWGSL, clipPlaneFragmentWGSL, pbrBlockNormalGeometricWGSL, openpbrNormalMapFragmentWGSL, openpbrBlockNormalFinalWGSL, openpbrBaseLayerDataWGSL, openpbrTransmissionLayerDataWGSL, openpbrSubsurfaceLayerDataWGSL, openpbrCoatLayerDataWGSL, openpbrThinFilmLayerDataWGSL, openpbrFuzzLayerDataWGSL, openpbrAmbientOcclusionDataWGSL, depthPrePassWGSL, openpbrBackgroundTransmissionWGSL, openpbrEnvironmentLightingWGSL, openpbrDirectLightingInitWGSL, openpbrDirectLightingWGSL, logDepthFragmentWGSL, fogFragmentWGSL, pbrBlockImageProcessingWGSL, meshBlendTagFragmentOutputWGSL, openpbrBlockPrePassWGSL, oitFragmentWGSL, pbrDebugWGSL];
+  for (const inc of includes78) {
     if (!ShaderStore.IncludesShadersStoreWGSL[inc.name]) {
       ShaderStore.IncludesShadersStoreWGSL[inc.name] = inc.shader;
     }
@@ -96766,15 +99025,15 @@ vec4f(shadowAccum/sampleWeight,specShadowAccum/sampleWeight,heat/sampleWeight,1.
 fragmentOutputs.color=vec4f(shadowAccum/sampleWeight,specShadowAccum/sampleWeight,0.0,1.0);
 #endif
 #endif
-}`, includes73, iblShadowVoxelTracingPixelShaderWGSL;
+}`, includes79, iblShadowVoxelTracingPixelShaderWGSL;
 var init_iblShadowVoxelTracing_fragment = __esm(() => {
   init_shaderStore();
   init_helperFunctions2();
   if (!ShaderStore.ShadersStoreWGSL[name463]) {
     ShaderStore.ShadersStoreWGSL[name463] = shader463;
   }
-  includes73 = [helperFunctionsWGSL];
-  for (const inc of includes73) {
+  includes79 = [helperFunctionsWGSL];
+  for (const inc of includes79) {
     if (!ShaderStore.IncludesShadersStoreWGSL[inc.name]) {
       ShaderStore.IncludesShadersStoreWGSL[inc.name] = inc.shader;
     }
@@ -96968,7 +99227,7 @@ abs(2.0*noise.z-1.0));opacity=max(opacity,ssShadow);
 #ifdef COLOR_SHADOWS
 vec3 light=pdf<1e-6 ? vec3(0.0) : vec3(cosNL)/vec3(pdf)*ibl;shadowedLight+=light*opacity;totalLight+=light;
 #else
-float rcos=(1.0-cosNL);shadowAccum+=(1.0-opacity*(1.0-pow(rcos,8.0)));sampleWeight+=1.0;vec3 VR=-(viewMtx*vec4(reflect(-L.xyz,N),0.0)).xyz;specShadowAccum+=max(1.0-(opacity*pow(VR.z,8.0)),0.0);
+float rcos=(1.0-cosNL);shadowAccum+=(1.0-opacity*(1.0-pow(rcos,8.0)));sampleWeight+=1.0;vec3 VR=abs((viewMtx*vec4(reflect(-L.xyz,N),0.0)).xyz);specShadowAccum+=max(1.0-(opacity*pow(VR.z,8.0)),0.0);
 #endif
 }
 noise.z=fract(noise.z+GOLD);}
@@ -96982,15 +99241,15 @@ specShadowAccum/float(sampleWeight),heat/float(sampleWeight),1.0);
 gl_FragColor=vec4(shadowAccum/float(sampleWeight),specShadowAccum/float(sampleWeight),0.0,1.0);
 #endif
 #endif
-}`, includes74, iblShadowVoxelTracingPixelShader;
+}`, includes80, iblShadowVoxelTracingPixelShader;
 var init_iblShadowVoxelTracing_fragment2 = __esm(() => {
   init_shaderStore();
   init_helperFunctions();
   if (!ShaderStore.ShadersStore[name464]) {
     ShaderStore.ShadersStore[name464] = shader464;
   }
-  includes74 = [helperFunctions];
-  for (const inc of includes74) {
+  includes80 = [helperFunctions];
+  for (const inc of includes80) {
     if (!ShaderStore.IncludesShadersStore[inc.name]) {
       ShaderStore.IncludesShadersStore[inc.name] = inc.shader;
     }
@@ -97164,15 +99423,15 @@ let vidx: u32=coord.x+coord.y*size.x+coord.z*size.x*size.y;voxelOpacityAtomicMax
 textureStore(voxel_storage,vec3<i32>(coord),vec4f(1.0,1.0,1.0,1.0));
 #endif
 fragmentOutputs.color=vec4<f32>(vec3<f32>(normPos),1.);}
-`, includes75, iblVoxelGridPixelShaderWGSL;
+`, includes81, iblVoxelGridPixelShaderWGSL;
 var init_iblVoxelGrid_fragment = __esm(() => {
   init_shaderStore();
   init_iblVoxelOpacityAtomicMax();
   if (!ShaderStore.ShadersStoreWGSL[name474]) {
     ShaderStore.ShadersStoreWGSL[name474] = shader474;
   }
-  includes75 = [iblVoxelOpacityAtomicMaxWGSL];
-  for (const inc of includes75) {
+  includes81 = [iblVoxelOpacityAtomicMaxWGSL];
+  for (const inc of includes81) {
     if (!ShaderStore.IncludesShadersStoreWGSL[inc.name]) {
       ShaderStore.IncludesShadersStoreWGSL[inc.name] = inc.shader;
     }
@@ -97218,7 +99477,7 @@ triPositions[i]=(finalWorld*vec4(positionUpdated,1.0)).xyz;}
 var N : vec3<f32>=calculateTriangleNormal(triPositions[0],triPositions[1],triPositions[2]);let worldPos=triPositions[thisTriIndex];vertexOutputs.position=uniforms.invWorldScale*vec4(worldPos,1.0);N=abs(N);if (N.x>N.y && N.x>N.z) {vertexOutputs.f_swizzle=0;vertexOutputs.position=vec4f(vertexOutputs.position.yzx,1.0);} else if (N.y>N.z) {vertexOutputs.f_swizzle=1;vertexOutputs.position=vec4f(vertexOutputs.position.zxy,1.0);} else {vertexOutputs.f_swizzle=2;vertexOutputs.position=vec4f(vertexOutputs.position.xyz,1.0);}
 vertexOutputs.vNormalizedPosition=vertexOutputs.position.xyz*0.5+0.5;vertexOutputs.position.z =
 vertexOutputs.vNormalizedPosition.z; }
-`, includes76, iblVoxelGridVertexShaderWGSL;
+`, includes82, iblVoxelGridVertexShaderWGSL;
 var init_iblVoxelGrid_vertex = __esm(() => {
   init_shaderStore();
   init_morphTargetsVertexGlobalDeclaration2();
@@ -97229,8 +99488,8 @@ var init_iblVoxelGrid_vertex = __esm(() => {
   if (!ShaderStore.ShadersStoreWGSL[name475]) {
     ShaderStore.ShadersStoreWGSL[name475] = shader475;
   }
-  includes76 = [morphTargetsVertexGlobalDeclarationWGSL, morphTargetsVertexDeclarationWGSL, vertexPullingDeclarationWGSL, bonesVertexWGSL, bakedVertexAnimationWGSL];
-  for (const inc of includes76) {
+  includes82 = [morphTargetsVertexGlobalDeclarationWGSL, morphTargetsVertexDeclarationWGSL, vertexPullingDeclarationWGSL, bonesVertexWGSL, bakedVertexAnimationWGSL];
+  for (const inc of includes82) {
     if (!ShaderStore.IncludesShadersStoreWGSL[inc.name]) {
       ShaderStore.IncludesShadersStoreWGSL[inc.name] = inc.shader;
     }
@@ -97278,15 +99537,15 @@ glFragData[14]=normPos.z>=nearPlane+14.0*stepSize && normPos.z<nearPlane+15.0*st
 #if MAX_DRAW_BUFFERS>15
 glFragData[15]=normPos.z>=nearPlane+15.0*stepSize && normPos.z<nearPlane+16.0*stepSize ? vec4(1.0) : vec4(0.0);
 #endif
-}`, includes77, iblVoxelGridPixelShader;
+}`, includes83, iblVoxelGridPixelShader;
 var init_iblVoxelGrid_fragment2 = __esm(() => {
   init_shaderStore();
   init_mrtFragmentDeclaration();
   if (!ShaderStore.ShadersStore[name476]) {
     ShaderStore.ShadersStore[name476] = shader476;
   }
-  includes77 = [mrtFragmentDeclaration];
-  for (const inc of includes77) {
+  includes83 = [mrtFragmentDeclaration];
+  for (const inc of includes83) {
     if (!ShaderStore.IncludesShadersStore[inc.name]) {
       ShaderStore.IncludesShadersStore[inc.name] = inc.shader;
     }
@@ -97315,7 +99574,7 @@ vec4 worldPos=finalWorld*vec4(positionUpdated,1.0);gl_Position=viewMatrix*invWor
 #ifdef IS_NDC_HALF_ZRANGE
 gl_Position.z=gl_Position.z*0.5+0.5;
 #endif
-}`, includes78, iblVoxelGridVertexShader;
+}`, includes84, iblVoxelGridVertexShader;
 var init_iblVoxelGrid_vertex2 = __esm(() => {
   init_shaderStore();
   init_bonesDeclaration2();
@@ -97331,8 +99590,8 @@ var init_iblVoxelGrid_vertex2 = __esm(() => {
   if (!ShaderStore.ShadersStore[name477]) {
     ShaderStore.ShadersStore[name477] = shader477;
   }
-  includes78 = [bonesDeclaration, bakedVertexAnimationDeclaration, instancesDeclaration, morphTargetsVertexGlobalDeclaration, morphTargetsVertexDeclaration, morphTargetsVertexGlobal, morphTargetsVertex, instancesVertex, bonesVertex, bakedVertexAnimation];
-  for (const inc of includes78) {
+  includes84 = [bonesDeclaration, bakedVertexAnimationDeclaration, instancesDeclaration, morphTargetsVertexGlobalDeclaration, morphTargetsVertexDeclaration, morphTargetsVertexGlobal, morphTargetsVertex, instancesVertex, bonesVertex, bakedVertexAnimation];
+  for (const inc of includes84) {
     if (!ShaderStore.IncludesShadersStore[inc.name]) {
       ShaderStore.IncludesShadersStore[inc.name] = inc.shader;
     }
@@ -97415,15 +99674,15 @@ var color: vec3f=textureSampleLevel(iblSource,iblSourceSampler,coords,0.0).rgb;
 #endif
 return dot(color,LuminanceEncodeApprox);}
 @fragment
-fn main(input: FragmentInputs)->FragmentOutputs {var deform: f32=sin(input.vUV.y*PI);var luminance: f32=fetchLuminance(input.vUV);fragmentOutputs.color=vec4f(vec3f(deform*luminance),1.0);}`, includes79, iblScaledLuminancePixelShaderWGSL;
+fn main(input: FragmentInputs)->FragmentOutputs {var deform: f32=sin(input.vUV.y*PI);var luminance: f32=fetchLuminance(input.vUV);fragmentOutputs.color=vec4f(vec3f(deform*luminance),1.0);}`, includes85, iblScaledLuminancePixelShaderWGSL;
 var init_iblScaledLuminance_fragment = __esm(() => {
   init_shaderStore();
   init_helperFunctions2();
   if (!ShaderStore.ShadersStoreWGSL[name480]) {
     ShaderStore.ShadersStoreWGSL[name480] = shader480;
   }
-  includes79 = [helperFunctionsWGSL];
-  for (const inc of includes79) {
+  includes85 = [helperFunctionsWGSL];
+  for (const inc of includes85) {
     if (!ShaderStore.IncludesShadersStoreWGSL[inc.name]) {
       ShaderStore.IncludesShadersStoreWGSL[inc.name] = inc.shader;
     }
@@ -97476,15 +99735,15 @@ vec2 uv=vec2(vUV.x,(float(y-1)+0.5)/float(iblHeight));cdfy+=fetchCube(uv);
 cdfy+=fetchPanoramic(ivec2(coords.x,y-1),float(iblHeight));
 #endif
 }
-gl_FragColor=vec4(cdfy,0.0,0.0,1.0);}`, includes80, iblCdfyPixelShader;
+gl_FragColor=vec4(cdfy,0.0,0.0,1.0);}`, includes86, iblCdfyPixelShader;
 var init_iblCdfy_fragment2 = __esm(() => {
   init_shaderStore();
   init_helperFunctions();
   if (!ShaderStore.ShadersStore[name482]) {
     ShaderStore.ShadersStore[name482] = shader482;
   }
-  includes80 = [helperFunctions];
-  for (const inc of includes80) {
+  includes86 = [helperFunctions];
+  for (const inc of includes86) {
     if (!ShaderStore.IncludesShadersStore[inc.name]) {
       ShaderStore.IncludesShadersStore[inc.name] = inc.shader;
     }
@@ -97512,15 +99771,15 @@ vec3 direction=equirectangularToCubemapDirection(coords);vec3 color=textureCubeL
 vec3 color=textureLod(iblSource,coords,0.0).rgb;
 #endif
 return dot(color,LuminanceEncodeApprox);}
-void main(void) {float deform=sin(vUV.y*PI);float luminance=fetchLuminance(vUV);gl_FragColor=vec4(vec3(deform*luminance),1.0);}`, includes81, iblScaledLuminancePixelShader;
+void main(void) {float deform=sin(vUV.y*PI);float luminance=fetchLuminance(vUV);gl_FragColor=vec4(vec3(deform*luminance),1.0);}`, includes87, iblScaledLuminancePixelShader;
 var init_iblScaledLuminance_fragment2 = __esm(() => {
   init_shaderStore();
   init_helperFunctions();
   if (!ShaderStore.ShadersStore[name483]) {
     ShaderStore.ShadersStore[name483] = shader483;
   }
-  includes81 = [helperFunctions];
-  for (const inc of includes81) {
+  includes87 = [helperFunctions];
+  for (const inc of includes87) {
     if (!ShaderStore.IncludesShadersStore[inc.name]) {
       ShaderStore.IncludesShadersStore[inc.name] = inc.shader;
     }
@@ -97566,15 +99825,15 @@ else if (currentPixel.y==cdfHeight-2) {outputColor.y= 1.0;} else {var targetValu
 var size : vec2f=vec2f(textureDimensions(scaledLuminanceSampler,0));var highestMip: f32=floor(log2(size.x));var normalization : f32=textureSampleLevel(scaledLuminanceSampler,
 scaledLuminanceSamplerSampler,
 input.vUV,highestMip)
-.r;var pixelLuminance: f32=fetchLuminance(input.vUV);outputColor.z=pixelLuminance/(2.0*PI*normalization);fragmentOutputs.color=vec4( outputColor,1.0);}`, includes82, iblIcdfPixelShaderWGSL;
+.r;var pixelLuminance: f32=fetchLuminance(input.vUV);outputColor.z=pixelLuminance/(2.0*PI*normalization);fragmentOutputs.color=vec4( outputColor,1.0);}`, includes88, iblIcdfPixelShaderWGSL;
 var init_iblIcdf_fragment = __esm(() => {
   init_shaderStore();
   init_helperFunctions2();
   if (!ShaderStore.ShadersStoreWGSL[name484]) {
     ShaderStore.ShadersStoreWGSL[name484] = shader484;
   }
-  includes82 = [helperFunctionsWGSL];
-  for (const inc of includes82) {
+  includes88 = [helperFunctionsWGSL];
+  for (const inc of includes88) {
     if (!ShaderStore.IncludesShadersStoreWGSL[inc.name]) {
       ShaderStore.IncludesShadersStoreWGSL[inc.name] = inc.shader;
     }
@@ -97594,7 +99853,7 @@ var name485 = "iblDominantDirectionPixelShader", shader485 = `#include<helperFun
 var icdfSamplerSampler: sampler;var icdfSampler: texture_2d<f32>;@fragment
 fn main(input: FragmentInputs)->FragmentOutputs {var lightDir: vec3f=vec3f(0.0,0.0,0.0);for(var i: u32=0u; i<NUM_SAMPLES; i++)
 {var Xi: vec2f=hammersley(i,NUM_SAMPLES);var T: vec2f;T.x=textureSampleLevel(icdfSampler,icdfSamplerSampler,vec2(Xi.x,0.0),0.0).x;T.y=textureSampleLevel(icdfSampler,icdfSamplerSampler,vec2(T.x,Xi.y),0.0).y;var Ls: vec3f=uv_to_normal(vec2f(1.0-fract(T.x+0.25),T.y));lightDir+=Ls;}
-lightDir/=vec3f(f32(NUM_SAMPLES));fragmentOutputs.color=vec4f(lightDir,1.0);}`, includes83, iblDominantDirectionPixelShaderWGSL;
+lightDir/=vec3f(f32(NUM_SAMPLES));fragmentOutputs.color=vec4f(lightDir,1.0);}`, includes89, iblDominantDirectionPixelShaderWGSL;
 var init_iblDominantDirection_fragment = __esm(() => {
   init_shaderStore();
   init_helperFunctions2();
@@ -97604,8 +99863,8 @@ var init_iblDominantDirection_fragment = __esm(() => {
   if (!ShaderStore.ShadersStoreWGSL[name485]) {
     ShaderStore.ShadersStoreWGSL[name485] = shader485;
   }
-  includes83 = [helperFunctionsWGSL, importanceSamplingWGSL, pbrBRDFFunctionsWGSL, hdrFilteringFunctionsWGSL];
-  for (const inc of includes83) {
+  includes89 = [helperFunctionsWGSL, importanceSamplingWGSL, pbrBRDFFunctionsWGSL, hdrFilteringFunctionsWGSL];
+  for (const inc of includes89) {
     if (!ShaderStore.IncludesShadersStoreWGSL[inc.name]) {
       ShaderStore.IncludesShadersStoreWGSL[inc.name] = inc.shader;
     }
@@ -97651,15 +99910,15 @@ float(size-1);}
 void main(void) {ivec2 cdfxSize=textureSize(cdfx,0);int cdfWidth=cdfxSize.x;int icdfWidth=cdfWidth-1;ivec2 currentPixel=ivec2(gl_FragCoord.xy);vec3 outputColor=vec3(1.0);if (currentPixel.x==0) {outputColor.x=0.0;} else if (currentPixel.x==icdfWidth-1) {outputColor.x=1.0;} else {float targetValue=fetchCDFx(cdfWidth-1)*vUV.x;outputColor.x=bisectx(cdfWidth,targetValue);}
 ivec2 cdfySize=textureSize(cdfy,0);int cdfHeight=cdfySize.y;if (currentPixel.y==0) {outputColor.y=0.0;} else if (currentPixel.y==cdfHeight-2) {outputColor.y=1.0;} else {float targetValue=fetchCDFy(cdfHeight-1,currentPixel.x)*vUV.y;outputColor.y=max(bisecty(cdfHeight,targetValue,currentPixel.x),0.0);}
 vec2 size=vec2(textureSize(scaledLuminanceSampler,0));float highestMip=floor(log2(size.x));float normalization=texture(scaledLuminanceSampler,vUV,highestMip).r;float pixelLuminance=fetchLuminance(vUV);outputColor.z=pixelLuminance/(2.0*PI*normalization);gl_FragColor=vec4(outputColor,1.0);}
-`, includes84, iblIcdfPixelShader;
+`, includes90, iblIcdfPixelShader;
 var init_iblIcdf_fragment2 = __esm(() => {
   init_shaderStore();
   init_helperFunctions();
   if (!ShaderStore.ShadersStore[name486]) {
     ShaderStore.ShadersStore[name486] = shader486;
   }
-  includes84 = [helperFunctions];
-  for (const inc of includes84) {
+  includes90 = [helperFunctions];
+  for (const inc of includes90) {
     if (!ShaderStore.IncludesShadersStore[inc.name]) {
       ShaderStore.IncludesShadersStore[inc.name] = inc.shader;
     }
@@ -97679,7 +99938,7 @@ var name487 = "iblDominantDirectionPixelShader", shader487 = `precision highp sa
 #include<hdrFilteringFunctions>
 varying vec2 vUV;uniform sampler2D icdfSampler;void main(void) {vec3 lightDir=vec3(0.0,0.0,0.0);for(uint i=0u; i<NUM_SAMPLES; ++i)
 {vec2 Xi=hammersley(i,NUM_SAMPLES);vec2 T;T.x=texture2D(icdfSampler,vec2(Xi.x,0.0)).x;T.y=texture2D(icdfSampler,vec2(T.x,Xi.y)).y;vec3 Ls=uv_to_normal(vec2(1.0-fract(T.x+0.25),T.y));lightDir+=Ls;}
-lightDir/=float(NUM_SAMPLES);gl_FragColor=vec4(lightDir,1.0);}`, includes85, iblDominantDirectionPixelShader;
+lightDir/=float(NUM_SAMPLES);gl_FragColor=vec4(lightDir,1.0);}`, includes91, iblDominantDirectionPixelShader;
 var init_iblDominantDirection_fragment2 = __esm(() => {
   init_shaderStore();
   init_helperFunctions();
@@ -97689,8 +99948,8 @@ var init_iblDominantDirection_fragment2 = __esm(() => {
   if (!ShaderStore.ShadersStore[name487]) {
     ShaderStore.ShadersStore[name487] = shader487;
   }
-  includes85 = [helperFunctions, importanceSampling, pbrBRDFFunctions, hdrFilteringFunctions];
-  for (const inc of includes85) {
+  includes91 = [helperFunctions, importanceSampling, pbrBRDFFunctions, hdrFilteringFunctions];
+  for (const inc of includes91) {
     if (!ShaderStore.IncludesShadersStore[inc.name]) {
       ShaderStore.IncludesShadersStore[inc.name] = inc.shader;
     }
@@ -97940,7 +100199,7 @@ gl_PointSize=pointSize;
 #include<logDepthVertex>
 #define CUSTOM_VERTEX_MAIN_END
 }
-`, includes86, backgroundVertexShader;
+`, includes92, backgroundVertexShader;
 var init_background_vertex = __esm(() => {
   init_shaderStore();
   init_backgroundVertexDeclaration();
@@ -97965,8 +100224,8 @@ var init_background_vertex = __esm(() => {
   if (!ShaderStore.ShadersStore[name492]) {
     ShaderStore.ShadersStore[name492] = shader492;
   }
-  includes86 = [backgroundVertexDeclaration, sceneUboDeclaration, backgroundUboDeclaration, helperFunctions, bonesDeclaration, bakedVertexAnimationDeclaration, instancesDeclaration, clipPlaneVertexDeclaration, fogVertexDeclaration, lightVxFragmentDeclaration, lightVxUboDeclaration, logDepthDeclaration, instancesVertex, bonesVertex, bakedVertexAnimation, clipPlaneVertex, fogVertex, shadowsVertex, logDepthVertex];
-  for (const inc of includes86) {
+  includes92 = [backgroundVertexDeclaration, sceneUboDeclaration, backgroundUboDeclaration, helperFunctions, bonesDeclaration, bakedVertexAnimationDeclaration, instancesDeclaration, clipPlaneVertexDeclaration, fogVertexDeclaration, lightVxFragmentDeclaration, lightVxUboDeclaration, logDepthDeclaration, instancesVertex, bonesVertex, bakedVertexAnimation, clipPlaneVertex, fogVertex, shadowsVertex, logDepthVertex];
+  for (const inc of includes92) {
     if (!ShaderStore.IncludesShadersStore[inc.name]) {
       ShaderStore.IncludesShadersStore[inc.name] = inc.shader;
     }
@@ -98235,7 +100494,7 @@ color.rgb+=dither(vPositionW.xy,0.5);color=max(color,0.0);
 gl_FragColor=color;
 #define CUSTOM_FRAGMENT_MAIN_END
 }
-`, includes87, backgroundPixelShader;
+`, includes93, backgroundPixelShader;
 var init_background_fragment = __esm(() => {
   init_shaderStore();
   init_backgroundFragmentDeclaration();
@@ -98262,8 +100521,8 @@ var init_background_fragment = __esm(() => {
   if (!ShaderStore.ShadersStore[name495]) {
     ShaderStore.ShadersStore[name495] = shader495;
   }
-  includes87 = [backgroundFragmentDeclaration, sceneUboDeclaration, backgroundUboDeclaration, helperFunctions, reflectionFunction, imageProcessingDeclaration, lightFragmentDeclaration, lightUboDeclaration, ltcHelperFunctions, clusteredLightingFunctions, lightsFragmentFunctions, shadowsFragmentFunctions, imageProcessingFunctions, logDepthDeclaration, clipPlaneFragmentDeclaration, fogFragmentDeclaration, intersectionFunctions, clipPlaneFragment, lightFragment, logDepthFragment, fogFragment];
-  for (const inc of includes87) {
+  includes93 = [backgroundFragmentDeclaration, sceneUboDeclaration, backgroundUboDeclaration, helperFunctions, reflectionFunction, imageProcessingDeclaration, lightFragmentDeclaration, lightUboDeclaration, ltcHelperFunctions, clusteredLightingFunctions, lightsFragmentFunctions, shadowsFragmentFunctions, imageProcessingFunctions, logDepthDeclaration, clipPlaneFragmentDeclaration, fogFragmentDeclaration, intersectionFunctions, clipPlaneFragment, lightFragment, logDepthFragment, fogFragment];
+  for (const inc of includes93) {
     if (!ShaderStore.IncludesShadersStore[inc.name]) {
       ShaderStore.IncludesShadersStore[inc.name] = inc.shader;
     }
@@ -98387,7 +100646,7 @@ vertexOutputs.vColor=vertexInputs.color;
 #include<logDepthVertex>
 #define CUSTOM_VERTEX_MAIN_END
 }
-`, includes88, backgroundVertexShaderWGSL;
+`, includes94, backgroundVertexShaderWGSL;
 var init_background_vertex2 = __esm(() => {
   init_shaderStore();
   init_sceneUboDeclaration2();
@@ -98410,8 +100669,8 @@ var init_background_vertex2 = __esm(() => {
   if (!ShaderStore.ShadersStoreWGSL[name497]) {
     ShaderStore.ShadersStoreWGSL[name497] = shader497;
   }
-  includes88 = [sceneUboDeclarationWGSL, backgroundUboDeclarationWGSL, helperFunctionsWGSL, bonesDeclarationWGSL, bakedVertexAnimationDeclarationWGSL, instancesDeclarationWGSL, clipPlaneVertexDeclarationWGSL, fogVertexDeclarationWGSL, lightVxUboDeclarationWGSL, logDepthDeclarationWGSL, instancesVertexWGSL, bonesVertexWGSL, bakedVertexAnimationWGSL, clipPlaneVertexWGSL, fogVertexWGSL, shadowsVertexWGSL, logDepthVertexWGSL];
-  for (const inc of includes88) {
+  includes94 = [sceneUboDeclarationWGSL, backgroundUboDeclarationWGSL, helperFunctionsWGSL, bonesDeclarationWGSL, bakedVertexAnimationDeclarationWGSL, instancesDeclarationWGSL, clipPlaneVertexDeclarationWGSL, fogVertexDeclarationWGSL, lightVxUboDeclarationWGSL, logDepthDeclarationWGSL, instancesVertexWGSL, bonesVertexWGSL, bakedVertexAnimationWGSL, clipPlaneVertexWGSL, fogVertexWGSL, shadowsVertexWGSL, logDepthVertexWGSL];
+  for (const inc of includes94) {
     if (!ShaderStore.IncludesShadersStoreWGSL[inc.name]) {
       ShaderStore.IncludesShadersStoreWGSL[inc.name] = inc.shader;
     }
@@ -98637,7 +100896,7 @@ color=vec4f(color.rgb+dither(fragmentInputs.vPositionW.xy,0.5),color.a);color=ma
 fragmentOutputs.color=color;
 #define CUSTOM_FRAGMENT_MAIN_END
 }
-`, includes89, backgroundPixelShaderWGSL;
+`, includes95, backgroundPixelShaderWGSL;
 var init_background_fragment2 = __esm(() => {
   init_shaderStore();
   init_sceneUboDeclaration2();
@@ -98663,8 +100922,8 @@ var init_background_fragment2 = __esm(() => {
   if (!ShaderStore.ShadersStoreWGSL[name499]) {
     ShaderStore.ShadersStoreWGSL[name499] = shader499;
   }
-  includes89 = [sceneUboDeclarationWGSL, backgroundUboDeclarationWGSL, helperFunctionsWGSL, reflectionFunctionWGSL, imageProcessingDeclarationWGSL, lightUboDeclarationWGSL, ltcHelperFunctionsWGSL, clusteredLightingFunctionsWGSL, clusteredLightingComputeWGSL, lightsFragmentFunctionsWGSL, shadowsFragmentFunctionsWGSL, imageProcessingFunctionsWGSL, logDepthDeclarationWGSL, clipPlaneFragmentDeclarationWGSL, fogFragmentDeclarationWGSL, intersectionFunctionsWGSL, clipPlaneFragmentWGSL, lightFragmentWGSL, logDepthFragmentWGSL, fogFragmentWGSL];
-  for (const inc of includes89) {
+  includes95 = [sceneUboDeclarationWGSL, backgroundUboDeclarationWGSL, helperFunctionsWGSL, reflectionFunctionWGSL, imageProcessingDeclarationWGSL, lightUboDeclarationWGSL, ltcHelperFunctionsWGSL, clusteredLightingFunctionsWGSL, clusteredLightingComputeWGSL, lightsFragmentFunctionsWGSL, shadowsFragmentFunctionsWGSL, imageProcessingFunctionsWGSL, logDepthDeclarationWGSL, clipPlaneFragmentDeclarationWGSL, fogFragmentDeclarationWGSL, intersectionFunctionsWGSL, clipPlaneFragmentWGSL, lightFragmentWGSL, logDepthFragmentWGSL, fogFragmentWGSL];
+  for (const inc of includes95) {
     if (!ShaderStore.IncludesShadersStoreWGSL[inc.name]) {
       ShaderStore.IncludesShadersStoreWGSL[inc.name] = inc.shader;
     }
@@ -98715,15 +100974,15 @@ if (baseColor.a<0.4) {discard;}
 #endif
 fragmentOutputs.color=baseColor*uniforms.color;
 #define CUSTOM_FRAGMENT_MAIN_END
-}`, includes90, layerPixelShaderWGSL;
+}`, includes96, layerPixelShaderWGSL;
 var init_layer_fragment = __esm(() => {
   init_shaderStore();
   init_helperFunctions2();
   if (!ShaderStore.ShadersStoreWGSL[name501]) {
     ShaderStore.ShadersStoreWGSL[name501] = shader501;
   }
-  includes90 = [helperFunctionsWGSL];
-  for (const inc of includes90) {
+  includes96 = [helperFunctionsWGSL];
+  for (const inc of includes96) {
     if (!ShaderStore.IncludesShadersStoreWGSL[inc.name]) {
       ShaderStore.IncludesShadersStoreWGSL[inc.name] = inc.shader;
     }
@@ -98773,15 +101032,15 @@ discard;
 #endif
 gl_FragColor=baseColor*color;
 #define CUSTOM_FRAGMENT_MAIN_END
-}`, includes91, layerPixelShader;
+}`, includes97, layerPixelShader;
 var init_layer_fragment2 = __esm(() => {
   init_shaderStore();
   init_helperFunctions();
   if (!ShaderStore.ShadersStore[name503]) {
     ShaderStore.ShadersStore[name503] = shader503;
   }
-  includes91 = [helperFunctions];
-  for (const inc of includes91) {
+  includes97 = [helperFunctions];
+  for (const inc of includes97) {
     if (!ShaderStore.IncludesShadersStore[inc.name]) {
       ShaderStore.IncludesShadersStore[inc.name] = inc.shader;
     }
@@ -98888,7 +101147,7 @@ let rotatedX=mat2x2f(cosSq.x,sinCos.x,-sinCos.x,cosSq.x)*viewPosition.xz;let rot
 let rotatedX=mat2x2f(cosSq.x,-sinCos.x,sinCos.x,cosSq.x)*viewPosition.xz;let rotatedY=mat2x2f(cosSq.y,-sinCos.y,sinCos.y,cosSq.y)*viewPosition.yz;
 #endif
 let projX=scene.projection*vec4f(rotatedX.x,0,rotatedX.y,1);let projY=scene.projection*vec4f(0,rotatedY.x,rotatedY.y,1);var projPosition=vec2f(projX.x/max(projX.w,0.01),projY.y/max(projY.w,0.01));projPosition=select(vertexInputs.position.xy,projPosition,cosSq>vec2(0.01));let halfTileRes=uniforms.tileMaskResolution.xy/2.0;var tilePosition=(projPosition+1.0)*halfTileRes;tilePosition=select(floor(tilePosition)-0.01,ceil(tilePosition)+0.01,vertexInputs.position.xy>vec2f(0));vertexOutputs.position=vec4f(tilePosition/halfTileRes-1.0,0,1);vertexOutputs.vOffset=vertexInputs.instanceIndex/CLUSTLIGHT_BATCH;vertexOutputs.vMask=1u<<(vertexInputs.instanceIndex % CLUSTLIGHT_BATCH);}
-`, includes92, lightProxyVertexShaderWGSL;
+`, includes98, lightProxyVertexShaderWGSL;
 var init_lightProxy_vertex = __esm(() => {
   init_shaderStore();
   init_sceneUboDeclaration2();
@@ -98896,8 +101155,8 @@ var init_lightProxy_vertex = __esm(() => {
   if (!ShaderStore.ShadersStoreWGSL[name508]) {
     ShaderStore.ShadersStoreWGSL[name508] = shader508;
   }
-  includes92 = [sceneUboDeclarationWGSL, clusteredLightingFunctionsWGSL];
-  for (const inc of includes92) {
+  includes98 = [sceneUboDeclarationWGSL, clusteredLightingFunctionsWGSL];
+  for (const inc of includes98) {
     if (!ShaderStore.IncludesShadersStoreWGSL[inc.name]) {
       ShaderStore.IncludesShadersStoreWGSL[inc.name] = inc.shader;
     }
@@ -98937,7 +101196,7 @@ vec2 rotatedX=mat2(cosSq.x,sinCos.x,-sinCos.x,cosSq.x)*viewPosition.xz;vec2 rota
 vec2 rotatedX=mat2(cosSq.x,-sinCos.x,sinCos.x,cosSq.x)*viewPosition.xz;vec2 rotatedY=mat2(cosSq.y,-sinCos.y,sinCos.y,cosSq.y)*viewPosition.yz;
 #endif
 vec4 projX=projection*vec4(rotatedX.x,0,rotatedX.y,1);vec4 projY=projection*vec4(0,rotatedY.x,rotatedY.y,1);vec2 projPosition=vec2(projX.x/max(projX.w,0.01),projY.y/max(projY.w,0.01));projPosition=mix(position.xy,projPosition,greaterThan(cosSq,vec2(0.01)));vec2 halfTileRes=tileMaskResolution.xy/2.0;vec2 tilePosition=(projPosition+1.0)*halfTileRes;tilePosition=mix(floor(tilePosition)-0.01,ceil(tilePosition)+0.01,greaterThan(position.xy,vec2(0)));float offset=float(gl_InstanceID/CLUSTLIGHT_BATCH)*tileMaskResolution.y;tilePosition.y=(tilePosition.y+offset)/tileMaskResolution.z;gl_Position=vec4(tilePosition/halfTileRes-1.0,0,1);vLimits=vec2(offset,offset+tileMaskResolution.y);vMask=1u<<(gl_InstanceID % CLUSTLIGHT_BATCH);}
-`, includes93, lightProxyVertexShader;
+`, includes99, lightProxyVertexShader;
 var init_lightProxy_vertex2 = __esm(() => {
   init_shaderStore();
   init_sceneVertexDeclaration();
@@ -98946,8 +101205,8 @@ var init_lightProxy_vertex2 = __esm(() => {
   if (!ShaderStore.ShadersStore[name510]) {
     ShaderStore.ShadersStore[name510] = shader510;
   }
-  includes93 = [sceneVertexDeclaration, sceneUboDeclaration, clusteredLightingFunctions];
-  for (const inc of includes93) {
+  includes99 = [sceneVertexDeclaration, sceneUboDeclaration, clusteredLightingFunctions];
+  for (const inc of includes99) {
     if (!ShaderStore.IncludesShadersStore[inc.name]) {
       ShaderStore.IncludesShadersStore[inc.name] = inc.shader;
     }
@@ -99002,7 +101261,7 @@ var name514 = "hdrFilteringPixelShader", shader514 = `#include<helperFunctions>
 #include<pbrBRDFFunctions>
 #include<hdrFilteringFunctions>
 uniform alphaG: f32;var inputTextureSampler: sampler;var inputTexture: texture_cube<f32>;uniform vFilteringInfo: vec2f;uniform hdrScale: f32;varying direction: vec3f;@fragment
-fn main(input: FragmentInputs)->FragmentOutputs {var color: vec3f=radiance(uniforms.alphaG,inputTexture,inputTextureSampler,input.direction,uniforms.vFilteringInfo);fragmentOutputs.color= vec4f(color*uniforms.hdrScale,1.0);}`, includes94, hdrFilteringPixelShaderWGSL;
+fn main(input: FragmentInputs)->FragmentOutputs {var color: vec3f=radiance(uniforms.alphaG,inputTexture,inputTextureSampler,input.direction,uniforms.vFilteringInfo);fragmentOutputs.color= vec4f(color*uniforms.hdrScale,1.0);}`, includes100, hdrFilteringPixelShaderWGSL;
 var init_hdrFiltering_fragment = __esm(() => {
   init_shaderStore();
   init_helperFunctions2();
@@ -99012,8 +101271,8 @@ var init_hdrFiltering_fragment = __esm(() => {
   if (!ShaderStore.ShadersStoreWGSL[name514]) {
     ShaderStore.ShadersStoreWGSL[name514] = shader514;
   }
-  includes94 = [helperFunctionsWGSL, importanceSamplingWGSL, pbrBRDFFunctionsWGSL, hdrFilteringFunctionsWGSL];
-  for (const inc of includes94) {
+  includes100 = [helperFunctionsWGSL, importanceSamplingWGSL, pbrBRDFFunctionsWGSL, hdrFilteringFunctionsWGSL];
+  for (const inc of includes100) {
     if (!ShaderStore.IncludesShadersStoreWGSL[inc.name]) {
       ShaderStore.IncludesShadersStoreWGSL[inc.name] = inc.shader;
     }
@@ -99050,7 +101309,7 @@ var name516 = "hdrFilteringPixelShader", shader516 = `#include<helperFunctions>
 #include<importanceSampling>
 #include<pbrBRDFFunctions>
 #include<hdrFilteringFunctions>
-uniform float alphaG;uniform samplerCube inputTexture;uniform vec2 vFilteringInfo;uniform float hdrScale;varying vec3 direction;void main() {vec3 color=radiance(alphaG,inputTexture,direction,vFilteringInfo);gl_FragColor=vec4(color*hdrScale,1.0);}`, includes95, hdrFilteringPixelShader;
+uniform float alphaG;uniform samplerCube inputTexture;uniform vec2 vFilteringInfo;uniform float hdrScale;varying vec3 direction;void main() {vec3 color=radiance(alphaG,inputTexture,direction,vFilteringInfo);gl_FragColor=vec4(color*hdrScale,1.0);}`, includes101, hdrFilteringPixelShader;
 var init_hdrFiltering_fragment2 = __esm(() => {
   init_shaderStore();
   init_helperFunctions();
@@ -99060,8 +101319,8 @@ var init_hdrFiltering_fragment2 = __esm(() => {
   if (!ShaderStore.ShadersStore[name516]) {
     ShaderStore.ShadersStore[name516] = shader516;
   }
-  includes95 = [helperFunctions, importanceSampling, pbrBRDFFunctions, hdrFilteringFunctions];
-  for (const inc of includes95) {
+  includes101 = [helperFunctions, importanceSampling, pbrBRDFFunctions, hdrFilteringFunctions];
+  for (const inc of includes101) {
     if (!ShaderStore.IncludesShadersStore[inc.name]) {
       ShaderStore.IncludesShadersStore[inc.name] = inc.shader;
     }
@@ -99108,7 +101367,7 @@ fn main(input: FragmentInputs)->FragmentOutputs {var color: vec3f=irradiance(inp
 #ifdef IBL_CDF_FILTERING
 ,icdfTexture,icdfTextureSampler
 #endif
-);fragmentOutputs.color= vec4f(color*uniforms.hdrScale,1.0);}`, includes96, hdrIrradianceFilteringPixelShaderWGSL;
+);fragmentOutputs.color= vec4f(color*uniforms.hdrScale,1.0);}`, includes102, hdrIrradianceFilteringPixelShaderWGSL;
 var init_hdrIrradianceFiltering_fragment = __esm(() => {
   init_shaderStore();
   init_helperFunctions2();
@@ -99118,8 +101377,8 @@ var init_hdrIrradianceFiltering_fragment = __esm(() => {
   if (!ShaderStore.ShadersStoreWGSL[name518]) {
     ShaderStore.ShadersStoreWGSL[name518] = shader518;
   }
-  includes96 = [helperFunctionsWGSL, importanceSamplingWGSL, pbrBRDFFunctionsWGSL, hdrFilteringFunctionsWGSL];
-  for (const inc of includes96) {
+  includes102 = [helperFunctionsWGSL, importanceSamplingWGSL, pbrBRDFFunctionsWGSL, hdrFilteringFunctionsWGSL];
+  for (const inc of includes102) {
     if (!ShaderStore.IncludesShadersStoreWGSL[inc.name]) {
       ShaderStore.IncludesShadersStoreWGSL[inc.name] = inc.shader;
     }
@@ -99164,7 +101423,7 @@ uniform vec2 vFilteringInfo;uniform float hdrScale;varying vec3 direction;void m
 #ifdef IBL_CDF_FILTERING
 ,icdfTexture
 #endif
-);gl_FragColor=vec4(color*hdrScale,1.0);}`, includes97, hdrIrradianceFilteringPixelShader;
+);gl_FragColor=vec4(color*hdrScale,1.0);}`, includes103, hdrIrradianceFilteringPixelShader;
 var init_hdrIrradianceFiltering_fragment2 = __esm(() => {
   init_shaderStore();
   init_helperFunctions();
@@ -99174,8 +101433,8 @@ var init_hdrIrradianceFiltering_fragment2 = __esm(() => {
   if (!ShaderStore.ShadersStore[name520]) {
     ShaderStore.ShadersStore[name520] = shader520;
   }
-  includes97 = [helperFunctions, importanceSampling, pbrBRDFFunctions, hdrFilteringFunctions];
-  for (const inc of includes97) {
+  includes103 = [helperFunctions, importanceSampling, pbrBRDFFunctions, hdrFilteringFunctions];
+  for (const inc of includes103) {
     if (!ShaderStore.IncludesShadersStore[inc.name]) {
       ShaderStore.IncludesShadersStore[inc.name] = inc.shader;
     }
@@ -99264,7 +101523,7 @@ vertexOutputs.vFogDistance=viewPos;
 #endif
 #include<logDepthVertex>
 #define CUSTOM_VERTEX_MAIN_END
-}`, includes98, spritesVertexShaderWGSL;
+}`, includes104, spritesVertexShaderWGSL;
 var init_sprites_vertex = __esm(() => {
   init_shaderStore();
   init_fogVertexDeclaration();
@@ -99273,8 +101532,8 @@ var init_sprites_vertex = __esm(() => {
   if (!ShaderStore.ShadersStoreWGSL[name521]) {
     ShaderStore.ShadersStoreWGSL[name521] = shader521;
   }
-  includes98 = [fogVertexDeclarationWGSL, logDepthDeclarationWGSL, logDepthVertexWGSL];
-  for (const inc of includes98) {
+  includes104 = [fogVertexDeclarationWGSL, logDepthDeclarationWGSL, logDepthVertexWGSL];
+  for (const inc of includes104) {
     if (!ShaderStore.IncludesShadersStoreWGSL[inc.name]) {
       ShaderStore.IncludesShadersStoreWGSL[inc.name] = inc.shader;
     }
@@ -99372,7 +101631,7 @@ fragmentOutputs.color=color;
 #include<imageProcessingCompatibility>
 #endif
 #define CUSTOM_FRAGMENT_MAIN_END
-}`, includes99, spritesPixelShaderWGSL;
+}`, includes105, spritesPixelShaderWGSL;
 var init_sprites_fragment = __esm(() => {
   init_shaderStore();
   init_objectIdFunctions2();
@@ -99388,8 +101647,8 @@ var init_sprites_fragment = __esm(() => {
   if (!ShaderStore.ShadersStoreWGSL[name523]) {
     ShaderStore.ShadersStoreWGSL[name523] = shader523;
   }
-  includes99 = [objectIdFunctionsWGSL, prePassDeclarationWGSL, fogFragmentDeclarationWGSL, logDepthDeclarationWGSL, helperFunctionsWGSL, logDepthFragmentWGSL, fogFragmentWGSL, imageProcessingCompatibilityWGSL, meshBlendTagFragmentOutputWGSL, geometryRenderingFragmentWGSL];
-  for (const inc of includes99) {
+  includes105 = [objectIdFunctionsWGSL, prePassDeclarationWGSL, fogFragmentDeclarationWGSL, logDepthDeclarationWGSL, helperFunctionsWGSL, logDepthFragmentWGSL, fogFragmentWGSL, imageProcessingCompatibilityWGSL, meshBlendTagFragmentOutputWGSL, geometryRenderingFragmentWGSL];
+  for (const inc of includes105) {
     if (!ShaderStore.IncludesShadersStoreWGSL[inc.name]) {
       ShaderStore.IncludesShadersStoreWGSL[inc.name] = inc.shader;
     }
@@ -99477,7 +101736,7 @@ vFogDistance=viewPos;
 #endif
 #include<logDepthVertex>
 #define CUSTOM_VERTEX_MAIN_END
-}`, includes100, spritesVertexShader;
+}`, includes106, spritesVertexShader;
 var init_sprites_vertex2 = __esm(() => {
   init_shaderStore();
   init_fogVertexDeclaration2();
@@ -99486,8 +101745,8 @@ var init_sprites_vertex2 = __esm(() => {
   if (!ShaderStore.ShadersStore[name524]) {
     ShaderStore.ShadersStore[name524] = shader524;
   }
-  includes100 = [fogVertexDeclaration, logDepthDeclaration, logDepthVertex];
-  for (const inc of includes100) {
+  includes106 = [fogVertexDeclaration, logDepthDeclaration, logDepthVertex];
+  for (const inc of includes106) {
     if (!ShaderStore.IncludesShadersStore[inc.name]) {
       ShaderStore.IncludesShadersStore[inc.name] = inc.shader;
     }
@@ -99585,7 +101844,7 @@ vec4 geometryCurrentPosition=vCurrentPosition;vec4 geometryPreviousPosition=vPre
 #include<geometryRenderingFragment>
 #endif
 #define CUSTOM_FRAGMENT_MAIN_END
-}`, includes101, spritesPixelShader;
+}`, includes107, spritesPixelShader;
 var init_sprites_fragment2 = __esm(() => {
   init_shaderStore();
   init_objectIdFunctions();
@@ -99600,8 +101859,8 @@ var init_sprites_fragment2 = __esm(() => {
   if (!ShaderStore.ShadersStore[name526]) {
     ShaderStore.ShadersStore[name526] = shader526;
   }
-  includes101 = [objectIdFunctions, prePassDeclaration, fogFragmentDeclaration, logDepthDeclaration, helperFunctions, logDepthFragment, fogFragment, imageProcessingCompatibility, geometryRenderingFragment];
-  for (const inc of includes101) {
+  includes107 = [objectIdFunctions, prePassDeclaration, fogFragmentDeclaration, logDepthDeclaration, helperFunctions, logDepthFragment, fogFragment, imageProcessingCompatibility, geometryRenderingFragment];
+  for (const inc of includes107) {
     if (!ShaderStore.IncludesShadersStore[inc.name]) {
       ShaderStore.IncludesShadersStore[inc.name] = inc.shader;
     }
@@ -99710,7 +101969,7 @@ vertexOutputs.position=grlMatrix*vec4f(vertexInputs.position+grlPositionOffset+v
 #endif
 #define CUSTOM_VERTEX_MAIN_END
 }
-`, includes102, greasedLineVertexShaderWGSL;
+`, includes108, greasedLineVertexShaderWGSL;
 var init_greasedLine_vertex = __esm(() => {
   init_shaderStore();
   init_instancesDeclaration();
@@ -99720,8 +101979,8 @@ var init_greasedLine_vertex = __esm(() => {
   if (!ShaderStore.ShadersStoreWGSL[name530]) {
     ShaderStore.ShadersStoreWGSL[name530] = shader530;
   }
-  includes102 = [instancesDeclarationWGSL, sceneUboDeclarationWGSL, meshUboDeclarationWGSL, instancesVertexWGSL];
-  for (const inc of includes102) {
+  includes108 = [instancesDeclarationWGSL, sceneUboDeclarationWGSL, meshUboDeclarationWGSL, instancesVertexWGSL];
+  for (const inc of includes108) {
     if (!ShaderStore.IncludesShadersStoreWGSL[inc.name]) {
       ShaderStore.IncludesShadersStoreWGSL[inc.name] = inc.shader;
     }
@@ -99810,7 +102069,7 @@ vec3 grlPositionOffset=vec3(0.);
 vec4 grlFinalPosition=grlMatrix*vec4( (position+grlPositionOffset)+grl_slopes*grl_widths ,1.0 ) ;gl_Position=grlFinalPosition;
 #endif
 }
-`, includes103, greasedLineVertexShader;
+`, includes109, greasedLineVertexShader;
 var init_greasedLine_vertex2 = __esm(() => {
   init_shaderStore();
   init_instancesDeclaration2();
@@ -99818,8 +102077,8 @@ var init_greasedLine_vertex2 = __esm(() => {
   if (!ShaderStore.ShadersStore[name532]) {
     ShaderStore.ShadersStore[name532] = shader532;
   }
-  includes103 = [instancesDeclaration, instancesVertex];
-  for (const inc of includes103) {
+  includes109 = [instancesDeclaration, instancesVertex];
+  for (const inc of includes109) {
     if (!ShaderStore.IncludesShadersStore[inc.name]) {
       ShaderStore.IncludesShadersStore[inc.name] = inc.shader;
     }
@@ -100241,7 +102500,7 @@ let lambdaMax=gpsPointIntensity(opacity);var importance : f32;if (saturate) {imp
 let res=uniforms.resNearFar.xy;let halfExtent=sqrt(8.0*vec2f(a,cc));let rectMin=clamp(floor(vec2f(px,py)-halfExtent),vec2f(0.0),res);let rectMax=clamp(ceil(vec2f(px,py)+halfExtent),vec2f(0.0),res);let rectSize=rectMax-rectMin;let rectImportance=lambdaMax*rectSize.x*rectSize.y*uniforms.params0.z;let useRect=rectImportance<importance;let chosen=select(importance,rectImportance,useRect);if (chosen<1e-4) {return;}
 let seed=gpsHash2(g,u32(uniforms.params0.w));let numPoints=gpsPoisson(gpsPcg(seed),chosen);if (numPoints==0u) {return;}
 var s : GpsScreen;s.pmConicXY=vec4f(px,py,conic.x,conic.y);s.conicZChol=vec4f(conic.z,chol0,chol1,chol2);s.colorOp=vec4f(color,opacity);let dmin=uniforms.depthNorm.x;let dmax=uniforms.depthNorm.y;let dord=clamp((viewDepth-dmin)/max(dmax-dmin,1e-6),0.0,1.0);let flags=select(0u,GPS_FLAG_SATURATE,saturate) | select(0u,GPS_FLAG_SCREEN_RECT,useRect);let rmin=vec2u(rectMin);let rmax=vec2u(rectMax);let depthKey=select(u32(dord*f32(GPS_DEPTH_MAX_CODE)),bitcast<u32>(camspace.z),projectedDepth);s.depth=vec4u(depthKey,flags,rmin.x | (rmin.y<<16u),rmax.x | (rmax.y<<16u));gsData[g]=s;weights[g]=numPoints;}
-`, includes107, gpsPreprocessComputeShaderWGSL;
+`, includes113, gpsPreprocessComputeShaderWGSL;
 var init_gpsPreprocess_compute = __esm(() => {
   init_shaderStore();
   init_gaussianPointSplatting();
@@ -100249,8 +102508,8 @@ var init_gpsPreprocess_compute = __esm(() => {
   if (!ShaderStore.ShadersStoreWGSL[name548]) {
     ShaderStore.ShadersStoreWGSL[name548] = shader548;
   }
-  includes107 = [gaussianPointSplattingWGSL, gaussianSplattingSharedWGSL];
-  for (const inc of includes107) {
+  includes113 = [gaussianPointSplattingWGSL, gaussianSplattingSharedWGSL];
+  for (const inc of includes113) {
     if (!ShaderStore.IncludesShadersStoreWGSL[inc.name]) {
       ShaderStore.IncludesShadersStoreWGSL[inc.name] = inc.shader;
     }
@@ -100284,15 +102543,15 @@ var name550 = "gpsScanBlocksComputeShader", shader550 = `#include<gaussianPointS
 fn main(@builtin(local_invocation_id) lid : vec3u,@builtin(workgroup_id) wid : vec3u) {let t=lid.x;let block=wid.y*65535u+wid.x;let base=block*512u;let n=arrayLength(&weights);let i0=base+2u*t;let i1=base+2u*t+1u;gpsScanTemp[2u*t]=select(0u,weights[i0],i0<n);gpsScanTemp[2u*t+1u]=select(0u,weights[i1],i1<n);let total=gpsScanExclusive512(t);if (t==0u) {blockSums[block]=total;}
 if (i0<n) {cdf[i0]=gpsScanTemp[2u*t];}
 if (i1<n) {cdf[i1]=gpsScanTemp[2u*t+1u];}}
-`, includes108, gpsScanBlocksComputeShaderWGSL;
+`, includes114, gpsScanBlocksComputeShaderWGSL;
 var init_gpsScanBlocks_compute = __esm(() => {
   init_shaderStore();
   init_gaussianPointSplattingScan();
   if (!ShaderStore.ShadersStoreWGSL[name550]) {
     ShaderStore.ShadersStoreWGSL[name550] = shader550;
   }
-  includes108 = [gaussianPointSplattingScanWGSL];
-  for (const inc of includes108) {
+  includes114 = [gaussianPointSplattingScanWGSL];
+  for (const inc of includes114) {
     if (!ShaderStore.IncludesShadersStoreWGSL[inc.name]) {
       ShaderStore.IncludesShadersStoreWGSL[inc.name] = inc.shader;
     }
@@ -100317,15 +102576,15 @@ workgroupBarrier();chunk=chunk+512u;}
 if (t==0u) {let totalGroups=wgCarry/256u+select(0u,1u,(wgCarry % 256u) != 0u);let gx=min(totalGroups,65535u);let gy=totalGroups/65535u+select(0u,1u,(totalGroups % 65535u) != 0u);pointCount[0]=wgCarry; 
 pointCount[1]=totalGroups; 
 indirectArgs[0]=gx;indirectArgs[1]=gy;indirectArgs[2]=1u;}}
-`, includes109, gpsScanSumsComputeShaderWGSL;
+`, includes115, gpsScanSumsComputeShaderWGSL;
 var init_gpsScanSums_compute = __esm(() => {
   init_shaderStore();
   init_gaussianPointSplattingScan();
   if (!ShaderStore.ShadersStoreWGSL[name551]) {
     ShaderStore.ShadersStoreWGSL[name551] = shader551;
   }
-  includes109 = [gaussianPointSplattingScanWGSL];
-  for (const inc of includes109) {
+  includes115 = [gaussianPointSplattingScanWGSL];
+  for (const inc of includes115) {
     if (!ShaderStore.IncludesShadersStoreWGSL[inc.name]) {
       ShaderStore.IncludesShadersStoreWGSL[inc.name] = inc.shader;
     }
@@ -100342,15 +102601,15 @@ var name552 = "gpsScanAddComputeShader", shader552 = `#include<gaussianPointSpla
 @group(0) @binding(0) var<storage,read_write> cdf : array<u32>;@group(0) @binding(1) var<storage,read> blockSums : array<u32>;@compute @workgroup_size(256,1,1)
 fn main(@builtin(global_invocation_id) gid : vec3u) {let i=gid.y*65535u*256u+gid.x;if (i>=arrayLength(&cdf)) {return;}
 cdf[i]=gpsSaturatingAdd(cdf[i],blockSums[i/512u]);}
-`, includes110, gpsScanAddComputeShaderWGSL;
+`, includes116, gpsScanAddComputeShaderWGSL;
 var init_gpsScanAdd_compute = __esm(() => {
   init_shaderStore();
   init_gaussianPointSplattingScan();
   if (!ShaderStore.ShadersStoreWGSL[name552]) {
     ShaderStore.ShadersStoreWGSL[name552] = shader552;
   }
-  includes110 = [gaussianPointSplattingScanWGSL];
-  for (const inc of includes110) {
+  includes116 = [gaussianPointSplattingScanWGSL];
+  for (const inc of includes116) {
     if (!ShaderStore.IncludesShadersStoreWGSL[inc.name]) {
       ShaderStore.IncludesShadersStoreWGSL[inc.name] = inc.shader;
     }
@@ -100372,15 +102631,15 @@ fn main(@builtin(global_invocation_id) gid : vec3u) {let k=gid.x;if (k>GPS_PARTI
 let total=pointCount[0];let count=arrayLength(&cdf);if (total==0u || count==0u) {partTable[k]=0u;return;}
 var pk=u32(f32(k)/f32(GPS_PARTITION_BUCKETS)*f32(total));if (pk>total-1u) {pk=total-1u;}
 partTable[k]=gpsFindGaussian(pk,count);}
-`, includes111, gpsPartitionComputeShaderWGSL;
+`, includes117, gpsPartitionComputeShaderWGSL;
 var init_gpsPartition_compute = __esm(() => {
   init_shaderStore();
   init_gaussianPointSplatting();
   if (!ShaderStore.ShadersStoreWGSL[name553]) {
     ShaderStore.ShadersStoreWGSL[name553] = shader553;
   }
-  includes111 = [gaussianPointSplattingWGSL];
-  for (const inc of includes111) {
+  includes117 = [gaussianPointSplattingWGSL];
+  for (const inc of includes117) {
     if (!ShaderStore.IncludesShadersStoreWGSL[inc.name]) {
       ShaderStore.IncludesShadersStoreWGSL[inc.name] = inc.shader;
     }
@@ -100412,15 +102671,15 @@ st=gpsPcg(st);let dr=gpsUnit(st)-0.5;st=gpsPcg(st);let dg=gpsUnit(st)-0.5;st=gps
 let ordered=select(projected.x,1.0-projected.x,(u32(uniforms.misc.w) & 4u) != 0u);let normalized=clamp((ordered-uniforms.projectedDepth.x)/max(uniforms.projectedDepth.y-uniforms.projectedDepth.x,1e-6),0.0,1.0);depthKey=u32(normalized*f32(GPS_DEPTH_MAX_CODE));}
 let key=gpsPackKey(depthKey,gpsPackRGB565(dithered) ^ u32(uniforms.misc.z));let idx=u32(y)*u32(res.x)+u32(x);if (atomicLoad(&imageBuffer[idx])<=key) {return;}
 atomicMin(&imageBuffer[idx],key);}
-`, includes112, gpsSplatComputeShaderWGSL;
+`, includes118, gpsSplatComputeShaderWGSL;
 var init_gpsSplat_compute = __esm(() => {
   init_shaderStore();
   init_gaussianPointSplatting();
   if (!ShaderStore.ShadersStoreWGSL[name554]) {
     ShaderStore.ShadersStoreWGSL[name554] = shader554;
   }
-  includes112 = [gaussianPointSplattingWGSL];
-  for (const inc of includes112) {
+  includes118 = [gaussianPointSplattingWGSL];
+  for (const inc of includes118) {
     if (!ShaderStore.IncludesShadersStoreWGSL[inc.name]) {
       ShaderStore.IncludesShadersStoreWGSL[inc.name] = inc.shader;
     }
@@ -100456,15 +102715,15 @@ accumBuffer[oi]=vec4f(hitColor*outputHit,outputHit);accumCount[oi]=(gen<<16u) | 
 return;}
 let ox=select(0u,u32(params.upsample.y),n>1u);let oy=select(0u,u32(params.upsample.z),n>1u);let outX=gid.x*n+ox;let outY=gid.y*n+oy;if (outX>=outRes.x || outY>=outRes.y) {return;}
 let outIdx=outY*outRes.x+outX;let packed=accumCount[outIdx];let count=select(0u,packed & 0xFFFFu,(packed>>16u)==gen);let t=select(1.0/(f32(count)+1.0),1.0,count==0u);let prev=accumBuffer[outIdx];let newRgb=mix(prev.rgb,premult,t);let newCov=mix(prev.w,hit,t);accumBuffer[outIdx]=vec4f(newRgb,newCov);accumCount[outIdx]=(gen<<16u) | min(count+1u,u32(params.misc2.x));if (hit>0.5) {accumDepth[outIdx]=depth;} else if (count==0u) {accumDepth[outIdx]=1.0;}}
-`, includes113, gpsResolveComputeShaderWGSL;
+`, includes119, gpsResolveComputeShaderWGSL;
 var init_gpsResolve_compute = __esm(() => {
   init_shaderStore();
   init_gaussianPointSplatting();
   if (!ShaderStore.ShadersStoreWGSL[name555]) {
     ShaderStore.ShadersStoreWGSL[name555] = shader555;
   }
-  includes113 = [gaussianPointSplattingWGSL];
-  for (const inc of includes113) {
+  includes119 = [gaussianPointSplattingWGSL];
+  for (const inc of includes119) {
     if (!ShaderStore.IncludesShadersStoreWGSL[inc.name]) {
       ShaderStore.IncludesShadersStoreWGSL[inc.name] = inc.shader;
     }
@@ -100513,7 +102772,7 @@ normWorldSM=transposeMat3(inverseMat3(normWorldSM));
 #endif
 vNormalW=normalize(normWorldSM*normalUpdated);
 #endif
-vec3 normalView=normalize((projMatrix*vec4(vNormalW,0.0)).xyz);vec3 decalTC=(projMatrix*worldPos).xyz;vDecalTC=decalTC.xy;gl_Position=vec4(uv*2.0-1.0,normalView.z>0.0 ? 2. : decalTC.z,1.0);}`, includes114;
+vec3 normalView=normalize((projMatrix*vec4(vNormalW,0.0)).xyz);vec3 decalTC=(projMatrix*worldPos).xyz;vDecalTC=decalTC.xy;gl_Position=vec4(uv*2.0-1.0,normalView.z>0.0 ? 2. : decalTC.z,1.0);}`, includes120;
 var init_meshUVSpaceRenderer_vertex = __esm(() => {
   init_shaderStore();
   init_bonesDeclaration2();
@@ -100529,8 +102788,8 @@ var init_meshUVSpaceRenderer_vertex = __esm(() => {
   if (!ShaderStore.ShadersStore[name557]) {
     ShaderStore.ShadersStore[name557] = shader557;
   }
-  includes114 = [bonesDeclaration, bakedVertexAnimationDeclaration, morphTargetsVertexGlobalDeclaration, morphTargetsVertexDeclaration, instancesDeclaration, morphTargetsVertexGlobal, morphTargetsVertex, instancesVertex, bonesVertex, bakedVertexAnimation];
-  for (const inc of includes114) {
+  includes120 = [bonesDeclaration, bakedVertexAnimationDeclaration, morphTargetsVertexGlobalDeclaration, morphTargetsVertexDeclaration, instancesDeclaration, morphTargetsVertexGlobal, morphTargetsVertex, instancesVertex, bonesVertex, bakedVertexAnimation];
+  for (const inc of includes120) {
     if (!ShaderStore.IncludesShadersStore[inc.name]) {
       ShaderStore.IncludesShadersStore[inc.name] = inc.shader;
     }
@@ -100614,7 +102873,7 @@ normWorldSM=transposeMat3(inverseMat3(normWorldSM));
 #endif
 vNormalW=normalize(normWorldSM*normalUpdated);
 #endif
-var normalView: vec3f=normalize((uniforms.projMatrix* vec4f(vNormalW,0.0)).xyz);var decalTC: vec3f=(uniforms.projMatrix*worldPos).xyz;vertexOutputs.vDecalTC=decalTC.xy;vertexOutputs.position=vec4f(vertexInputs.uv*2.0-1.0,select(decalTC.z,2.,normalView.z>0.0),1.0);}`, includes115;
+var normalView: vec3f=normalize((uniforms.projMatrix* vec4f(vNormalW,0.0)).xyz);var decalTC: vec3f=(uniforms.projMatrix*worldPos).xyz;vertexOutputs.vDecalTC=decalTC.xy;vertexOutputs.position=vec4f(vertexInputs.uv*2.0-1.0,select(decalTC.z,2.,normalView.z>0.0),1.0);}`, includes121;
 var init_meshUVSpaceRenderer_vertex2 = __esm(() => {
   init_shaderStore();
   init_bonesDeclaration();
@@ -100630,8 +102889,8 @@ var init_meshUVSpaceRenderer_vertex2 = __esm(() => {
   if (!ShaderStore.ShadersStoreWGSL[name563]) {
     ShaderStore.ShadersStoreWGSL[name563] = shader563;
   }
-  includes115 = [bonesDeclarationWGSL, bakedVertexAnimationDeclarationWGSL, morphTargetsVertexGlobalDeclarationWGSL, morphTargetsVertexDeclarationWGSL, instancesDeclarationWGSL, morphTargetsVertexGlobalWGSL, morphTargetsVertexWGSL, instancesVertexWGSL, bonesVertexWGSL, bakedVertexAnimationWGSL];
-  for (const inc of includes115) {
+  includes121 = [bonesDeclarationWGSL, bakedVertexAnimationDeclarationWGSL, morphTargetsVertexGlobalDeclarationWGSL, morphTargetsVertexDeclarationWGSL, instancesDeclarationWGSL, morphTargetsVertexGlobalWGSL, morphTargetsVertexWGSL, instancesVertexWGSL, bonesVertexWGSL, bakedVertexAnimationWGSL];
+  for (const inc of includes121) {
     if (!ShaderStore.IncludesShadersStoreWGSL[inc.name]) {
       ShaderStore.IncludesShadersStoreWGSL[inc.name] = inc.shader;
     }
@@ -100865,7 +103124,7 @@ vertexOutputs.vNormViewDepth=(geometryViewPosition.z-uniforms.cameraInfo.x)/(uni
 #endif
 #endif
 #define CUSTOM_VERTEX_MAIN_END
-}`, includes116, particlesVertexShaderWGSL;
+}`, includes122, particlesVertexShaderWGSL;
 var init_particles_vertex = __esm(() => {
   init_shaderStore();
   init_clipPlaneVertexDeclaration();
@@ -100877,8 +103136,8 @@ var init_particles_vertex = __esm(() => {
   if (!ShaderStore.ShadersStoreWGSL[name569]) {
     ShaderStore.ShadersStoreWGSL[name569] = shader569;
   }
-  includes116 = [clipPlaneVertexDeclarationWGSL, fogVertexDeclarationWGSL, logDepthDeclarationWGSL, clipPlaneVertexWGSL, fogVertexWGSL, logDepthVertexWGSL];
-  for (const inc of includes116) {
+  includes122 = [clipPlaneVertexDeclarationWGSL, fogVertexDeclarationWGSL, logDepthDeclarationWGSL, clipPlaneVertexWGSL, fogVertexWGSL, logDepthVertexWGSL];
+  for (const inc of includes122) {
     if (!ShaderStore.IncludesShadersStoreWGSL[inc.name]) {
       ShaderStore.IncludesShadersStoreWGSL[inc.name] = inc.shader;
     }
@@ -100964,7 +103223,7 @@ let geometryNormalW: vec3f=normalize(input.vGeometryNormalW);
 fragmentOutputs.color=baseColor;
 #endif
 #define CUSTOM_FRAGMENT_MAIN_END
-}`, includes117, particlesPixelShaderWGSL;
+}`, includes123, particlesPixelShaderWGSL;
 var init_particles_fragment = __esm(() => {
   init_shaderStore();
   init_objectIdFunctions2();
@@ -100983,8 +103242,8 @@ var init_particles_fragment = __esm(() => {
   if (!ShaderStore.ShadersStoreWGSL[name570]) {
     ShaderStore.ShadersStoreWGSL[name570] = shader570;
   }
-  includes117 = [objectIdFunctionsWGSL, prePassDeclarationWGSL, clipPlaneFragmentDeclarationWGSL, imageProcessingDeclarationWGSL, logDepthDeclarationWGSL, helperFunctionsWGSL, imageProcessingFunctionsWGSL, fogFragmentDeclarationWGSL, clipPlaneFragmentWGSL, logDepthFragmentWGSL, fogFragmentWGSL, meshBlendTagFragmentOutputWGSL, geometryRenderingFragmentWGSL];
-  for (const inc of includes117) {
+  includes123 = [objectIdFunctionsWGSL, prePassDeclarationWGSL, clipPlaneFragmentDeclarationWGSL, imageProcessingDeclarationWGSL, logDepthDeclarationWGSL, helperFunctionsWGSL, imageProcessingFunctionsWGSL, fogFragmentDeclarationWGSL, clipPlaneFragmentWGSL, logDepthFragmentWGSL, fogFragmentWGSL, meshBlendTagFragmentOutputWGSL, geometryRenderingFragmentWGSL];
+  for (const inc of includes123) {
     if (!ShaderStore.IncludesShadersStoreWGSL[inc.name]) {
       ShaderStore.IncludesShadersStoreWGSL[inc.name] = inc.shader;
     }
@@ -101158,7 +103417,7 @@ vNormViewDepth=(geometryViewPosition.z-cameraInfo.x)/(cameraInfo.y-cameraInfo.x)
 #endif
 #endif
 #define CUSTOM_VERTEX_MAIN_END
-}`, includes118, particlesVertexShader;
+}`, includes124, particlesVertexShader;
 var init_particles_vertex2 = __esm(() => {
   init_shaderStore();
   init_clipPlaneVertexDeclaration2();
@@ -101170,8 +103429,8 @@ var init_particles_vertex2 = __esm(() => {
   if (!ShaderStore.ShadersStore[name571]) {
     ShaderStore.ShadersStore[name571] = shader571;
   }
-  includes118 = [clipPlaneVertexDeclaration, fogVertexDeclaration, logDepthDeclaration, clipPlaneVertex, fogVertex, logDepthVertex];
-  for (const inc of includes118) {
+  includes124 = [clipPlaneVertexDeclaration, fogVertexDeclaration, logDepthDeclaration, clipPlaneVertex, fogVertex, logDepthVertex];
+  for (const inc of includes124) {
     if (!ShaderStore.IncludesShadersStore[inc.name]) {
       ShaderStore.IncludesShadersStore[inc.name] = inc.shader;
     }
@@ -101258,7 +103517,7 @@ vec3 geometryNormalW=normalize(vGeometryNormalW);
 #include<geometryRenderingFragment>
 #endif
 #define CUSTOM_FRAGMENT_MAIN_END
-}`, includes119, particlesPixelShader;
+}`, includes125, particlesPixelShader;
 var init_particles_fragment2 = __esm(() => {
   init_shaderStore();
   init_objectIdFunctions();
@@ -101276,8 +103535,8 @@ var init_particles_fragment2 = __esm(() => {
   if (!ShaderStore.ShadersStore[name572]) {
     ShaderStore.ShadersStore[name572] = shader572;
   }
-  includes119 = [objectIdFunctions, prePassDeclaration, clipPlaneFragmentDeclaration, imageProcessingDeclaration, logDepthDeclaration, helperFunctions, imageProcessingFunctions, fogFragmentDeclaration, clipPlaneFragment, logDepthFragment, fogFragment, geometryRenderingFragment];
-  for (const inc of includes119) {
+  includes125 = [objectIdFunctions, prePassDeclaration, clipPlaneFragmentDeclaration, imageProcessingDeclaration, logDepthDeclaration, helperFunctions, imageProcessingFunctions, fogFragmentDeclaration, clipPlaneFragment, logDepthFragment, fogFragment, geometryRenderingFragment];
+  for (const inc of includes125) {
     if (!ShaderStore.IncludesShadersStore[inc.name]) {
       ShaderStore.IncludesShadersStore[inc.name] = inc.shader;
     }
@@ -101511,7 +103770,7 @@ vertexOutputs.vGeometryNormalV=vec3f(0.0);
 }
 #endif
 }
-`, includes120, gpuRenderParticlesVertexShaderWGSL;
+`, includes126, gpuRenderParticlesVertexShaderWGSL;
 var init_gpuRenderParticles_vertex = __esm(() => {
   init_shaderStore();
   init_clipPlaneVertexDeclaration();
@@ -101523,8 +103782,8 @@ var init_gpuRenderParticles_vertex = __esm(() => {
   if (!ShaderStore.ShadersStoreWGSL[name579]) {
     ShaderStore.ShadersStoreWGSL[name579] = shader579;
   }
-  includes120 = [clipPlaneVertexDeclarationWGSL, fogVertexDeclarationWGSL, logDepthDeclarationWGSL, clipPlaneVertexWGSL, fogVertexWGSL, logDepthVertexWGSL];
-  for (const inc of includes120) {
+  includes126 = [clipPlaneVertexDeclarationWGSL, fogVertexDeclarationWGSL, logDepthDeclarationWGSL, clipPlaneVertexWGSL, fogVertexWGSL, logDepthVertexWGSL];
+  for (const inc of includes126) {
     if (!ShaderStore.IncludesShadersStoreWGSL[inc.name]) {
       ShaderStore.IncludesShadersStoreWGSL[inc.name] = inc.shader;
     }
@@ -101602,7 +103861,7 @@ let geometryNormalW: vec3f=normalize(input.vGeometryNormalW);
 fragmentOutputs.color=baseColor;
 #endif
 }
-`, includes121, gpuRenderParticlesPixelShaderWGSL;
+`, includes127, gpuRenderParticlesPixelShaderWGSL;
 var init_gpuRenderParticles_fragment = __esm(() => {
   init_shaderStore();
   init_objectIdFunctions2();
@@ -101621,8 +103880,8 @@ var init_gpuRenderParticles_fragment = __esm(() => {
   if (!ShaderStore.ShadersStoreWGSL[name580]) {
     ShaderStore.ShadersStoreWGSL[name580] = shader580;
   }
-  includes121 = [objectIdFunctionsWGSL, prePassDeclarationWGSL, clipPlaneFragmentDeclarationWGSL, imageProcessingDeclarationWGSL, logDepthDeclarationWGSL, helperFunctionsWGSL, imageProcessingFunctionsWGSL, fogFragmentDeclarationWGSL, clipPlaneFragmentWGSL, logDepthFragmentWGSL, fogFragmentWGSL, meshBlendTagFragmentOutputWGSL, geometryRenderingFragmentWGSL];
-  for (const inc of includes121) {
+  includes127 = [objectIdFunctionsWGSL, prePassDeclarationWGSL, clipPlaneFragmentDeclarationWGSL, imageProcessingDeclarationWGSL, logDepthDeclarationWGSL, helperFunctionsWGSL, imageProcessingFunctionsWGSL, fogFragmentDeclarationWGSL, clipPlaneFragmentWGSL, logDepthFragmentWGSL, fogFragmentWGSL, meshBlendTagFragmentOutputWGSL, geometryRenderingFragmentWGSL];
+  for (const inc of includes127) {
     if (!ShaderStore.IncludesShadersStoreWGSL[inc.name]) {
       ShaderStore.IncludesShadersStoreWGSL[inc.name] = inc.shader;
     }
@@ -101741,15 +104000,15 @@ FsrEasuTapF(aC,aW,vec2( 1.0, 2.0)-pp,dir,len2,lob,clp,vec3(zzonR.z,zzonG.z,zzonB
 FsrEasuTapF(aC,aW,vec2( 0.0, 2.0)-pp,dir,len2,lob,clp,vec3(zzonR.w,zzonG.w,zzonB.w)); 
 return min(max4,max(min4,aC*vec3(1.0/aW)));}
 void main() {ivec2 ip=ivec2(gl_FragCoord.xy);vec3 pix=FsrEasuF(ip,con0,con1,con2,con3);gl_FragColor=vec4(pix,1.0);}
-`, includes125;
+`, includes131;
 var init_fsr1Upscale_fragment = __esm(() => {
   init_shaderStore();
   init_ffxFunctions();
   if (!ShaderStore.ShadersStore[name593]) {
     ShaderStore.ShadersStore[name593] = shader593;
   }
-  includes125 = [ffxFunctions];
-  for (const inc of includes125) {
+  includes131 = [ffxFunctions];
+  for (const inc of includes131) {
     if (!ShaderStore.IncludesShadersStore[inc.name]) {
       ShaderStore.IncludesShadersStore[inc.name] = inc.shader;
     }
@@ -101765,15 +104024,15 @@ void main() {ivec2 sp=ivec2(gl_FragCoord.xy);vec3 b=FsrRcasLoadF(sp+ivec2( 0,-1)
 lobe*=nz;
 #endif
 float rcpL=APrxMedRcpF1(4.0*lobe+1.0);float pixR=(lobe*bR+lobe*dR+lobe*hR+lobe*fR+eR)*rcpL;float pixG=(lobe*bG+lobe*dG+lobe*hG+lobe*fG+eG)*rcpL;float pixB=(lobe*bB+lobe*dB+lobe*hB+lobe*fB+eB)*rcpL;gl_FragColor=vec4(pixR,pixG,pixB,1.0);}
-`, includes126;
+`, includes132;
 var init_fsr1Sharpen_fragment = __esm(() => {
   init_shaderStore();
   init_ffxFunctions();
   if (!ShaderStore.ShadersStore[name594]) {
     ShaderStore.ShadersStore[name594] = shader594;
   }
-  includes126 = [ffxFunctions];
-  for (const inc of includes126) {
+  includes132 = [ffxFunctions];
+  for (const inc of includes132) {
     if (!ShaderStore.IncludesShadersStore[inc.name]) {
       ShaderStore.IncludesShadersStore[inc.name] = inc.shader;
     }
@@ -101848,15 +104107,15 @@ FsrEasuTapF(&aC,&aW,vec2f( 0.0,2.0)-pp,dir,len2,lob,clp,vec3f(zzonR.w,zzonG.w,zz
 *pix=min(max4,max(min4,aC*vec3f(1.0/aW)));}
 @fragment
 fn main(input: FragmentInputs)->FragmentOutputs {var pix: vec3f;let ip=vec2u(fragmentInputs.position.xy);FsrEasuF(&pix,ip,uniforms.con0,uniforms.con1,uniforms.con2,uniforms.con3);fragmentOutputs.color=vec4f(pix,1);}
-`, includes127;
+`, includes133;
 var init_fsr1Upscale_fragment2 = __esm(() => {
   init_shaderStore();
   init_ffxFunctions2();
   if (!ShaderStore.ShadersStoreWGSL[name596]) {
     ShaderStore.ShadersStoreWGSL[name596] = shader596;
   }
-  includes127 = [ffxFunctionsWGSL];
-  for (const inc of includes127) {
+  includes133 = [ffxFunctionsWGSL];
+  for (const inc of includes133) {
     if (!ShaderStore.IncludesShadersStoreWGSL[inc.name]) {
       ShaderStore.IncludesShadersStoreWGSL[inc.name] = inc.shader;
     }
@@ -101880,15 +104139,15 @@ lobe*=nz;
 let rcpL=APrxMedRcpF1(f32(4.0)*lobe+f32(1.0));*pixR=(lobe*bR+lobe*dR+lobe*hR+lobe*fR+eR)*rcpL;*pixG=(lobe*bG+lobe*dG+lobe*hG+lobe*fG+eG)*rcpL;*pixB=(lobe*bB+lobe*dB+lobe*hB+lobe*fB+eB)*rcpL;return;}
 @fragment
 fn main(input: FragmentInputs)->FragmentOutputs {var pixR: f32;var pixG: f32;var pixB: f32;let ip=vec2u(fragmentInputs.position.xy);FsrRcasF(&pixR,&pixG,&pixB,ip,uniforms.con);fragmentOutputs.color=vec4f(pixR,pixG,pixB,1);}
-`, includes128;
+`, includes134;
 var init_fsr1Sharpen_fragment2 = __esm(() => {
   init_shaderStore();
   init_ffxFunctions2();
   if (!ShaderStore.ShadersStoreWGSL[name597]) {
     ShaderStore.ShadersStoreWGSL[name597] = shader597;
   }
-  includes128 = [ffxFunctionsWGSL];
-  for (const inc of includes128) {
+  includes134 = [ffxFunctionsWGSL];
+  for (const inc of includes134) {
     if (!ShaderStore.IncludesShadersStoreWGSL[inc.name]) {
       ShaderStore.IncludesShadersStoreWGSL[inc.name] = inc.shader;
     }
@@ -101963,7 +104222,7 @@ vertexOutputs.vUV=(uniforms.diffuseMatrix*vec4f(uv2Updated,1.0,0.0)).xy;
 #endif
 #endif
 }
-`, includes129, volumetricLightScatteringPassVertexShaderWGSL;
+`, includes135, volumetricLightScatteringPassVertexShaderWGSL;
 var init_volumetricLightScatteringPass_vertex = __esm(() => {
   init_shaderStore();
   init_bonesDeclaration();
@@ -101979,8 +104238,8 @@ var init_volumetricLightScatteringPass_vertex = __esm(() => {
   if (!ShaderStore.ShadersStoreWGSL[name600]) {
     ShaderStore.ShadersStoreWGSL[name600] = shader600;
   }
-  includes129 = [bonesDeclarationWGSL, bakedVertexAnimationDeclarationWGSL, morphTargetsVertexGlobalDeclarationWGSL, morphTargetsVertexDeclarationWGSL, instancesDeclarationWGSL, morphTargetsVertexGlobalWGSL, morphTargetsVertexWGSL, instancesVertexWGSL, bonesVertexWGSL, bakedVertexAnimationWGSL];
-  for (const inc of includes129) {
+  includes135 = [bonesDeclarationWGSL, bakedVertexAnimationDeclarationWGSL, morphTargetsVertexGlobalDeclarationWGSL, morphTargetsVertexDeclarationWGSL, instancesDeclarationWGSL, morphTargetsVertexGlobalWGSL, morphTargetsVertexWGSL, instancesVertexWGSL, bonesVertexWGSL, bakedVertexAnimationWGSL];
+  for (const inc of includes135) {
     if (!ShaderStore.IncludesShadersStoreWGSL[inc.name]) {
       ShaderStore.IncludesShadersStoreWGSL[inc.name] = inc.shader;
     }
@@ -102020,7 +104279,7 @@ var exports_volumetricLightScattering_fragment2 = {};
 __export(exports_volumetricLightScattering_fragment2, {
   volumetricLightScatteringPixelShader: () => volumetricLightScatteringPixelShader
 });
-var name602 = "volumetricLightScatteringPixelShader", shader602 = `uniform sampler2D textureSampler;uniform sampler2D lightScatteringSampler;uniform float decay;uniform float exposure;uniform float weight;uniform float density;uniform vec2 meshPositionOnScreen;varying vec2 vUV;
+var name602 = "volumetricLightScatteringPixelShader", shader602 = `uniform highp sampler2D textureSampler;uniform highp sampler2D lightScatteringSampler;uniform float decay;uniform float exposure;uniform float weight;uniform float density;uniform vec2 meshPositionOnScreen;varying vec2 vUV;
 #define CUSTOM_FRAGMENT_DEFINITIONS
 void main(void) {
 #define CUSTOM_FRAGMENT_MAIN_BEGIN
@@ -102082,7 +104341,7 @@ vUV=vec2(diffuseMatrix*vec4(uv2Updated,1.0,0.0));
 #endif
 #endif
 }
-`, includes130, volumetricLightScatteringPassVertexShader;
+`, includes136, volumetricLightScatteringPassVertexShader;
 var init_volumetricLightScatteringPass_vertex2 = __esm(() => {
   init_shaderStore();
   init_bonesDeclaration2();
@@ -102098,8 +104357,8 @@ var init_volumetricLightScatteringPass_vertex2 = __esm(() => {
   if (!ShaderStore.ShadersStore[name603]) {
     ShaderStore.ShadersStore[name603] = shader603;
   }
-  includes130 = [bonesDeclaration, bakedVertexAnimationDeclaration, morphTargetsVertexGlobalDeclaration, morphTargetsVertexDeclaration, instancesDeclaration, morphTargetsVertexGlobal, morphTargetsVertex, instancesVertex, bonesVertex, bakedVertexAnimation];
-  for (const inc of includes130) {
+  includes136 = [bonesDeclaration, bakedVertexAnimationDeclaration, morphTargetsVertexGlobalDeclaration, morphTargetsVertexDeclaration, instancesDeclaration, morphTargetsVertexGlobal, morphTargetsVertex, instancesVertex, bonesVertex, bakedVertexAnimation];
+  for (const inc of includes136) {
     if (!ShaderStore.IncludesShadersStore[inc.name]) {
       ShaderStore.IncludesShadersStore[inc.name] = inc.shader;
     }
@@ -102267,7 +104526,7 @@ gl_Position=viewProjection*worldPos;
 #endif
 #define CUSTOM_VERTEX_MAIN_END
 }
-`, includes131, boundingBoxRendererVertexShader;
+`, includes137, boundingBoxRendererVertexShader;
 var init_boundingBoxRenderer_vertex2 = __esm(() => {
   init_shaderStore();
   init_boundingBoxRendererVertexDeclaration();
@@ -102275,8 +104534,8 @@ var init_boundingBoxRenderer_vertex2 = __esm(() => {
   if (!ShaderStore.ShadersStore[name613]) {
     ShaderStore.ShadersStore[name613] = shader613;
   }
-  includes131 = [boundingBoxRendererVertexDeclaration, boundingBoxRendererUboDeclaration];
-  for (const inc of includes131) {
+  includes137 = [boundingBoxRendererVertexDeclaration, boundingBoxRendererUboDeclaration];
+  for (const inc of includes137) {
     if (!ShaderStore.IncludesShadersStore[inc.name]) {
       ShaderStore.IncludesShadersStore[inc.name] = inc.shader;
     }
@@ -102306,7 +104565,7 @@ void main(void) {
 #define CUSTOM_FRAGMENT_MAIN_BEGIN
 gl_FragColor=color;
 #define CUSTOM_FRAGMENT_MAIN_END
-}`, includes132, boundingBoxRendererPixelShader;
+}`, includes138, boundingBoxRendererPixelShader;
 var init_boundingBoxRenderer_fragment2 = __esm(() => {
   init_shaderStore();
   init_boundingBoxRendererFragmentDeclaration();
@@ -102314,8 +104573,8 @@ var init_boundingBoxRenderer_fragment2 = __esm(() => {
   if (!ShaderStore.ShadersStore[name615]) {
     ShaderStore.ShadersStore[name615] = shader615;
   }
-  includes132 = [boundingBoxRendererFragmentDeclaration, boundingBoxRendererUboDeclaration];
-  for (const inc of includes132) {
+  includes138 = [boundingBoxRendererFragmentDeclaration, boundingBoxRendererUboDeclaration];
+  for (const inc of includes138) {
     if (!ShaderStore.IncludesShadersStore[inc.name]) {
       ShaderStore.IncludesShadersStore[inc.name] = inc.shader;
     }
@@ -102347,7 +104606,7 @@ var worldPos: vec4f=finalWorld*vec4f(vertexInputs.position,1.0);
 #endif
 #include<logDepthVertex>
 #define CUSTOM_VERTEX_MAIN_END
-}`, includes133, lineVertexShaderWGSL;
+}`, includes139, lineVertexShaderWGSL;
 var init_line_vertex = __esm(() => {
   init_shaderStore();
   init_instancesDeclaration();
@@ -102361,8 +104620,8 @@ var init_line_vertex = __esm(() => {
   if (!ShaderStore.ShadersStoreWGSL[name616]) {
     ShaderStore.ShadersStoreWGSL[name616] = shader616;
   }
-  includes133 = [instancesDeclarationWGSL, clipPlaneVertexDeclarationWGSL, sceneUboDeclarationWGSL, meshUboDeclarationWGSL, logDepthDeclarationWGSL, instancesVertexWGSL, clipPlaneVertexWGSL, logDepthVertexWGSL];
-  for (const inc of includes133) {
+  includes139 = [instancesDeclarationWGSL, clipPlaneVertexDeclarationWGSL, sceneUboDeclarationWGSL, meshUboDeclarationWGSL, logDepthDeclarationWGSL, instancesVertexWGSL, clipPlaneVertexWGSL, logDepthVertexWGSL];
+  for (const inc of includes139) {
     if (!ShaderStore.IncludesShadersStoreWGSL[inc.name]) {
       ShaderStore.IncludesShadersStoreWGSL[inc.name] = inc.shader;
     }
@@ -102386,7 +104645,7 @@ fn main(input: FragmentInputs)->FragmentOutputs {
 #include<clipPlaneFragment>
 fragmentOutputs.color=uniforms.color;
 #define CUSTOM_FRAGMENT_MAIN_END
-}`, includes134, linePixelShaderWGSL;
+}`, includes140, linePixelShaderWGSL;
 var init_line_fragment = __esm(() => {
   init_shaderStore();
   init_clipPlaneFragmentDeclaration();
@@ -102396,8 +104655,8 @@ var init_line_fragment = __esm(() => {
   if (!ShaderStore.ShadersStoreWGSL[name617]) {
     ShaderStore.ShadersStoreWGSL[name617] = shader617;
   }
-  includes134 = [clipPlaneFragmentDeclarationWGSL, logDepthDeclarationWGSL, logDepthFragmentWGSL, clipPlaneFragmentWGSL];
-  for (const inc of includes134) {
+  includes140 = [clipPlaneFragmentDeclarationWGSL, logDepthDeclarationWGSL, logDepthFragmentWGSL, clipPlaneFragmentWGSL];
+  for (const inc of includes140) {
     if (!ShaderStore.IncludesShadersStoreWGSL[inc.name]) {
       ShaderStore.IncludesShadersStoreWGSL[inc.name] = inc.shader;
     }
@@ -102453,7 +104712,7 @@ vec4 worldPos=finalWorld*vec4(position,1.0);
 #endif
 #include<logDepthVertex>
 #define CUSTOM_VERTEX_MAIN_END
-}`, includes135, lineVertexShader;
+}`, includes141, lineVertexShader;
 var init_line_vertex2 = __esm(() => {
   init_shaderStore();
   init_lineVertexDeclaration();
@@ -102469,8 +104728,8 @@ var init_line_vertex2 = __esm(() => {
   if (!ShaderStore.ShadersStore[name620]) {
     ShaderStore.ShadersStore[name620] = shader620;
   }
-  includes135 = [lineVertexDeclaration, sceneUboDeclaration, meshUboDeclaration, lineUboDeclaration, instancesDeclaration, clipPlaneVertexDeclaration, logDepthDeclaration, instancesVertex, clipPlaneVertex, logDepthVertex];
-  for (const inc of includes135) {
+  includes141 = [lineVertexDeclaration, sceneUboDeclaration, meshUboDeclaration, lineUboDeclaration, instancesDeclaration, clipPlaneVertexDeclaration, logDepthDeclaration, instancesVertex, clipPlaneVertex, logDepthVertex];
+  for (const inc of includes141) {
     if (!ShaderStore.IncludesShadersStore[inc.name]) {
       ShaderStore.IncludesShadersStore[inc.name] = inc.shader;
     }
@@ -102496,7 +104755,7 @@ void main(void) {
 #include<clipPlaneFragment>
 gl_FragColor=color;
 #define CUSTOM_FRAGMENT_MAIN_END
-}`, includes136, linePixelShader;
+}`, includes142, linePixelShader;
 var init_line_fragment2 = __esm(() => {
   init_shaderStore();
   init_clipPlaneFragmentDeclaration2();
@@ -102506,8 +104765,8 @@ var init_line_fragment2 = __esm(() => {
   if (!ShaderStore.ShadersStore[name621]) {
     ShaderStore.ShadersStore[name621] = shader621;
   }
-  includes136 = [clipPlaneFragmentDeclaration, logDepthDeclaration, logDepthFragment, clipPlaneFragment];
-  for (const inc of includes136) {
+  includes142 = [clipPlaneFragmentDeclaration, logDepthDeclaration, logDepthFragment, clipPlaneFragment];
+  for (const inc of includes142) {
     if (!ShaderStore.IncludesShadersStore[inc.name]) {
       ShaderStore.IncludesShadersStore[inc.name] = inc.shader;
     }
@@ -102609,7 +104868,7 @@ let phase=0.;let n=min(sampleCount,sampleBudget);var totalIrradiance=vec3f(0.);v
 {EvaluateSample(i,n,S,d,centerPosVS,mmPerUnit,pixelsPerMm,
 phase,&totalIrradiance,&totalWeight);}
 totalWeight=max(totalWeight,vec3f(HALF_MIN));fragmentOutputs.color=vec4f(inputColor.rgb+albedo*max(totalIrradiance/totalWeight,vec3f(0.0)),1.);}
-`, includes137, subSurfaceScatteringPixelShaderWGSL;
+`, includes143, subSurfaceScatteringPixelShaderWGSL;
 var init_subSurfaceScattering_fragment = __esm(() => {
   init_shaderStore();
   init_helperFunctions2();
@@ -102619,8 +104878,8 @@ var init_subSurfaceScattering_fragment = __esm(() => {
   if (!ShaderStore.ShadersStoreWGSL[name624]) {
     ShaderStore.ShadersStoreWGSL[name624] = shader624;
   }
-  includes137 = [helperFunctionsWGSL, fibonacciWGSL, subSurfaceScatteringFunctionsWGSL, diffusionProfileWGSL];
-  for (const inc of includes137) {
+  includes143 = [helperFunctionsWGSL, fibonacciWGSL, subSurfaceScatteringFunctionsWGSL, diffusionProfileWGSL];
+  for (const inc of includes143) {
     if (!ShaderStore.IncludesShadersStoreWGSL[inc.name]) {
       ShaderStore.IncludesShadersStoreWGSL[inc.name] = inc.shader;
     }
@@ -102721,7 +104980,7 @@ float phase=0.;int n=min(sampleCount,sampleBudget);vec3 centerWeight =vec3(0.);
 vec3 totalIrradiance=vec3(0.);vec3 totalWeight =vec3(0.);for (int i=0; i<n; i++)
 {EvaluateSample(i,n,S,d,centerPosVS,mmPerUnit,pixelsPerMm,
 phase,totalIrradiance,totalWeight);}
-totalWeight=max(totalWeight,HALF_MIN);gl_FragColor=vec4(inputColor.rgb+albedo*max(totalIrradiance/totalWeight,vec3(0.0)),1.);}`, includes138, subSurfaceScatteringPixelShader;
+totalWeight=max(totalWeight,HALF_MIN);gl_FragColor=vec4(inputColor.rgb+albedo*max(totalIrradiance/totalWeight,vec3(0.0)),1.);}`, includes144, subSurfaceScatteringPixelShader;
 var init_subSurfaceScattering_fragment2 = __esm(() => {
   init_shaderStore();
   init_helperFunctions();
@@ -102731,8 +104990,8 @@ var init_subSurfaceScattering_fragment2 = __esm(() => {
   if (!ShaderStore.ShadersStore[name627]) {
     ShaderStore.ShadersStore[name627] = shader627;
   }
-  includes138 = [helperFunctions, fibonacci, subSurfaceScatteringFunctions, diffusionProfile];
-  for (const inc of includes138) {
+  includes144 = [helperFunctions, fibonacci, subSurfaceScatteringFunctions, diffusionProfile];
+  for (const inc of includes144) {
     if (!ShaderStore.IncludesShadersStore[inc.name]) {
       ShaderStore.IncludesShadersStore[inc.name] = inc.shader;
     }
@@ -102762,7 +105021,7 @@ if (textureSample(diffuseSampler,diffuseSamplerSampler,fragmentInputs.vUV).a<0.4
 #include<logDepthFragment>
 fragmentOutputs.color=uniforms.color;
 #define CUSTOM_FRAGMENT_MAIN_END
-}`, includes139, outlinePixelShaderWGSL;
+}`, includes145, outlinePixelShaderWGSL;
 var init_outline_fragment = __esm(() => {
   init_shaderStore();
   init_clipPlaneFragmentDeclaration();
@@ -102772,8 +105031,8 @@ var init_outline_fragment = __esm(() => {
   if (!ShaderStore.ShadersStoreWGSL[name628]) {
     ShaderStore.ShadersStoreWGSL[name628] = shader628;
   }
-  includes139 = [clipPlaneFragmentDeclarationWGSL, logDepthDeclarationWGSL, clipPlaneFragmentWGSL, logDepthFragmentWGSL];
-  for (const inc of includes139) {
+  includes145 = [clipPlaneFragmentDeclarationWGSL, logDepthDeclarationWGSL, clipPlaneFragmentWGSL, logDepthFragmentWGSL];
+  for (const inc of includes145) {
     if (!ShaderStore.IncludesShadersStoreWGSL[inc.name]) {
       ShaderStore.IncludesShadersStoreWGSL[inc.name] = inc.shader;
     }
@@ -102832,7 +105091,7 @@ vertexOutputs.vUV=(uniforms.diffuseMatrix*vec4f(uv2Updated,1.0,0.0)).xy;
 #include<clipPlaneVertex>
 #include<logDepthVertex>
 }
-`, includes140, outlineVertexShaderWGSL;
+`, includes146, outlineVertexShaderWGSL;
 var init_outline_vertex = __esm(() => {
   init_shaderStore();
   init_bonesDeclaration();
@@ -102852,8 +105111,8 @@ var init_outline_vertex = __esm(() => {
   if (!ShaderStore.ShadersStoreWGSL[name629]) {
     ShaderStore.ShadersStoreWGSL[name629] = shader629;
   }
-  includes140 = [bonesDeclarationWGSL, bakedVertexAnimationDeclarationWGSL, morphTargetsVertexGlobalDeclarationWGSL, morphTargetsVertexDeclarationWGSL, clipPlaneVertexDeclarationWGSL, instancesDeclarationWGSL, logDepthDeclarationWGSL, morphTargetsVertexGlobalWGSL, morphTargetsVertexWGSL, instancesVertexWGSL, bonesVertexWGSL, bakedVertexAnimationWGSL, clipPlaneVertexWGSL, logDepthVertexWGSL];
-  for (const inc of includes140) {
+  includes146 = [bonesDeclarationWGSL, bakedVertexAnimationDeclarationWGSL, morphTargetsVertexGlobalDeclarationWGSL, morphTargetsVertexDeclarationWGSL, clipPlaneVertexDeclarationWGSL, instancesDeclarationWGSL, logDepthDeclarationWGSL, morphTargetsVertexGlobalWGSL, morphTargetsVertexWGSL, instancesVertexWGSL, bonesVertexWGSL, bakedVertexAnimationWGSL, clipPlaneVertexWGSL, logDepthVertexWGSL];
+  for (const inc of includes146) {
     if (!ShaderStore.IncludesShadersStoreWGSL[inc.name]) {
       ShaderStore.IncludesShadersStoreWGSL[inc.name] = inc.shader;
     }
@@ -102886,7 +105145,7 @@ discard;
 #include<logDepthFragment>
 gl_FragColor=color;
 #define CUSTOM_FRAGMENT_MAIN_END
-}`, includes141, outlinePixelShader;
+}`, includes147, outlinePixelShader;
 var init_outline_fragment2 = __esm(() => {
   init_shaderStore();
   init_clipPlaneFragmentDeclaration2();
@@ -102896,8 +105155,8 @@ var init_outline_fragment2 = __esm(() => {
   if (!ShaderStore.ShadersStore[name630]) {
     ShaderStore.ShadersStore[name630] = shader630;
   }
-  includes141 = [clipPlaneFragmentDeclaration, logDepthDeclaration, clipPlaneFragment, logDepthFragment];
-  for (const inc of includes141) {
+  includes147 = [clipPlaneFragmentDeclaration, logDepthDeclaration, clipPlaneFragment, logDepthFragment];
+  for (const inc of includes147) {
     if (!ShaderStore.IncludesShadersStore[inc.name]) {
       ShaderStore.IncludesShadersStore[inc.name] = inc.shader;
     }
@@ -102956,7 +105215,7 @@ vUV=vec2(diffuseMatrix*vec4(uv2Updated,1.0,0.0));
 #include<clipPlaneVertex>
 #include<logDepthVertex>
 }
-`, includes142, outlineVertexShader;
+`, includes148, outlineVertexShader;
 var init_outline_vertex2 = __esm(() => {
   init_shaderStore();
   init_bonesDeclaration2();
@@ -102976,8 +105235,8 @@ var init_outline_vertex2 = __esm(() => {
   if (!ShaderStore.ShadersStore[name631]) {
     ShaderStore.ShadersStore[name631] = shader631;
   }
-  includes142 = [bonesDeclaration, bakedVertexAnimationDeclaration, morphTargetsVertexGlobalDeclaration, morphTargetsVertexDeclaration, clipPlaneVertexDeclaration, instancesDeclaration, logDepthDeclaration, morphTargetsVertexGlobal, morphTargetsVertex, instancesVertex, bonesVertex, bakedVertexAnimation, clipPlaneVertex, logDepthVertex];
-  for (const inc of includes142) {
+  includes148 = [bonesDeclaration, bakedVertexAnimationDeclaration, morphTargetsVertexGlobalDeclaration, morphTargetsVertexDeclaration, clipPlaneVertexDeclaration, instancesDeclaration, logDepthDeclaration, morphTargetsVertexGlobal, morphTargetsVertex, instancesVertex, bonesVertex, bakedVertexAnimation, clipPlaneVertex, logDepthVertex];
+  for (const inc of includes148) {
     if (!ShaderStore.IncludesShadersStore[inc.name]) {
       ShaderStore.IncludesShadersStore[inc.name] = inc.shader;
     }
@@ -108277,6 +110536,13 @@ class SubMesh {
     }
     return drawWrapper;
   }
+  setIndirectDrawBuffer(buffer, byteOffset, renderPassId) {
+    if (buffer) {
+      (this._indirectDrawBuffers ?? (this._indirectDrawBuffers = new Map)).set(renderPassId, { buffer, byteOffset });
+    } else {
+      this._indirectDrawBuffers?.delete(renderPassId);
+    }
+  }
   _removeDrawWrapper(passId, disposeWrapper = true, immediate = false) {
     if (disposeWrapper) {
       this._drawWrappers[passId]?.dispose(immediate);
@@ -108295,6 +110561,31 @@ class SubMesh {
   }
   _setMainDrawWrapperOverride(wrapper) {
     this._mainDrawWrapperOverride = wrapper;
+  }
+  _invalidateVertexBuffers() {
+    for (const drawWrapper of this._drawWrappers) {
+      drawWrapper?.drawContext?._invalidateVertexBuffers?.();
+    }
+    this._mainDrawWrapperOverride?.drawContext?._invalidateVertexBuffers?.();
+    const scene = this._mesh.getScene();
+    this._invalidateMaterialVertexBuffers(this._renderingMesh.material ?? (scene._hasDefaultMaterial ? scene.defaultMaterial : null));
+    const passMaterials = this._renderingMesh._internalAbstractMeshDataInfo._materialForRenderPass;
+    if (passMaterials) {
+      for (const material of passMaterials) {
+        this._invalidateMaterialVertexBuffers(material);
+      }
+    }
+  }
+  _invalidateMaterialVertexBuffers(material) {
+    if (material && this._isMultiMaterial(material)) {
+      material = material.getSubMaterial(this.materialIndex);
+    }
+    if (material) {
+      if (!material._storeEffectOnSubMeshes) {
+        material._getDrawWrapper().drawContext?._invalidateVertexBuffers?.();
+      }
+      material.shadowDepthWrapper?._invalidateVertexBuffers(this);
+    }
   }
   setEffect(effect, defines = null, materialContext, resetContext = true) {
     const drawWrapper = this._drawWrapper;
@@ -108655,6 +110946,7 @@ class SubMesh {
     const index = this._mesh.subMeshes.indexOf(this);
     this._mesh.subMeshes.splice(index, 1);
     this.resetDrawCache(undefined, immediate);
+    this._indirectDrawBuffers = undefined;
   }
   getClassName() {
     return "SubMesh";
@@ -112602,6 +114894,7 @@ class Geometry {
     if (this._vertexBuffers[kind]) {
       this._vertexBuffers[kind].dispose();
       delete this._vertexBuffers[kind];
+      this._invalidateVertexBuffers();
     }
     if (this._vertexArrayObjects) {
       this._disposeVertexArrayObjects();
@@ -112632,6 +114925,7 @@ class Geometry {
         mesh.synchronizeInstances();
       }
     }
+    this._invalidateVertexBuffers();
     this._notifyUpdate(kind);
   }
   updateVerticesDataDirectly(kind, data, offset, useBytes = false) {
@@ -112639,7 +114933,11 @@ class Geometry {
     if (!vertexBuffer) {
       return;
     }
+    const alignedBuffer = vertexBuffer._alignedBuffer;
     vertexBuffer.updateDirectly(data, offset, useBytes);
+    if (vertexBuffer._alignedBuffer !== alignedBuffer) {
+      this._invalidateVertexBuffers();
+    }
     this._notifyUpdate(kind);
   }
   updateVerticesData(kind, data, updateExtends = false) {
@@ -112647,7 +114945,11 @@ class Geometry {
     if (!vertexBuffer) {
       return;
     }
+    const alignedBuffer = vertexBuffer._alignedBuffer;
     vertexBuffer.update(data);
+    if (vertexBuffer._alignedBuffer !== alignedBuffer) {
+      this._invalidateVertexBuffers();
+    }
     if (kind === VertexBuffer.PositionKind) {
       this._updateBoundingInfo(updateExtends, data);
     }
@@ -112920,6 +115222,16 @@ class Geometry {
     }
     mesh._syncGeometryWithMorphTargetManager();
     mesh.synchronizeInstances();
+  }
+  _invalidateVertexBuffers() {
+    if (!this._engine.isWebGPU) {
+      return;
+    }
+    for (const mesh of this._meshes) {
+      for (const subMesh of mesh.subMeshes) {
+        subMesh._invalidateVertexBuffers();
+      }
+    }
   }
   _notifyUpdate(kind) {
     if (this.onGeometryUpdated) {
@@ -114050,6 +116362,77 @@ var Material = (() => {
     _setDrawWrapper(drawWrapper) {
       this._drawWrapper = drawWrapper;
     }
+    _keepRecordedDrawReference(effect, drawWrapper, domain = null) {
+      const references = this._recordedDrawReferences ?? (this._recordedDrawReferences = new WeakMap);
+      const engine = this._scene.getEngine();
+      const frameId = engine.frameId;
+      const epoch = engine._recordedDrawReferencesEpoch;
+      const view = domain ? null : this._scene.getSceneUniformBuffer();
+      const entry = references.get(effect);
+      if (entry) {
+        entry.frameId = frameId;
+        entry.epoch = epoch;
+        entry.view = view;
+        entry.domain = domain;
+        entry.drawWrapper = drawWrapper;
+      } else {
+        references.set(effect, { frameId, epoch, view, domain, drawWrapper });
+      }
+    }
+    _dropRecordedDrawReferences() {
+      this._recordedDrawReferences = null;
+    }
+    _getRecordedDrawReference(effect, domain = null) {
+      const entry = this._recordedDrawReferences?.get(effect);
+      const engine = this._scene.getEngine();
+      return entry && entry.frameId === engine.frameId && entry.epoch === engine._recordedDrawReferencesEpoch && entry.view === (domain ? null : this._scene.getSceneUniformBuffer()) && entry.domain === domain ? entry.drawWrapper : null;
+    }
+    static _GetSamplerKey(texture) {
+      const internal = texture.getInternalTexture();
+      const filtering = (internal?.samplingMode ?? 0) + 16 * (internal?.useMipMaps ? 1 : 0) + 32 * (internal?._comparisonFunction ?? 0);
+      return texture.wrapU + 4 * (texture.wrapV + 4 * (texture.wrapR + 4 * (texture.anisotropicFilteringLevel + 64 * filtering)));
+    }
+    _getTexturesVersion() {
+      const frameId = this._scene.getEngine().frameId;
+      if (this._texturesVersionFrameId !== frameId || this._texturesVersionDrawCacheVersion !== this._drawCacheVersion) {
+        this._texturesVersionFrameId = frameId;
+        this._texturesVersionDrawCacheVersion = this._drawCacheVersion;
+        this._texturesVersionTextures = this.getActiveTextures();
+      }
+      const textures = this._texturesVersionTextures;
+      const internals = this._texturesVersionInternals;
+      const samplers = this._texturesVersionSamplers;
+      let changed = textures.length !== internals.length;
+      for (let i = 0;i < textures.length; i++) {
+        const internal = textures[i].getInternalTexture();
+        const sampler = _a._GetSamplerKey(textures[i]);
+        if (internals[i] !== internal || samplers[i] !== sampler) {
+          internals[i] = internal;
+          samplers[i] = sampler;
+          changed = true;
+        }
+      }
+      internals.length = samplers.length = textures.length;
+      if (changed) {
+        this._texturesVersion++;
+      }
+      return this._texturesVersion;
+    }
+    _runsCodeOnBind() {
+      return !!this._onBindObservable?.hasObservers() || !!this._onUnBindObservable?.hasObservers() || !!this.pluginManager?._bindsOnEachDraw;
+    }
+    _notifyEffectCreated(effect, subMesh) {
+      if (this._onEffectCreatedObservable?.hasObservers()) {
+        this._onEffectCreatedObservable.notifyObservers({ effect, subMesh });
+        this.getScene().getEngine()._recordedDrawReferencesEpoch++;
+      }
+    }
+    _canReplayRecordedDraw() {
+      return this._shaderLanguage === 1 && this._storeEffectOnSubMeshes && !this._runsCodeOnBind() && !this.stencil.enabled && !this.forceDepthWrite && !this.needDepthPrePass && !(this.separateCullingPass && !this.backFaceCulling);
+    }
+    _getPipelineStateKey() {
+      return (this.disableDepthWrite ? 1 : 0) | (this.disableColorWrite ? 2 : 0) | (this.forceDepthWrite ? 4 : 0) | this.depthFunction << 3;
+    }
     constructor(name, scene, doNotAdd, forceGLSL = false) {
       this.customShaderNameResolve = __runInitializers(this, _instanceExtraInitializers);
       this.shadowDepthWrapper = null;
@@ -114101,6 +116484,14 @@ var Material = (() => {
       this._isVertexOutputInvariant = __runInitializers(this, __isVertexOutputInvariant_initializers, _a.ForceVertexOutputInvariant);
       this._materialContext = __runInitializers(this, __isVertexOutputInvariant_extraInitializers);
       this._useUBO = false;
+      this._drawCacheVersion = 0;
+      this._texturesVersion = 0;
+      this._recordedDrawReferences = null;
+      this._texturesVersionFrameId = -1;
+      this._texturesVersionDrawCacheVersion = -1;
+      this._texturesVersionTextures = [];
+      this._texturesVersionInternals = [];
+      this._texturesVersionSamplers = [];
       this._fillMode = _a.TriangleFillMode;
       this._cachedDepthWriteState = false;
       this._cachedColorWriteState = false;
@@ -114305,17 +116696,23 @@ var Material = (() => {
         this.markAsDirty(_a.AllDirtyFlag);
       }
     }
+    _isReverseSide(overrideOrientation = null) {
+      const orientation = overrideOrientation == null ? this.sideOrientation : overrideOrientation;
+      return orientation === _a.ClockWiseSideOrientation;
+    }
     _preBind(effect, overrideOrientation = null) {
       const engine = this._scene.getEngine();
-      const orientation = overrideOrientation == null ? this.sideOrientation : overrideOrientation;
-      const reverse = orientation === _a.ClockWiseSideOrientation;
+      const reverse = this._isReverseSide(overrideOrientation);
       const effectiveDrawWrapper = effect ? effect : this._getDrawWrapper();
       if (IsWrapper(effectiveDrawWrapper) && effectiveDrawWrapper.materialContext) {
         effectiveDrawWrapper.materialContext.useVertexPulling = this.useVertexPulling;
       }
       engine.enableEffect(effectiveDrawWrapper);
-      engine.setState(this.backFaceCulling, this.zOffset, false, reverse, this._scene._mirroredCameraPosition ? !this.cullBackFaces : this.cullBackFaces, this.stencil, this.zOffsetUnits);
+      this._setStates(reverse);
       return reverse;
+    }
+    _setStates(reverse) {
+      this._scene.getEngine().setState(this.backFaceCulling, this.zOffset, false, reverse, this._scene._mirroredCameraPosition ? !this.cullBackFaces : this.cullBackFaces, this.stencil, this.zOffsetUnits);
     }
     bind(world, mesh) {}
     buildUniformLayout() {
@@ -114574,6 +116971,7 @@ var Material = (() => {
       }
     }
     _markAllSubMeshesAsDirty(func) {
+      this._drawCacheVersion++;
       const scene = this.getScene();
       if (scene.blockMaterialDirtyMechanism || this._blockDirtyMechanism) {
         return;
@@ -115072,6 +117470,20 @@ class MaterialHelperGeometryRendering {
     defines["PREPASS_OBJECT_ID_R8"] = configuration.objectIdIsRedFormat;
     defines["SCENE_MRT_COUNT"] = configuration._mrtCount ?? numMRT;
     defines["BONES_VELOCITY_ENABLED"] = mesh.useBones && mesh.computeBonesUsingShaders && mesh.skeleton && !mesh.skeleton.isUsingTextureForMatrices && configuration.excludedSkinnedMesh.indexOf(mesh) === -1;
+  }
+  static _GetRecordedDrawState(renderPassId, mesh) {
+    const configuration = MaterialHelperGeometryRendering._Configurations[renderPassId];
+    if (!configuration) {
+      return 0;
+    }
+    let state = configuration.reverseCulling ? 1 : 0;
+    if (configuration.defines["PREPASS_OBJECT_ID_INDEX"] !== undefined) {
+      state += 512 * (configuration.objectIdProvider ? configuration.objectIdProvider(mesh) : mesh.uniqueId);
+    }
+    if (configuration.defines["PREPASS_MESH_BLEND_TAG_INDEX"] !== undefined) {
+      state += 2 * (configuration.meshBlendTagProvider ? configuration.meshBlendTagProvider(mesh) : mesh.meshBlendingTag);
+    }
+    return state;
   }
   static Bind(renderPassId, effect, mesh, world, material) {
     const configuration = MaterialHelperGeometryRendering._Configurations[renderPassId];
@@ -115605,6 +118017,16 @@ class Mesh extends AbstractMesh {
   }
   get _effectiveSideOrientation() {
     return this._internalMeshDataInfo._effectiveSideOrientation;
+  }
+  _getDrawSideOrientation(material, effectiveMesh = this) {
+    if (this._instanceDataStorage.isFrozen || !material.backFaceCulling && material.sideOrientation === null && !material._twoSidedLighting) {
+      return this._internalMeshDataInfo._effectiveSideOrientation;
+    }
+    const sideOrientation = material._getEffectiveOrientation(this);
+    if (effectiveMesh._getWorldMatrixDeterminant() < 0) {
+      return sideOrientation === Material.ClockWiseSideOrientation ? Material.CounterClockWiseSideOrientation : Material.ClockWiseSideOrientation;
+    }
+    return sideOrientation;
   }
   get overrideMaterialSideOrientation() {
     return this.sideOrientation;
@@ -116757,6 +119179,8 @@ class Mesh extends AbstractMesh {
     const scene = this.getScene();
     const engine = scene.getEngine();
     fillMode = this._getRenderingFillMode(fillMode);
+    const indirect = subMesh._indirectDrawBuffers?.get(engine.currentRenderPassId);
+    engine._currentDrawContext?._setExternalIndirectDraw?.(indirect?.buffer ?? null, indirect?.byteOffset ?? 0);
     if (hardwareInstancedRendering && subMesh.getRenderingMesh().hasThinInstances) {
       this._renderWithThinInstances(subMesh, fillMode, effect, engine);
       return this;
@@ -116897,6 +119321,164 @@ class Mesh extends AbstractMesh {
     }
     return this;
   }
+  _hasDrawObservers() {
+    return !!this._internalMeshDataInfo._onBeforeDrawObservable?.hasObservers();
+  }
+  _canRecordDraw(subMesh, batch, effectiveMeshReplacement) {
+    const defines = subMesh.materialDefines;
+    if (!subMesh.getMaterial()?._canReplayRecordedDraw() || defines?.["PREPASS_VELOCITY"] || defines?.["PREPASS_VELOCITY_LINEAR"] || effectiveMeshReplacement || batch.hardwareInstancedRendering[subMesh._id] || !this._canRecordThinInstances() || this._userInstancedBuffersStorage || this.skeleton || this.morphTargetManager || this.bakedVertexAnimationManager || this.ignoreCameraMaxZ || (this.occlusionType ?? AbstractMesh.OCCLUSION_TYPE_NONE) !== AbstractMesh.OCCLUSION_TYPE_NONE || this._runsCodeOnDraw() || this.renderOutline || this.renderOverlay) {
+      return false;
+    }
+    return true;
+  }
+  _runsCodeOnDraw() {
+    const info = this._internalMeshDataInfo;
+    return !!info._onBeforeRenderObservable?.hasObservers() || !!info._onBeforeBindObservable?.hasObservers() || !!info._onBetweenPassObservable?.hasObservers() || !!info._onAfterRenderObservable?.hasObservers() || this._hasDrawObservers();
+  }
+  _getUnchangedRecordedDraw(subMesh) {
+    const drawWrapper = subMesh._drawWrapper;
+    return this._isRecordedDrawUnchanged(drawWrapper, subMesh, subMesh.getMaterial(), this, true) ? drawWrapper : null;
+  }
+  _canRecordThinInstances() {
+    return !this.hasThinInstances || !this._scene.needsPreviousWorldMatrices || !!this._thinInstanceDataStorage.previousMatrixData;
+  }
+  _isRecordedDrawUnchanged(drawWrapper, subMesh, material, effectiveMesh, withLights, domain = null, domainState = 0) {
+    const recordedVertexBuffers = drawWrapper._recordedVertexBuffers;
+    const recordedLights = drawWrapper._recordedLights;
+    if (!recordedVertexBuffers || !recordedLights || subMesh.materialDefines?.isDirty || drawWrapper._recordedMaterial !== material || drawWrapper._recordedMaterialVersion !== material._drawCacheVersion || drawWrapper._recordedTexturesVersion !== material._getTexturesVersion() || drawWrapper._recordedWorldFlag !== effectiveMesh.getWorldMatrix().updateFlag || drawWrapper._recordedVisibility !== effectiveMesh.visibility || drawWrapper._recordedStart !== subMesh.indexStart || drawWrapper._recordedCount !== subMesh.indexCount || drawWrapper._recordedVerticesStart !== subMesh.verticesStart || drawWrapper._recordedVerticesCount !== subMesh.verticesCount || drawWrapper._recordedMaterialState !== material._getPipelineStateKey() || drawWrapper._recordedZOffset !== material.zOffset || drawWrapper._recordedZOffsetUnits !== material.zOffsetUnits || drawWrapper._recordedOrientation !== material._getEffectiveOrientation(this) || drawWrapper._recordedFillMode !== this._getRenderingFillMode(material.fillMode) || drawWrapper._recordedDomainState !== this._getConfiguredState(domainState) || drawWrapper._recordedIndexBuffer !== this._getDrawnIndexBuffer() || drawWrapper._recordedInstances !== this._getDrawnInstanceCount() || drawWrapper._recordedSceneUbo !== this.getScene().getSceneUniformBuffer() || !this._areSharedBuffersFirst(effectiveMesh, withLights)) {
+      return false;
+    }
+    const engine = this.getScene().getEngine();
+    const reference = material._getRecordedDrawReference(drawWrapper.effect, domain);
+    if (!reference || !engine._hasInheritedState(drawWrapper) || !engine._hasSameDrawValues(drawWrapper, reference)) {
+      return false;
+    }
+    const vertexBuffers = this._geometry?.getVertexBuffers();
+    let count = 0;
+    for (const kind in vertexBuffers) {
+      if (!Mesh._IsRecordedVertexBuffer(recordedVertexBuffers, count, vertexBuffers[kind])) {
+        return false;
+      }
+      count += 5;
+    }
+    if (this.hasThinInstances) {
+      const thinInstances = this._thinInstanceDataStorage;
+      if (recordedVertexBuffers[count++] !== thinInstances.matrixBuffer || recordedVertexBuffers[count++] !== thinInstances.previousMatrixBuffer) {
+        return false;
+      }
+      const userVertexBuffers = this._userThinInstanceBuffersStorage?.vertexBuffers;
+      for (const kind in userVertexBuffers) {
+        if (!Mesh._IsRecordedVertexBuffer(recordedVertexBuffers, count, userVertexBuffers[kind])) {
+          return false;
+        }
+        count += 5;
+      }
+    }
+    if (count !== recordedVertexBuffers.length) {
+      return false;
+    }
+    if (withLights) {
+      const scene = this.getScene();
+      const renderId = scene.getRenderId();
+      count = 0;
+      for (const light of effectiveMesh.lightSources) {
+        const generator = light.getShadowGenerator(scene.activeCamera) ?? light.getShadowGenerator();
+        if (light._renderId !== renderId || recordedLights[count++] !== (generator?.getShadowMap()?.getInternalTexture() ?? null) || recordedLights[count++] !== (generator?._getReceiversUniformBuffer?.() ?? null)) {
+          return false;
+        }
+      }
+      return count === recordedLights.length;
+    }
+    return true;
+  }
+  _areSharedBuffersFirst(effectiveMesh, withLights) {
+    const scene = this.getScene();
+    if (scene.floatingOriginMode || !scene.getSceneUniformBuffer()._isFirstBufferBound() || !effectiveMesh.getMeshUniformBuffer()._isFirstBufferBound()) {
+      return false;
+    }
+    if (withLights) {
+      for (const light of effectiveMesh.lightSources) {
+        if (!light._uniformBuffer._isFirstBufferBound()) {
+          return false;
+        }
+      }
+    }
+    return true;
+  }
+  _getConfiguredState(domainState) {
+    return domainState + 4 * MaterialHelperGeometryRendering._GetRecordedDrawState(this.getScene().getEngine().currentRenderPassId, this);
+  }
+  _getDrawnIndexBuffer() {
+    return this._unIndexed ? null : this._geometry?.getIndexBuffer() ?? null;
+  }
+  _getDrawnInstanceCount() {
+    return this.forcedInstanceCount || (this.hasThinInstances ? this._thinInstanceDataStorage.instancesCount : this._instanceDataStorage.overridenInstanceCount) || 0;
+  }
+  static _RecordVertexBuffer(recordedVertexBuffers, vertexBuffer) {
+    recordedVertexBuffers.push(vertexBuffer, vertexBuffer?.effectiveBuffer ?? null, vertexBuffer?.effectiveByteOffset ?? 0, vertexBuffer?.effectiveByteStride ?? 0, vertexBuffer?.hashCode ?? 0);
+  }
+  static _IsRecordedVertexBuffer(recordedVertexBuffers, index, vertexBuffer) {
+    return recordedVertexBuffers[index] === vertexBuffer && recordedVertexBuffers[index + 1] === (vertexBuffer?.effectiveBuffer ?? null) && recordedVertexBuffers[index + 2] === (vertexBuffer?.effectiveByteOffset ?? 0) && recordedVertexBuffers[index + 3] === (vertexBuffer?.effectiveByteStride ?? 0) && recordedVertexBuffers[index + 4] === (vertexBuffer?.hashCode ?? 0);
+  }
+  _keepRecordedDraw(drawWrapper, subMesh, material, effectiveMesh, withLights, domain = null, domainState = 0) {
+    const scene = this.getScene();
+    const kept = scene.getEngine()._canKeepRecordedDraw(drawWrapper) && this._areSharedBuffersFirst(effectiveMesh, withLights);
+    material._keepRecordedDrawReference(drawWrapper.effect, kept ? drawWrapper : null, domain);
+    if (!kept) {
+      drawWrapper._recordedMaterial = null;
+      return;
+    }
+    drawWrapper._recordedMaterial = material;
+    drawWrapper._recordedMaterialVersion = material._drawCacheVersion;
+    drawWrapper._recordedTexturesVersion = material._getTexturesVersion();
+    drawWrapper._recordedWorldFlag = effectiveMesh.getWorldMatrix().updateFlag;
+    drawWrapper._recordedVisibility = effectiveMesh.visibility;
+    drawWrapper._recordedStart = subMesh.indexStart;
+    drawWrapper._recordedCount = subMesh.indexCount;
+    drawWrapper._recordedVerticesStart = subMesh.verticesStart;
+    drawWrapper._recordedVerticesCount = subMesh.verticesCount;
+    drawWrapper._recordedMaterialState = material._getPipelineStateKey();
+    drawWrapper._recordedZOffset = material.zOffset;
+    drawWrapper._recordedZOffsetUnits = material.zOffsetUnits;
+    drawWrapper._recordedOrientation = material._getEffectiveOrientation(this);
+    drawWrapper._recordedFillMode = this._getRenderingFillMode(material.fillMode);
+    drawWrapper._recordedDomainState = this._getConfiguredState(domainState);
+    drawWrapper._recordedIndexBuffer = this._getDrawnIndexBuffer();
+    drawWrapper._recordedSceneUbo = scene.getSceneUniformBuffer();
+    const recordedVertexBuffers = drawWrapper._recordedVertexBuffers ?? (drawWrapper._recordedVertexBuffers = []);
+    recordedVertexBuffers.length = 0;
+    const vertexBuffers = this._geometry?.getVertexBuffers();
+    for (const kind in vertexBuffers) {
+      Mesh._RecordVertexBuffer(recordedVertexBuffers, vertexBuffers[kind]);
+    }
+    if (this.hasThinInstances) {
+      const thinInstances = this._thinInstanceDataStorage;
+      recordedVertexBuffers.push(thinInstances.matrixBuffer, thinInstances.previousMatrixBuffer);
+      const userVertexBuffers = this._userThinInstanceBuffersStorage?.vertexBuffers;
+      for (const kind in userVertexBuffers) {
+        Mesh._RecordVertexBuffer(recordedVertexBuffers, userVertexBuffers[kind]);
+      }
+    }
+    drawWrapper._recordedInstances = this._getDrawnInstanceCount();
+    const recordedLights = drawWrapper._recordedLights ?? (drawWrapper._recordedLights = []);
+    recordedLights.length = 0;
+    if (withLights) {
+      for (const light of effectiveMesh.lightSources) {
+        const generator = light.getShadowGenerator(scene.activeCamera) ?? light.getShadowGenerator();
+        recordedLights.push(generator?.getShadowMap()?.getInternalTexture() ?? null, generator?._getReceiversUniformBuffer?.() ?? null);
+      }
+    }
+  }
+  _setAlphaModes(engine, material) {
+    if (material.alphaModes.length === 1) {
+      engine.setAlphaMode(material.alphaMode);
+    } else {
+      for (let i = 0;i < material.alphaModes.length; i++) {
+        const alphaMode = material.alphaModes[i];
+        engine.setAlphaMode(alphaMode !== undefined ? alphaMode : 2, false, i);
+      }
+    }
+  }
   render(subMesh, enableAlphaMode, effectiveMeshReplacement) {
     const scene = this.getScene();
     const engine = scene.getEngine();
@@ -116917,6 +119499,35 @@ class Mesh extends AbstractMesh {
     }
     if (!this._geometry || !this._geometry.getVertexBuffers() || !this._unIndexed && !this._geometry.getIndexBuffer()) {
       return this;
+    }
+    const recordsDraw = engine._recordsDraws && this._canRecordDraw(subMesh, batch, effectiveMeshReplacement);
+    if (engine._recordsDraws && !recordsDraw) {
+      subMesh._drawWrapper._recordedMaterial = null;
+      const material = subMesh.getMaterial();
+      material?._dropRecordedDrawReferences();
+      if (this._runsCodeOnDraw() || material?._runsCodeOnBind()) {
+        engine._recordedDrawReferencesEpoch++;
+      }
+    }
+    if (recordsDraw) {
+      const recordedDrawWrapper = this._getUnchangedRecordedDraw(subMesh);
+      if (recordedDrawWrapper && batch.renderSelf[subMesh._id] && engine._canEncodeRecordedDraw(recordedDrawWrapper)) {
+        if (enableAlphaMode) {
+          this._setAlphaModes(engine, subMesh.getMaterial());
+        }
+        const recordedEffect = recordedDrawWrapper.effect;
+        for (const step of scene._beforeRenderingMeshStage) {
+          step.action(this, subMesh, batch, recordedEffect);
+        }
+        subMesh.getMaterial()._setStates(recordedDrawWrapper._recordedReverse);
+        engine._replayRecordedDraw(recordedDrawWrapper);
+        this._uniformBuffer._markBufferUsed();
+        for (const step of scene._afterRenderingMeshStage) {
+          step.action(this, subMesh, batch, recordedEffect);
+        }
+        return this;
+      }
+      engine._keepInheritedState(subMesh._drawWrapper);
     }
     let oldCameraMaxZ = 0;
     let oldCamera = null;
@@ -116965,15 +119576,7 @@ class Mesh extends AbstractMesh {
       return this;
     }
     if (enableAlphaMode) {
-      const effectiveMaterial = this._internalMeshDataInfo._effectiveMaterial;
-      if (effectiveMaterial.alphaModes.length === 1) {
-        engine.setAlphaMode(effectiveMaterial.alphaMode);
-      } else {
-        for (let i = 0;i < effectiveMaterial.alphaModes.length; i++) {
-          const alphaMode = effectiveMaterial.alphaModes[i];
-          engine.setAlphaMode(alphaMode !== undefined ? alphaMode : 2, false, i);
-        }
-      }
+      this._setAlphaModes(engine, this._internalMeshDataInfo._effectiveMaterial);
     }
     let drawWrapper;
     if (this._internalMeshDataInfo._effectiveMaterial._storeEffectOnSubMeshes) {
@@ -116993,15 +119596,7 @@ class Mesh extends AbstractMesh {
       return this;
     }
     const effectiveMesh = effectiveMeshReplacement || this;
-    let sideOrientation;
-    if (!instanceDataStorage.isFrozen && (this._internalMeshDataInfo._effectiveMaterial.backFaceCulling || this._internalMeshDataInfo._effectiveMaterial.sideOrientation !== null || this._internalMeshDataInfo._effectiveMaterial._twoSidedLighting)) {
-      const mainDeterminant = effectiveMesh._getWorldMatrixDeterminant();
-      sideOrientation = this._internalMeshDataInfo._effectiveMaterial._getEffectiveOrientation(this);
-      if (mainDeterminant < 0) {
-        sideOrientation = sideOrientation === Material.ClockWiseSideOrientation ? Material.CounterClockWiseSideOrientation : Material.ClockWiseSideOrientation;
-      }
-      this._internalMeshDataInfo._effectiveSideOrientation = sideOrientation;
-    }
+    this._internalMeshDataInfo._effectiveSideOrientation = this._getDrawSideOrientation(this._internalMeshDataInfo._effectiveMaterial, effectiveMesh);
     const reverse = this._internalMeshDataInfo._effectiveMaterial._preBind(drawWrapper, this._internalMeshDataInfo._effectiveSideOrientation);
     if (this._internalMeshDataInfo._effectiveMaterial.forceDepthWrite) {
       engine.setDepthWrite(true);
@@ -117036,6 +119631,10 @@ class Mesh extends AbstractMesh {
       MaterialHelperGeometryRendering._RestoreAttachments(engine);
     }
     this._internalMeshDataInfo._effectiveMaterial.unbind();
+    if (recordsDraw && drawWrapper === subMesh._drawWrapper && batch.renderSelf[subMesh._id]) {
+      drawWrapper._recordedReverse = reverse;
+      this._keepRecordedDraw(drawWrapper, subMesh, effectiveMaterial, effectiveMesh, true);
+    }
     for (const step of scene._afterRenderingMeshStage) {
       step.action(this, subMesh, batch, effect);
     }
@@ -120864,776 +123463,8 @@ class AssetContainer extends AbstractAssetContainer {
     return this._getByTags(this.transformNodes, tagsQuery, filter);
   }
 }
-// ../../node_modules/@babylonjs/core/AudioV2/webAudio/webAudioEngine.js
-init_observable();
-
-// ../../node_modules/@babylonjs/core/AudioV2/abstractAudio/audioEngineV2.js
-init_observable();
-var Instances = [];
-var OnAudioEngineV2CreatedObservable = new Observable;
-function LastCreatedAudioEngine() {
-  if (Instances.length === 0) {
-    return null;
-  }
-  return Instances[Instances.length - 1];
-}
-
-class AudioEngineV2 {
-  static get Instances() {
-    return Instances;
-  }
-  get onNodeAddedObservable() {
-    return this._onNodeAddedObservable;
-  }
-  get onNodeRemovedObservable() {
-    return this._onNodeRemovedObservable;
-  }
-  get onDisposeObservable() {
-    return this._onDisposeObservable;
-  }
-  constructor(options) {
-    this._mainBuses = new Set;
-    this._sounds = new Set;
-    this._soundsArray = null;
-    this._nodes = new Set;
-    this._defaultMainBus = null;
-    this._parameterRampDuration = 0.01;
-    this._onNodeAddedObservable = new Observable;
-    this._onNodeRemovedObservable = new Observable;
-    this._onDisposeObservable = new Observable;
-    Instances.push(this);
-    if (typeof options.parameterRampDuration === "number") {
-      this.parameterRampDuration = options.parameterRampDuration;
-    }
-  }
-  get defaultMainBus() {
-    if (this._mainBuses.size === 0) {
-      return null;
-    }
-    if (!this._defaultMainBus) {
-      this._defaultMainBus = Array.from(this._mainBuses)[0];
-    }
-    return this._defaultMainBus;
-  }
-  get parameterRampDuration() {
-    return this._parameterRampDuration;
-  }
-  set parameterRampDuration(value) {
-    this._parameterRampDuration = Math.max(0, value);
-  }
-  get sounds() {
-    if (!this._soundsArray) {
-      this._soundsArray = Array.from(this._sounds);
-    }
-    return this._soundsArray;
-  }
-  get nodes() {
-    return this._nodes;
-  }
-  dispose() {
-    if (Instances.includes(this)) {
-      Instances.splice(Instances.indexOf(this), 1);
-    }
-    const nodeIt = this._nodes.values();
-    for (let next = nodeIt.next();!next.done; next = nodeIt.next()) {
-      next.value.dispose();
-    }
-    this._mainBuses.clear();
-    this._nodes.clear();
-    this._sounds.clear();
-    this._disposeSoundsArray();
-    this._defaultMainBus = null;
-    this._onDisposeObservable.notifyObservers(this);
-    this._onDisposeObservable.clear();
-    this._onNodeAddedObservable.clear();
-    this._onNodeRemovedObservable.clear();
-  }
-  unlockAsync() {
-    return this.resumeAsync();
-  }
-  _addMainBus(mainBus) {
-    this._mainBuses.add(mainBus);
-    this._addNode(mainBus);
-  }
-  _removeMainBus(mainBus) {
-    this._mainBuses.delete(mainBus);
-    this._defaultMainBus = null;
-    this._removeNode(mainBus);
-  }
-  _addNode(node) {
-    this._nodes.add(node);
-    this._onNodeAddedObservable.notifyObservers(node);
-  }
-  _removeNode(node) {
-    this._nodes.delete(node);
-    this._onNodeRemovedObservable.notifyObservers(node);
-  }
-  _addSound(sound) {
-    this._disposeSoundsArray();
-    this._sounds.add(sound);
-    this._addNode(sound);
-  }
-  _removeSound(sound) {
-    this._disposeSoundsArray();
-    this._sounds.delete(sound);
-    this._removeNode(sound);
-  }
-  _onSoundPlaybackStateChanged() {}
-  _disposeSoundsArray() {
-    if (this._soundsArray) {
-      this._soundsArray.length = 0;
-      this._soundsArray = null;
-    }
-  }
-}
-function _GetAudioEngine(engine) {
-  if (!engine) {
-    engine = LastCreatedAudioEngine();
-  }
-  if (engine) {
-    return engine;
-  }
-  throw new Error("No audio engine.");
-}
-function CreateStreamingSoundAsync(name, source, options = {}, engine = null) {
-  engine = _GetAudioEngine(engine);
-  return engine.createStreamingSoundAsync(name, source, options);
-}
-
-// ../../node_modules/@babylonjs/core/AudioV2/abstractAudio/subProperties/abstractSpatialAudioListener.js
-init_math_vector_pure();
-var _SpatialAudioListenerDefaults = {
-  position: Vector3.Zero(),
-  rotation: Vector3.Zero(),
-  rotationQuaternion: new Quaternion
-};
-function _HasSpatialAudioListenerOptions(options) {
-  return options.listenerEnabled || options.listenerMinUpdateTime !== undefined || options.listenerPosition !== undefined || options.listenerRotation !== undefined || options.listenerRotationQuaternion !== undefined;
-}
-
-class AbstractSpatialAudioListener {
-}
-
-// ../../node_modules/@babylonjs/core/AudioV2/webAudio/subProperties/spatialWebAudioListener.js
-init_math_vector_pure();
-
-// ../../node_modules/@babylonjs/core/AudioV2/abstractAudio/subProperties/spatialAudioListener.js
-init_spatialAudioAttacherComponent();
-class _SpatialAudioListener extends AbstractSpatialAudioListener {
-  constructor() {
-    super();
-    this._attacherComponent = null;
-    this._attacherComponent = new _SpatialAudioAttacherComponent(this);
-  }
-  get isAttached() {
-    return this._attacherComponent !== null && this._attacherComponent.isAttached;
-  }
-  get attachedNode() {
-    return this._attacherComponent?.sceneNode ?? null;
-  }
-  attach(sceneNode, useBoundingBox = false, attachmentType = 3) {
-    if (!this._attacherComponent) {
-      this._attacherComponent = new _SpatialAudioAttacherComponent(this);
-    }
-    this._attacherComponent.attach(sceneNode, useBoundingBox, attachmentType);
-  }
-  detach() {
-    this._attacherComponent?.detach();
-  }
-  dispose() {
-    this._attacherComponent?.dispose();
-    this._attacherComponent = null;
-  }
-  setOptions(options) {
-    if (options.listenerMinUpdateTime !== undefined) {
-      this.minUpdateTime = options.listenerMinUpdateTime;
-    }
-    if (options.listenerPosition) {
-      this.position = options.listenerPosition.clone();
-    }
-    if (options.listenerRotationQuaternion) {
-      this.rotationQuaternion = options.listenerRotationQuaternion.clone();
-    } else if (options.listenerRotation) {
-      this.rotation = options.listenerRotation.clone();
-    } else {
-      this.rotationQuaternion = _SpatialAudioListenerDefaults.rotationQuaternion.clone();
-    }
-    this.update();
-  }
-}
-
-// ../../node_modules/@babylonjs/core/AudioV2/webAudio/subProperties/spatialWebAudioListener.js
-init_spatialWebAudioUpdaterComponent();
-init_webAudioParameterComponent();
-var TmpMatrix = Matrix.Zero();
-var TmpQuaternion = new Quaternion;
-var TmpVector1 = Vector3.Zero();
-var TmpVector2 = Vector3.Zero();
-function _CreateSpatialAudioListener(engine, autoUpdate, minUpdateTime) {
-  const listener = engine._audioContext.listener;
-  if (listener.forwardX && listener.forwardY && listener.forwardZ && listener.positionX && listener.positionY && listener.positionZ && listener.upX && listener.upY && listener.upZ) {
-    return new _SpatialWebAudioListener(engine, autoUpdate, minUpdateTime);
-  } else {
-    return new _SpatialWebAudioListenerFallback(engine, autoUpdate, minUpdateTime);
-  }
-}
-
-class _AbstractSpatialWebAudioListener extends _SpatialAudioListener {
-  constructor(engine, autoUpdate, minUpdateTime) {
-    super();
-    this._lastPosition = Vector3.Zero();
-    this._lastRotation = Vector3.Zero();
-    this._lastRotationQuaternion = new Quaternion;
-    this.position = Vector3.Zero();
-    this.rotation = Vector3.Zero();
-    this.rotationQuaternion = new Quaternion;
-    this._listener = engine._audioContext.listener;
-    this.engine = engine;
-    this._updaterComponent = new _SpatialWebAudioUpdaterComponent(this, autoUpdate, minUpdateTime);
-  }
-  dispose() {
-    super.dispose();
-    this._updaterComponent.dispose();
-    this._updaterComponent = null;
-  }
-  get minUpdateTime() {
-    return this._updaterComponent.minUpdateTime;
-  }
-  set minUpdateTime(value) {
-    this._updaterComponent.minUpdateTime = value;
-  }
-  update() {
-    if (this.isAttached) {
-      this._attacherComponent?.update();
-    } else {
-      this._updatePosition();
-      this._updateRotation();
-    }
-  }
-  _updatePosition() {
-    if (this._lastPosition.equalsWithEpsilon(this.position)) {
-      return;
-    }
-    this._setWebAudioPosition(this.position);
-    this._lastPosition.copyFrom(this.position);
-  }
-  _updateRotation() {
-    if (!this._lastRotationQuaternion.equalsWithEpsilon(this.rotationQuaternion)) {
-      TmpQuaternion.copyFrom(this.rotationQuaternion);
-      this._lastRotationQuaternion.copyFrom(this.rotationQuaternion);
-    } else if (!this._lastRotation.equalsWithEpsilon(this.rotation)) {
-      Quaternion.FromEulerAnglesToRef(this.rotation.x, this.rotation.y, this.rotation.z, TmpQuaternion);
-      this._lastRotation.copyFrom(this.rotation);
-    } else {
-      return;
-    }
-    Matrix.FromQuaternionToRef(TmpQuaternion, TmpMatrix);
-    Vector3.TransformNormalToRef(Vector3.RightHandedForwardReadOnly, TmpMatrix, TmpVector1);
-    Vector3.TransformNormalToRef(Vector3.Up(), TmpMatrix, TmpVector2);
-    this._setWebAudioOrientation(TmpVector1, TmpVector2);
-  }
-}
-
-class _SpatialWebAudioListener extends _AbstractSpatialWebAudioListener {
-  constructor(engine, autoUpdate, minUpdateTime) {
-    super(engine, autoUpdate, minUpdateTime);
-    const listener = engine._audioContext.listener;
-    this._forwardX = new _WebAudioParameterComponent(engine, listener.forwardX);
-    this._forwardY = new _WebAudioParameterComponent(engine, listener.forwardY);
-    this._forwardZ = new _WebAudioParameterComponent(engine, listener.forwardZ);
-    this._positionX = new _WebAudioParameterComponent(engine, listener.positionX);
-    this._positionY = new _WebAudioParameterComponent(engine, listener.positionY);
-    this._positionZ = new _WebAudioParameterComponent(engine, listener.positionZ);
-    this._upX = new _WebAudioParameterComponent(engine, listener.upX);
-    this._upY = new _WebAudioParameterComponent(engine, listener.upY);
-    this._upZ = new _WebAudioParameterComponent(engine, listener.upZ);
-  }
-  _setWebAudioPosition(position) {
-    if (this.isAttached && (this._positionX.isRamping || this._positionY.isRamping || this._positionZ.isRamping)) {
-      return;
-    }
-    this._positionX.targetValue = position.x;
-    this._positionY.targetValue = position.y;
-    this._positionZ.targetValue = position.z;
-  }
-  _setWebAudioOrientation(forward, up) {
-    if (this.isAttached && (this._forwardX.isRamping || this._forwardY.isRamping || this._forwardZ.isRamping || this._upX.isRamping || this._upY.isRamping || this._upZ.isRamping)) {
-      return;
-    }
-    this._forwardX.targetValue = forward.x;
-    this._forwardY.targetValue = forward.y;
-    this._forwardZ.targetValue = forward.z;
-    this._upX.targetValue = up.x;
-    this._upY.targetValue = up.y;
-    this._upZ.targetValue = up.z;
-  }
-}
-
-class _SpatialWebAudioListenerFallback extends _AbstractSpatialWebAudioListener {
-  _setWebAudioPosition(position) {
-    this._listener.setPosition(position.x, position.y, position.z);
-  }
-  _setWebAudioOrientation(forward, up) {
-    this._listener.setOrientation(forward.x, forward.y, forward.z, up.x, up.y, up.z);
-  }
-}
-
-// ../../node_modules/@babylonjs/core/AudioV2/abstractAudio/mainAudioOut.js
-init_abstractAudioNode();
-
-class _MainAudioOut extends AbstractAudioNode {
-  constructor(engine) {
-    super(engine, 1);
-  }
-}
-
-// ../../node_modules/@babylonjs/core/AudioV2/webAudio/webAudioMainOut.js
-init_webAudioParameterComponent();
-
-class _WebAudioMainOut extends _MainAudioOut {
-  constructor(engine) {
-    super(engine);
-    this._setGainNode(new GainNode(engine._audioContext));
-  }
-  dispose() {
-    super.dispose();
-    this._volume.dispose();
-    this._gainNode.disconnect();
-    this._destinationNode.disconnect();
-  }
-  get _inNode() {
-    return this._gainNode;
-  }
-  set _inNode(value) {
-    if (this._gainNode === value) {
-      return;
-    }
-    this._setGainNode(value);
-  }
-  get volume() {
-    return this._volume.targetValue;
-  }
-  set volume(value) {
-    this._volume.targetValue = value;
-  }
-  get _destinationNode() {
-    return this.engine._audioDestination;
-  }
-  getClassName() {
-    return "_WebAudioMainOut";
-  }
-  setVolume(value, options = null) {
-    this._volume.setTargetValue(value, options);
-  }
-  _setGainNode(gainNode) {
-    if (this._gainNode === gainNode) {
-      return;
-    }
-    this._gainNode?.disconnect();
-    gainNode.connect(this._destinationNode);
-    this._volume = new _WebAudioParameterComponent(this.engine, gainNode.gain);
-    this._gainNode = gainNode;
-  }
-}
-
-// ../../node_modules/@babylonjs/core/AudioV2/webAudio/webAudioUnmuteUI.js
-init_engineStore();
-
-class _WebAudioUnmuteUI {
-  constructor(engine, parentElement) {
-    this._button = null;
-    this._enabled = true;
-    this._style = null;
-    this._onStateChanged = () => {
-      if (!this._button) {
-        return;
-      }
-      if (this._engine.state === "running") {
-        this._hide();
-      } else {
-        this._show();
-      }
-    };
-    this._engine = engine;
-    const parent = parentElement || EngineStore.LastCreatedEngine?.getInputElement()?.parentElement || document.body;
-    const top = (parent?.offsetTop || 0) + 20;
-    this._style = document.createElement("style");
-    this._style.appendChild(document.createTextNode(`.babylonUnmute{position:absolute;top:${top}px;margin-left:20px;height:40px;width:60px;background-color:rgba(51,51,51,0.7);background-image:url("data:image/svg+xml;charset=UTF-8,%3Csvg%20version%3D%221.1%22%20xmlns%3D%22http%3A%2F%2Fwww.w3.org%2F2000%2Fsvg%22%20width%3D%2239%22%20height%3D%2232%22%20viewBox%3D%220%200%2039%2032%22%3E%3Cpath%20fill%3D%22white%22%20d%3D%22M9.625%2018.938l-0.031%200.016h-4.953q-0.016%200-0.031-0.016v-12.453q0-0.016%200.031-0.016h4.953q0.031%200%200.031%200.016v12.453zM12.125%207.688l8.719-8.703v27.453l-8.719-8.719-0.016-0.047v-9.938zM23.359%207.875l1.406-1.406%204.219%204.203%204.203-4.203%201.422%201.406-4.219%204.219%204.219%204.203-1.484%201.359-4.141-4.156-4.219%204.219-1.406-1.422%204.219-4.203z%22%3E%3C%2Fpath%3E%3C%2Fsvg%3E");background-size:80%;background-repeat:no-repeat;background-position:center;background-position-y:4px;border:none;outline:none;transition:transform 0.125s ease-out;cursor:pointer;z-index:9999;}.babylonUnmute:hover{transform:scale(1.05)}`));
-    document.head.appendChild(this._style);
-    this._button = document.createElement("button");
-    this._button.className = "babylonUnmute";
-    this._button.id = "babylonUnmuteButton";
-    this._button.addEventListener("click", () => {
-      this._engine.unlockAsync();
-    });
-    parent.appendChild(this._button);
-    this._engine.stateChangedObservable.add(this._onStateChanged);
-  }
-  dispose() {
-    this._button?.remove();
-    this._button = null;
-    this._style?.remove();
-    this._style = null;
-    this._engine.stateChangedObservable.removeCallback(this._onStateChanged);
-  }
-  get enabled() {
-    return this._enabled;
-  }
-  set enabled(value) {
-    this._enabled = value;
-    if (value) {
-      if (this._engine.state !== "running") {
-        this._show();
-      }
-    } else {
-      this._hide();
-    }
-  }
-  _show() {
-    if (!this._button || !this._enabled) {
-      return;
-    }
-    this._button.style.display = "block";
-  }
-  _hide() {
-    if (!this._button) {
-      return;
-    }
-    this._button.style.display = "none";
-  }
-}
-
-// ../../node_modules/@babylonjs/core/AudioV2/webAudio/webAudioEngine.js
-async function CreateAudioEngineAsync(options = {}) {
-  const engine = new _WebAudioEngine(options);
-  await engine._initAsync(options);
-  OnAudioEngineV2CreatedObservable.notifyObservers(engine);
-  return engine;
-}
-var FormatMimeTypes = {
-  aac: "audio/aac",
-  ac3: "audio/ac3",
-  flac: "audio/flac",
-  m4a: "audio/mp4",
-  mp3: 'audio/mpeg; codecs="mp3"',
-  mp4: "audio/mp4",
-  ogg: 'audio/ogg; codecs="vorbis"',
-  wav: "audio/wav",
-  webm: 'audio/webm; codecs="vorbis"'
-};
-
-class _WebAudioEngine extends AudioEngineV2 {
-  constructor(options = {}) {
-    super(options);
-    this._audioContextStarted = false;
-    this._destinationNode = null;
-    this._invalidFormats = new Set;
-    this._isUpdating = false;
-    this._listener = null;
-    this._listenerAutoUpdate = true;
-    this._listenerMinUpdateTime = 0;
-    this._pauseCalled = false;
-    this._resumeOnInteraction = true;
-    this._resumeOnPause = true;
-    this._resumeOnPauseRetryInterval = 1000;
-    this._resumeOnPauseTimerId = null;
-    this._resumePromise = null;
-    this._silentHtmlAudio = null;
-    this._unmuteUI = null;
-    this._updateObservable = null;
-    this._validFormats = new Set;
-    this._volume = 1;
-    this._isUsingOfflineAudioContext = false;
-    this.isReadyPromise = new Promise((resolve) => {
-      this._resolveIsReadyPromise = resolve;
-    });
-    this.stateChangedObservable = new Observable;
-    this.userGestureObservable = new Observable;
-    this._initAudioContextAsync = async () => {
-      this._audioContext.addEventListener("statechange", this._onAudioContextStateChange);
-      this._mainOut = new _WebAudioMainOut(this);
-      this._mainOut.volume = this._volume;
-      await this.createMainBusAsync("default");
-    };
-    this._onAudioContextStateChange = () => {
-      if (this.state === "running") {
-        clearInterval(this._resumeOnPauseTimerId);
-        this._audioContextStarted = true;
-        this._resumePromise = null;
-      }
-      if (this.state === "suspended" || this.state === "interrupted") {
-        if (this._audioContextStarted && this._resumeOnPause && !this._pauseCalled) {
-          clearInterval(this._resumeOnPauseTimerId);
-          this._resumeOnPauseTimerId = setInterval(() => {
-            this.resumeAsync();
-          }, this._resumeOnPauseRetryInterval);
-        }
-      }
-      this.stateChangedObservable.notifyObservers(this.state);
-    };
-    this._onUserGestureAsync = async () => {
-      if (this._resumeOnInteraction) {
-        await this._audioContext.resume();
-      }
-      if (!this._disableIOSRingerSwitchWorkaround && !this._silentHtmlAudio) {
-        this._silentHtmlAudio = document.createElement("audio");
-        const audio = this._silentHtmlAudio;
-        audio.controls = false;
-        audio.preload = "auto";
-        audio.loop = true;
-        audio.src = "data:audio/wav;base64,UklGRjAAAABXQVZFZm10IBAAAAABAAEAgLsAAAB3AQACABAAZGF0YQwAAAAAAAEA/v8CAP//AQA=";
-        audio.play().then(() => audio.pause(), () => {});
-      }
-      this.userGestureObservable.notifyObservers();
-    };
-    this._startUpdating = () => {
-      if (this._isUpdating) {
-        return;
-      }
-      this._isUpdating = true;
-      if (this.state === "running") {
-        this._update();
-      } else {
-        const callback = () => {
-          if (this.state === "running") {
-            this._update();
-            this.stateChangedObservable.removeCallback(callback);
-          }
-        };
-        this.stateChangedObservable.add(callback);
-      }
-    };
-    this._update = () => {
-      if (this._updateObservable?.hasObservers()) {
-        this._updateObservable.notifyObservers();
-        requestAnimationFrame(this._update);
-      } else {
-        this._isUpdating = false;
-      }
-    };
-    if (typeof options.listenerAutoUpdate === "boolean") {
-      this._listenerAutoUpdate = options.listenerAutoUpdate;
-    }
-    if (typeof options.listenerMinUpdateTime === "number") {
-      this._listenerMinUpdateTime = options.listenerMinUpdateTime;
-    }
-    this._disableIOSRingerSwitchWorkaround = options.disableIOSRingerSwitchWorkaround ?? false;
-    this._volume = options.volume ?? 1;
-    if (options.audioContext) {
-      this._isUsingOfflineAudioContext = options.audioContext instanceof OfflineAudioContext;
-      this._audioContext = options.audioContext;
-    } else {
-      this._audioContext = new AudioContext;
-    }
-    if (!options.disableDefaultUI) {
-      this._unmuteUI = new _WebAudioUnmuteUI(this, options.defaultUIParentElement);
-    }
-  }
-  async _initAsync(options) {
-    this._resumeOnInteraction = typeof options.resumeOnInteraction === "boolean" ? options.resumeOnInteraction : true;
-    this._resumeOnPause = typeof options.resumeOnPause === "boolean" ? options.resumeOnPause : true;
-    this._resumeOnPauseRetryInterval = options.resumeOnPauseRetryInterval ?? 1000;
-    document.addEventListener("click", this._onUserGestureAsync);
-    await this._initAudioContextAsync();
-    if (_HasSpatialAudioListenerOptions(options)) {
-      this._listener = _CreateSpatialAudioListener(this, this._listenerAutoUpdate, this._listenerMinUpdateTime);
-      this._listener.setOptions(options);
-    }
-    this._resolveIsReadyPromise();
-  }
-  get currentTime() {
-    return this._audioContext.currentTime ?? 0;
-  }
-  get _inNode() {
-    return this._audioContext.destination;
-  }
-  get mainOut() {
-    return this._mainOut;
-  }
-  get listener() {
-    return this._listener ?? (this._listener = _CreateSpatialAudioListener(this, this._listenerAutoUpdate, this._listenerMinUpdateTime));
-  }
-  get state() {
-    return this._isUsingOfflineAudioContext ? "running" : this._audioContext.state;
-  }
-  get volume() {
-    return this._volume;
-  }
-  set volume(value) {
-    if (this._volume === value) {
-      return;
-    }
-    this._volume = value;
-    if (this._mainOut) {
-      this._mainOut.volume = value;
-    }
-  }
-  get _audioDestination() {
-    return this._destinationNode ? this._destinationNode : this._destinationNode = this._audioContext.destination;
-  }
-  set _audioDestination(value) {
-    this._destinationNode = value;
-  }
-  get _unmuteUIEnabled() {
-    return this._unmuteUI ? this._unmuteUI.enabled : false;
-  }
-  set _unmuteUIEnabled(value) {
-    if (this._unmuteUI) {
-      this._unmuteUI.enabled = value;
-    }
-  }
-  async createBusAsync(name, options = {}) {
-    const module = await Promise.resolve().then(() => (init_webAudioBus(), {}));
-    const bus = new _WebAudioBus(name, this, options);
-    await bus._initAsync(options);
-    return bus;
-  }
-  async createMainBusAsync(name, options = {}) {
-    const module = await Promise.resolve().then(() => (init_webAudioMainBus(), {}));
-    const bus = new _WebAudioMainBus(name, this);
-    await bus._initAsync(options);
-    return bus;
-  }
-  async createMicrophoneSoundSourceAsync(name, options) {
-    let mediaStream;
-    try {
-      mediaStream = await navigator.mediaDevices.getUserMedia({ audio: true });
-    } catch (e) {
-      throw new Error("Unable to access microphone: " + e, { cause: e });
-    }
-    return await this.createSoundSourceAsync(name, new MediaStreamAudioSourceNode(this._audioContext, { mediaStream }), {
-      outBusAutoDefault: false,
-      mediaStreamSinkEnabled: false,
-      stopMediaStreamTracksOnDispose: true,
-      ...options
-    });
-  }
-  async createSoundAsync(name, source, options = {}) {
-    const module = await Promise.resolve().then(() => (init_webAudioStaticSound(), {}));
-    const sound = new _WebAudioStaticSound(name, this, options);
-    await sound._initAsync(source, options);
-    return sound;
-  }
-  async createSoundBufferAsync(source, options = {}) {
-    const module = await Promise.resolve().then(() => (init_webAudioStaticSound(), {}));
-    const soundBuffer = new _WebAudioStaticSoundBuffer(this);
-    await soundBuffer._initAsync(source, options);
-    return soundBuffer;
-  }
-  async createSoundSourceAsync(name, source, options = {}) {
-    const module = await Promise.resolve().then(() => (init_webAudioSoundSource(), {}));
-    const soundSource = new _WebAudioSoundSource(name, source, this, options);
-    await soundSource._initAsync(options);
-    return soundSource;
-  }
-  async createStreamingSoundAsync(name, source, options = {}) {
-    const module = await Promise.resolve().then(() => (init_webAudioStreamingSound(), {}));
-    const sound = new _WebAudioStreamingSound(name, this, options);
-    await sound._initAsync(source, options);
-    return sound;
-  }
-  dispose() {
-    super.dispose();
-    this._listener?.dispose();
-    this._listener = null;
-    if (this._audioContext.state !== "closed" && !this._isUsingOfflineAudioContext) {
-      this._audioContext.close();
-    }
-    document.removeEventListener("click", this._onUserGestureAsync);
-    this._audioContext.removeEventListener("statechange", this._onAudioContextStateChange);
-    this._silentHtmlAudio?.remove();
-    this._updateObservable?.clear();
-    this._updateObservable = null;
-    this._unmuteUI?.dispose();
-    this._unmuteUI = null;
-    this.stateChangedObservable.clear();
-  }
-  flagInvalidFormat(format) {
-    this._invalidFormats.add(format);
-  }
-  isFormatValid(format) {
-    if (this._validFormats.has(format)) {
-      return true;
-    }
-    if (this._invalidFormats.has(format)) {
-      return false;
-    }
-    const mimeType = FormatMimeTypes[format];
-    if (mimeType === undefined) {
-      return false;
-    }
-    const audio = new Audio;
-    if (audio.canPlayType(mimeType) === "") {
-      this._invalidFormats.add(format);
-      return false;
-    }
-    this._validFormats.add(format);
-    return true;
-  }
-  async pauseAsync() {
-    await this._audioContext.suspend();
-    this._pauseCalled = true;
-  }
-  resumeAsync() {
-    this._pauseCalled = false;
-    if (this._resumePromise) {
-      return this._resumePromise;
-    }
-    this._resumePromise = this._audioContext.resume();
-    this.stateChangedObservable.notifyObservers(this.state);
-    return this._resumePromise;
-  }
-  setVolume(value, options = null) {
-    if (this._mainOut) {
-      this._mainOut.setVolume(value, options);
-    } else {
-      throw new Error("Main output not initialized yet.");
-    }
-  }
-  _addMainBus(mainBus) {
-    super._addMainBus(mainBus);
-  }
-  _removeMainBus(mainBus) {
-    super._removeMainBus(mainBus);
-  }
-  _addNode(node) {
-    super._addNode(node);
-  }
-  _removeNode(node) {
-    super._removeNode(node);
-  }
-  _addSound(sound) {
-    super._addSound(sound);
-  }
-  _removeSound(sound) {
-    super._removeSound(sound);
-  }
-  _onSoundPlaybackStateChanged() {
-    if (!this._silentHtmlAudio) {
-      return;
-    }
-    const hasActiveSounds = this.sounds.some((s) => s.state === 3 || s.state === 2 || s.state === 0);
-    if (hasActiveSounds && this._silentHtmlAudio.paused) {
-      this._silentHtmlAudio.play().catch(() => {});
-    } else if (!hasActiveSounds && !this._silentHtmlAudio.paused) {
-      this._silentHtmlAudio.pause();
-    }
-  }
-  _addUpdateObserver(callback) {
-    if (!this._updateObservable) {
-      this._updateObservable = new Observable;
-    }
-    this._updateObservable.add(callback);
-    this._startUpdating();
-  }
-  _removeUpdateObserver(callback) {
-    if (this._updateObservable) {
-      this._updateObservable.removeCallback(callback);
-    }
-  }
-}
-
 // ../../node_modules/@babylonjs/core/Audio/audioEngine.pure.js
+init_webAudioEngine();
 init_observable_pure();
 init_abstractEngine_pure();
 
@@ -123018,6 +124849,7 @@ init_abstractAudioOutNode();
 init_abstractSound();
 init_abstractSoundSource();
 init_audioBus();
+init_audioEngineV2();
 init_mainAudioBus();
 init_staticSound();
 init_streamingSound();
@@ -123025,9 +124857,11 @@ init_streamingSound();
 // ../../node_modules/@babylonjs/core/AudioV2/abstractAudio/subProperties/index.js
 init_abstractAudioAnalyzer();
 init_abstractSpatialAudio();
+init_abstractSpatialAudioListener();
 init_abstractStereoAudio();
 // ../../node_modules/@babylonjs/core/AudioV2/webAudio/index.js
 init_webAudioBus();
+init_webAudioEngine();
 init_webAudioMainBus();
 init_webAudioSoundSource();
 init_webAudioStaticSound();
@@ -124611,6 +126445,7 @@ class Ray {
     const w = TmpVectors.Vector3[3];
     segb.subtractToRef(sega, u);
     this.direction.scaleToRef(Ray._Rayl, v);
+    const tMax = Math.min(this.length / Ray._Rayl, 1);
     o.addToRef(v, rsegb);
     sega.subtractToRef(o, w);
     const a = Vector3.Dot(u, u);
@@ -124621,6 +126456,7 @@ class Ray {
     const discriminant = a * c - b * b;
     let sN, sD = discriminant;
     let tN, tD = discriminant;
+    let isClampedAtRayEnd = false;
     if (discriminant < Ray._Smallnum) {
       sN = 0;
       sD = 1;
@@ -124649,19 +126485,26 @@ class Ray {
         sN = -d;
         sD = a;
       }
-    } else if (tN > tD) {
-      tN = tD;
-      if (-d + b < 0) {
+    } else if (tN > tMax * tD) {
+      isClampedAtRayEnd = true;
+      tN = tMax * tD;
+      if (-d + b * tMax < 0) {
         sN = 0;
-      } else if (-d + b > a) {
+      } else if (-d + b * tMax > a) {
         sN = sD;
       } else {
-        sN = -d + b;
+        sN = -d + b * tMax;
         sD = a;
       }
     }
-    const sc = Math.abs(sN) < Ray._Smallnum ? 0 : sN / sD;
-    const tc = Math.abs(tN) < Ray._Smallnum ? 0 : tN / tD;
+    let sc, tc;
+    if (isClampedAtRayEnd) {
+      sc = sD > 0 ? sN / sD : 0;
+      tc = tMax;
+    } else {
+      sc = Math.abs(sN) < Ray._Smallnum ? 0 : sN / sD;
+      tc = Math.abs(tN) < Ray._Smallnum ? 0 : tN / tD;
+    }
     const qtc = TmpVectors.Vector3[4];
     v.scaleToRef(tc, qtc);
     const qsc = TmpVectors.Vector3[5];
@@ -124669,7 +126512,7 @@ class Ray {
     qsc.addInPlace(w);
     const dP = TmpVectors.Vector3[6];
     qsc.subtractToRef(qtc, dP);
-    const isIntersected = tc > 0 && tc <= this.length && dP.lengthSquared() < threshold * threshold;
+    const isIntersected = tc > 0 && tc <= 1 && dP.lengthSquared() < threshold * threshold;
     if (isIntersected) {
       return qsc.length();
     }
@@ -127942,7 +129785,17 @@ function BindVertexPullingUniforms(effect, metadata) {
 
 // ../../node_modules/@babylonjs/core/Materials/shaderMaterial.pure.js
 init_typeStore();
-var OnCreatedEffectParameters = { effect: null, subMesh: null };
+function AddVertexPullingUniforms(uniforms, metadata) {
+  metadata.forEach((_, attribute) => {
+    uniforms.push(`vp_${attribute}_info`);
+  });
+}
+function IsEmpty(dictionary) {
+  for (const _ in dictionary) {
+    return false;
+  }
+  return true;
+}
 
 class ShaderMaterial extends PushMaterial {
   constructor(name, scene, shaderPath, options = {}, storeEffectOnSubMeshes = true) {
@@ -128007,6 +129860,9 @@ class ShaderMaterial extends PushMaterial {
   get isMultiview() {
     return this._multiview;
   }
+  _canReplayRecordedDraw() {
+    return super._canReplayRecordedDraw() && IsEmpty(this._uniformBuffers) && IsEmpty(this._storageBuffers) && IsEmpty(this._externalTextures) && IsEmpty(this._internalTextures) && IsEmpty(this._textureArrays) && IsEmpty(this._textureSamplers);
+  }
   getClassName() {
     return "ShaderMaterial";
   }
@@ -128020,12 +129876,16 @@ class ShaderMaterial extends PushMaterial {
     if (this._options.uniforms.indexOf(uniformName) === -1) {
       this._options.uniforms.push(uniformName);
     }
+    this._drawCacheVersion++;
   }
   setTexture(name, texture) {
     if (this._options.samplers.indexOf(name) === -1) {
       this._options.samplers.push(name);
     }
-    this._textures[name] = texture;
+    if (this._textures[name] !== texture) {
+      this._textures[name] = texture;
+      this._drawCacheVersion++;
+    }
     return this;
   }
   setInternalTexture(name, texture) {
@@ -128036,7 +129896,10 @@ class ShaderMaterial extends PushMaterial {
     return this;
   }
   removeTexture(name) {
-    delete this._textures[name];
+    if (name in this._textures) {
+      delete this._textures[name];
+      this._drawCacheVersion++;
+    }
   }
   setTextureArray(name, textures) {
     if (this._options.samplers.indexOf(name) === -1) {
@@ -128197,6 +130060,7 @@ class ShaderMaterial extends PushMaterial {
     if (typeof value !== "boolean" || value) {
       this.options.defines.push(defineName + value);
     }
+    this._drawCacheVersion++;
     return this;
   }
   isReadyForSubMesh(mesh, subMesh, useInstances) {
@@ -128359,15 +130223,11 @@ class ShaderMaterial extends PushMaterial {
       }
     }
     const renderingMesh = subMesh ? subMesh.getRenderingMesh() : mesh;
+    let vertexPullingMetadata = null;
     if (renderingMesh && this.useVertexPulling) {
       const geometry = renderingMesh.geometry;
       if (geometry) {
-        this._vertexPullingMetadata = PrepareVertexPullingUniforms(geometry);
-        if (this._vertexPullingMetadata) {
-          this._vertexPullingMetadata.forEach((_, attribute) => {
-            uniforms.push(`vp_${attribute}_info`);
-          });
-        }
+        vertexPullingMetadata = this._vertexPullingMetadata = PrepareVertexPullingUniforms(geometry);
       }
       defines.push("#define USE_VERTEX_PULLING");
       const indexBuffer = renderingMesh.geometry?.getIndexBuffer();
@@ -128378,10 +130238,15 @@ class ShaderMaterial extends PushMaterial {
         }
       }
     }
+    let hasVertexPullingUniforms = false;
     if (this.customShaderNameResolve) {
       uniforms = uniforms.slice();
       uniformBuffers = uniformBuffers.slice();
       samplers = samplers.slice();
+      if (vertexPullingMetadata) {
+        AddVertexPullingUniforms(uniforms, vertexPullingMetadata);
+        hasVertexPullingUniforms = true;
+      }
       shaderName = this.customShaderNameResolve(this.name, uniforms, uniformBuffers, samplers, defines, attribs);
     }
     const drawWrapper = storeEffectOnSubMeshes ? subMesh._getDrawWrapper(undefined, true) : this._drawWrapper;
@@ -128391,6 +130256,10 @@ class ShaderMaterial extends PushMaterial {
 `);
     let effect = previousEffect;
     if (previousDefines !== join) {
+      if (vertexPullingMetadata && !hasVertexPullingUniforms) {
+        uniforms = uniforms.slice();
+        AddVertexPullingUniforms(uniforms, vertexPullingMetadata);
+      }
       effect = engine.createEffect(shaderName, {
         attributes: attribs,
         uniformsNames: uniforms,
@@ -128409,11 +130278,7 @@ class ShaderMaterial extends PushMaterial {
       } else if (drawWrapper) {
         drawWrapper.setEffect(effect, join);
       }
-      if (this._onEffectCreatedObservable) {
-        OnCreatedEffectParameters.effect = effect;
-        OnCreatedEffectParameters.subMesh = subMesh ?? mesh?.subMeshes[0] ?? null;
-        this._onEffectCreatedObservable.notifyObservers(OnCreatedEffectParameters);
-      }
+      this._notifyEffectCreated(effect, subMesh ?? mesh?.subMeshes[0] ?? null);
     }
     drawWrapper._wasPreviouslyUsingInstances = !!useInstances;
     if (!effect?.isReady()) {
@@ -142041,6 +143906,15 @@ init_shaderStore();
 var RxOption = /* @__PURE__ */ new RegExp("^([gimus]+)!");
 
 class MaterialPluginManager {
+  get _bindsOnEachDraw() {
+    const plugins = this._activePlugins;
+    for (let i = 0;i < plugins.length; i++) {
+      if (plugins[i].registerForExtraEvents || !plugins[i]._bindsMaterialValuesOnly) {
+        return true;
+      }
+    }
+    return false;
+  }
   constructor(material) {
     this._plugins = [];
     this._activePlugins = [];
@@ -142468,7 +144342,8 @@ var MaterialPluginBase = (() => {
       this.priority = (__runInitializers(this, _name_extraInitializers), __runInitializers(this, _priority_initializers, 500));
       this.resolveIncludes = (__runInitializers(this, _priority_extraInitializers), __runInitializers(this, _resolveIncludes_initializers, false));
       this.registerForExtraEvents = (__runInitializers(this, _resolveIncludes_extraInitializers), __runInitializers(this, _registerForExtraEvents_initializers, false));
-      this.doNotSerialize = (__runInitializers(this, _registerForExtraEvents_extraInitializers), false);
+      this._bindsMaterialValuesOnly = (__runInitializers(this, _registerForExtraEvents_extraInitializers), false);
+      this.doNotSerialize = false;
       this._material = material;
       this.name = name;
       this.priority = priority;
@@ -142646,6 +144521,7 @@ var DetailMapConfiguration = (() => {
       this._isEnabled = (__runInitializers(this, _normalBlendMethod_extraInitializers), false);
       _DetailMapConfiguration_isEnabled_accessor_storage.set(this, __runInitializers(this, _isEnabled_initializers, false));
       this._internalMarkAllSubMeshesAsTexturesDirty = __runInitializers(this, _isEnabled_extraInitializers);
+      this._bindsMaterialValuesOnly = true;
       this._internalMarkAllSubMeshesAsTexturesDirty = material._dirtyCallbacks[1];
     }
     isReadyForSubMesh(defines, scene, engine) {
@@ -142964,7 +144840,6 @@ function ImageProcessingMixin(base) {
 // ../../node_modules/@babylonjs/core/Materials/standardMaterial.pure.js
 init_typeStore();
 init_devTools();
-var onCreatedEffectParameters = { effect: null, subMesh: null };
 
 class StandardMaterialDefinesBase extends PrepassDefinesMixin(UVDefinesMixin(MaterialDefines)) {
 }
@@ -144084,11 +145959,7 @@ var StandardMaterial = (() => {
         }, engine);
         this._eventInfo.customCode = undefined;
         if (effect) {
-          if (this._onEffectCreatedObservable) {
-            onCreatedEffectParameters.effect = effect;
-            onCreatedEffectParameters.subMesh = subMesh;
-            this._onEffectCreatedObservable.notifyObservers(onCreatedEffectParameters);
-          }
+          this._notifyEffectCreated(effect, subMesh);
           if (this.allowShaderHotSwapping && previousEffect && !effect.isReady()) {
             defines.markAsUnprocessed();
             forceWasNotReadyPreviously = this.isFrozen;
@@ -145042,6 +146913,10 @@ class DynamicTexture extends Texture {
     super.dispose();
     if (this._ownCanvas) {
       this._canvas?.remove?.();
+      const nativeCanvas = this._canvas;
+      if (nativeCanvas?.supportsDeferredDispose) {
+        nativeCanvas.dispose?.();
+      }
     }
     this._canvas = null;
     this._context = null;
@@ -149147,6 +151022,18 @@ class ShadowDepthWrapper {
     }
     return drawWrapper;
   }
+  _invalidateVertexBuffers(subMesh) {
+    const entries = this._subMeshToDepthWrapper.mm.get(subMesh);
+    if (!entries) {
+      return;
+    }
+    for (const entry of entries.values()) {
+      entry.mainDrawWrapper.drawContext?._invalidateVertexBuffers?.();
+      for (const drawWrapper of entry.drawWrapper) {
+        drawWrapper?.drawContext?._invalidateVertexBuffers?.();
+      }
+    }
+  }
   isReadyForSubMesh(subMesh, defines, shadowGenerator, useInstances, passIdForDrawWrapper) {
     if (this.standalone) {
       if (!this._baseMaterial.isReadyForSubMesh(subMesh.getMesh(), subMesh, useInstances)) {
@@ -149423,8 +151310,8 @@ class GaussianSplattingMaterial extends PushMaterial {
     if (defines.isDirty) {
       defines.markAsProcessed();
       scene.resetCachedMaterial();
-      PrepareAttributesForInstances(GaussianSplattingMaterial._Attribs, defines);
       const attribs = GaussianSplattingMaterial._Attribs.slice();
+      PrepareAttributesForInstances(attribs, defines);
       const uniforms = GaussianSplattingMaterial._Uniforms.slice();
       const samplers = GaussianSplattingMaterial._Samplers.slice();
       const uniformBuffers = GaussianSplattingMaterial._UniformBuffers.slice();
@@ -149742,7 +151629,7 @@ class GaussianSplattingMaterial extends PushMaterial {
       vertex: "gaussianSplattingVoxel",
       fragment: "gaussianSplattingVoxel"
     }, {
-      attributes: GaussianSplattingMaterial._Attribs,
+      attributes: GaussianSplattingMaterial._Attribs.slice(),
       uniforms: GaussianSplattingMaterial._VoxelUniforms,
       samplers: GaussianSplattingMaterial._VoxelSamplers,
       uniformBuffers: GaussianSplattingMaterial._UniformBuffers,
@@ -149781,7 +151668,7 @@ class GaussianSplattingMaterial extends PushMaterial {
       vertex: "gaussianSplattingDepth",
       fragment: "gaussianSplattingDepth"
     }, {
-      attributes: GaussianSplattingMaterial._Attribs,
+      attributes: GaussianSplattingMaterial._Attribs.slice(),
       uniforms: GaussianSplattingMaterial._Uniforms,
       samplers: GaussianSplattingMaterial._Samplers,
       uniformBuffers: GaussianSplattingMaterial._UniformBuffers,
@@ -149803,7 +151690,7 @@ class GaussianSplattingMaterial extends PushMaterial {
       vertex: "gaussianSplattingDepth",
       fragment: "gaussianSplattingDepth"
     }, {
-      attributes: GaussianSplattingMaterial._Attribs,
+      attributes: GaussianSplattingMaterial._Attribs.slice(),
       uniforms: GaussianSplattingMaterial._Uniforms,
       samplers: GaussianSplattingMaterial._Samplers,
       uniformBuffers: GaussianSplattingMaterial._UniformBuffers,
@@ -153785,6 +155672,10 @@ class NativeRenderTargetWrapper extends RenderTargetWrapper {
         if (this._engine._hasMipStorage(source)) {
           framebufferNeedsRebuild = this._engine._ensureRenderTargetMipStorage(replacement) || framebufferNeedsRebuild;
         }
+        if (replacement.generateMipMaps !== source.generateMipMaps) {
+          replacement.generateMipMaps = source.generateMipMaps;
+          framebufferNeedsRebuild = true;
+        }
       }
       if (framebufferNeedsRebuild) {
         if (rtw._usesLayeredFramebuffer) {
@@ -154236,6 +156127,8 @@ function getNativeAlphaMode(mode) {
     case 6:
       return _native.Engine.ALPHA_ONEONE;
     case 11:
+    case 18:
+    case 19:
       return _native.Engine.ALPHA_ONEONE_ONEONE ?? _getFallbackAlphaMode(mode, "ALPHA_ONEONE_ONEONE");
     case 17:
       return _native.Engine.ALPHA_LAYER_ACCUMULATE ?? _getFallbackAlphaMode(mode, "ALPHA_LAYER_ACCUMULATE");
@@ -154434,6 +156327,7 @@ class ThinNativeEngine extends ThinEngine {
     this._cachedZOffset = 0;
     this._cachedZOffsetUnits = 0;
     this._depthWrite = true;
+    this._alphaToCoverage = false;
     this._fillModeWarningDisplayed = false;
     this._int2Scratch = new Int32Array(2);
     this._int3Scratch = new Int32Array(3);
@@ -155270,10 +157164,20 @@ class ThinNativeEngine extends ThinEngine {
     if (this._alphaMode[targetIndex] === mode) {
       return;
     }
+    if ((mode === 18 || mode === 19) && !_native.Engine.COMMAND_SETBLENDEQUATION) {
+      throw new Error(`Unsupported alpha mode: ${mode}. This Babylon Native runtime does not support blend equations.`);
+    }
     const nativeMode = getNativeAlphaMode(mode);
     this._commandBufferEncoder.startEncodingCommand(_native.Engine.COMMAND_SETBLENDMODE);
     this._commandBufferEncoder.encodeCommandArgAsUInt32(nativeMode);
     this._commandBufferEncoder.finishEncodingCommand();
+    if (mode === 18) {
+      this.setAlphaEquation(4, targetIndex);
+    } else if (mode === 19) {
+      this.setAlphaEquation(3, targetIndex);
+    } else if (this._alphaMode[targetIndex] === 18 || this._alphaMode[targetIndex] === 19) {
+      this.setAlphaEquation(0, targetIndex);
+    }
     if (!noDepthWriteChange) {
       this.setDepthWrite(mode === 0);
     }
@@ -155290,6 +157194,22 @@ class ThinNativeEngine extends ThinEngine {
     }
     this._commandBufferEncoder.startEncodingCommand(command);
     this._commandBufferEncoder.encodeCommandArgAsUInt32(equation);
+    this._commandBufferEncoder.finishEncodingCommand();
+  }
+  getAlphaToCoverage() {
+    return this._alphaToCoverage;
+  }
+  setAlphaToCoverage(enable) {
+    if (this._alphaToCoverage === enable) {
+      return;
+    }
+    this._alphaToCoverage = enable;
+    const command = _native.Engine.COMMAND_SETALPHATOCOVERAGE;
+    if (!command) {
+      return;
+    }
+    this._commandBufferEncoder.startEncodingCommand(command);
+    this._commandBufferEncoder.encodeCommandArgAsUInt32(Number(enable));
     this._commandBufferEncoder.finishEncodingCommand();
   }
   setInt(uniform, int) {
@@ -156010,7 +157930,8 @@ class ThinNativeEngine extends ThinEngine {
     texture.isReady = true;
     texture.samples = samples;
     texture.generateMipMaps = false;
-    texture.samplingMode = options.bilinearFiltering ? 2 : 1;
+    const bilinearFiltering = !!options.comparisonFunction && options.bilinearFiltering;
+    texture.samplingMode = bilinearFiltering ? 2 : 1;
     texture.type = 0;
     texture.format = generateStencil ? 13 : 14;
     texture._comparisonFunction = options.comparisonFunction ?? 0;
@@ -156032,7 +157953,7 @@ class ThinNativeEngine extends ThinEngine {
         const layerCount = nativeRTWrapper._framebuffers.length;
         const framebuffers = [];
         for (let layer = 0;layer < layerCount; layer++) {
-          framebuffers.push(this._createNativeMultiFrameBuffer([nativeColor], width, height, generateStencil, true, samples, [layer], nativeDepth));
+          framebuffers.push(this._createNativeMultiFrameBuffer([nativeColor], width, height, generateStencil, true, samples, [layer], nativeDepth, [colorTexture.generateMipMaps]));
         }
         nativeRTWrapper._framebuffers = framebuffers;
         this._setTextureSampling(nativeDepth, getNativeSamplingMode(texture.samplingMode));
@@ -156041,14 +157962,16 @@ class ThinNativeEngine extends ThinEngine {
       return;
     }
     const colorResources = [];
+    const autoGenerateMips = [];
     for (const colorTexture of nativeRTWrapper.textures ?? []) {
       const colorResource = colorTexture?._hardwareTexture?.underlyingResource;
       if (colorResource) {
         colorResources.push(colorResource);
+        autoGenerateMips.push(colorTexture.generateMipMaps);
       }
     }
     const nativeDepth = texture._hardwareTexture.underlyingResource;
-    const framebuffer = this._createNativeMultiFrameBuffer(colorResources, width, height, generateStencil, true, samples, undefined, nativeDepth);
+    const framebuffer = this._createNativeMultiFrameBuffer(colorResources, width, height, generateStencil, true, samples, undefined, nativeDepth, autoGenerateMips);
     nativeRTWrapper._framebufferDepthStencil = framebuffer;
     this._setTextureSampling(nativeDepth, getNativeSamplingMode(texture.samplingMode));
     this.updateTextureComparisonFunction(texture, texture._comparisonFunction);
@@ -156149,7 +158072,20 @@ class ThinNativeEngine extends ThinEngine {
       this._engine.setTextureComparisonFunction(nativeTexture, comparisonFunction);
     }
   }
-  generateMipmaps(_texture) {}
+  generateMipmaps(texture) {
+    const command = _native.Engine.COMMAND_GENERATEMIPMAPS;
+    if (!command) {
+      Logger.Warn("NativeEngine: explicit mip generation is not supported by this runtime; relying on legacy framebuffer resolve.", 1);
+      return;
+    }
+    const nativeTexture = texture._hardwareTexture?.underlyingResource;
+    if (!nativeTexture || !this._hasMipStorage(texture)) {
+      throw new Error("NativeEngine: explicit mip generation requires a hardware texture with mip storage.");
+    }
+    this._commandBufferEncoder.startEncodingCommand(command);
+    this._commandBufferEncoder.encodeCommandArgAsNativeData(nativeTexture);
+    this._commandBufferEncoder.finishEncodingCommand();
+  }
   _createLayerFramebuffers(nativeTexture, width, height, layerCount, generateStencilBuffer, generateDepthBuffer, samples, autoGenerateMips = true) {
     const framebuffers = [];
     for (let layer = 0;layer < layerCount; layer++) {
@@ -156185,6 +158121,9 @@ class ThinNativeEngine extends ThinEngine {
   _isFrameGraphFramebuffer(framebuffer) {
     return this._frameGraphFramebufferRefCount.has(framebuffer);
   }
+  _getFrameGraphAutoGenerateMips(texture) {
+    return texture.generateMipMaps || !_native.Engine.COMMAND_GENERATEMIPMAPS && this._hasMipStorage(texture);
+  }
   _buildFrameGraphFramebuffer(nativeRTWrapper) {
     const textures = nativeRTWrapper.textures;
     if (!textures || textures.length === 0) {
@@ -156207,26 +158146,37 @@ class ThinNativeEngine extends ThinEngine {
     const generateStencilBuffer = this._getDepthAttachmentStencil(nativeRTWrapper);
     const samples = textures[0].samples || nativeRTWrapper.samples || 1;
     const sharedDepthResource = depthStencilTexture?._hardwareTexture?.underlyingResource;
-    const cached = hardwareTexture._frameGraphFramebuffer;
-    const cachedMeta = cached ? this._frameGraphFramebufferRefCount.get(cached) : undefined;
-    let sameColors = !!cachedMeta && cachedMeta.colorResources.length === textureCount;
-    for (let i = 0;sameColors && i < textureCount; i++) {
-      sameColors = cachedMeta.colorResources[i] === textures[i]._hardwareTexture.underlyingResource;
-    }
-    if (cached && cachedMeta && sameColors && cachedMeta.samples === samples && (cachedMeta.hasDepth || !generateDepthBuffer) && (cachedMeta.hasStencil || !generateStencilBuffer) && cachedMeta.sharedDepthResource === sharedDepthResource) {
-      cachedMeta.count++;
-      nativeRTWrapper._framebuffer = cached;
-      return;
+    let cached = nativeRTWrapper._framebuffer ?? hardwareTexture._frameGraphFramebuffer;
+    for (let cacheAttempt = 0;cacheAttempt < 2; cacheAttempt++) {
+      const cachedMeta = cached ? this._frameGraphFramebufferRefCount.get(cached) : undefined;
+      let sameColors = !!cachedMeta && cachedMeta.colorResources.length === textureCount;
+      for (let i = 0;sameColors && i < textureCount; i++) {
+        sameColors = cachedMeta.colorResources[i] === textures[i]._hardwareTexture.underlyingResource && cachedMeta.autoGenerateMips[i] === this._getFrameGraphAutoGenerateMips(textures[i]);
+      }
+      if (cached && cachedMeta && sameColors && cachedMeta.samples === samples && (cachedMeta.hasDepth || !generateDepthBuffer) && (cachedMeta.hasStencil || !generateStencilBuffer) && cachedMeta.sharedDepthResource === sharedDepthResource) {
+        if (nativeRTWrapper._framebuffer !== cached) {
+          cachedMeta.count++;
+          nativeRTWrapper._framebuffer = cached;
+        }
+        return;
+      }
+      if (cached === hardwareTexture._frameGraphFramebuffer) {
+        break;
+      }
+      cached = hardwareTexture._frameGraphFramebuffer;
     }
     const colorTextures = new Array(textureCount);
+    const autoGenerateMips = new Array(textureCount);
     for (let i = 0;i < textureCount; i++) {
       colorTextures[i] = textures[i]._hardwareTexture.underlyingResource;
+      autoGenerateMips[i] = this._getFrameGraphAutoGenerateMips(textures[i]);
     }
-    const framebuffer = sharedDepthResource ? this._createNativeMultiFrameBuffer(colorTextures, nativeRTWrapper.width, nativeRTWrapper.height, generateStencilBuffer, true, samples, undefined, sharedDepthResource) : colorTextures.length === 1 ? this._engine.createFrameBuffer(colorTextures[0], nativeRTWrapper.width, nativeRTWrapper.height, generateStencilBuffer, generateDepthBuffer, samples) : this._createNativeMultiFrameBuffer(colorTextures, nativeRTWrapper.width, nativeRTWrapper.height, generateStencilBuffer, generateDepthBuffer, samples);
+    const framebuffer = sharedDepthResource ? this._createNativeMultiFrameBuffer(colorTextures, nativeRTWrapper.width, nativeRTWrapper.height, generateStencilBuffer, true, samples, undefined, sharedDepthResource, autoGenerateMips) : colorTextures.length === 1 ? this._engine.createFrameBuffer(colorTextures[0], nativeRTWrapper.width, nativeRTWrapper.height, generateStencilBuffer, generateDepthBuffer, samples, undefined, undefined, autoGenerateMips[0]) : this._createNativeMultiFrameBuffer(colorTextures, nativeRTWrapper.width, nativeRTWrapper.height, generateStencilBuffer, generateDepthBuffer, samples, undefined, undefined, autoGenerateMips);
     this._frameGraphFramebufferRefCount.set(framebuffer, {
       count: 1,
       hardwareTexture,
       colorResources: colorTextures,
+      autoGenerateMips,
       hasDepth: generateDepthBuffer,
       hasStencil: generateStencilBuffer,
       samples,
@@ -156595,10 +158545,12 @@ class ThinNativeEngine extends ThinEngine {
       return;
     }
     const colorHandles = [];
+    const autoGenerateMips = [];
     for (const texture of textures) {
       const handle = texture?._hardwareTexture?.underlyingResource;
       if (handle) {
         colorHandles.push(handle);
+        autoGenerateMips.push(texture.generateMipMaps);
       }
     }
     const expectedCount = rtWrapper._attachments ? rtWrapper._attachments.length : colorHandles.length;
@@ -156609,7 +158561,7 @@ class ThinNativeEngine extends ThinEngine {
     const height = rtWrapper.height;
     const explicitDepth = rtWrapper._depthStencilTexture?._hardwareTexture?.underlyingResource;
     const generateDepthBuffer = !!explicitDepth || rtWrapper._generateDepthBuffer;
-    rtWrapper._framebuffer = this._createNativeMultiFrameBuffer(colorHandles, width, height, this._getDepthAttachmentStencil(rtWrapper), generateDepthBuffer, rtWrapper._samples, undefined, explicitDepth);
+    rtWrapper._framebuffer = this._createNativeMultiFrameBuffer(colorHandles, width, height, this._getDepthAttachmentStencil(rtWrapper), generateDepthBuffer, rtWrapper._samples, undefined, explicitDepth, autoGenerateMips);
     this._applyDepthTextureSampling(rtWrapper);
   }
   _applyDepthTextureSampling(rtWrapper) {
@@ -156621,12 +158573,12 @@ class ThinNativeEngine extends ThinEngine {
     this._setTextureSampling(nativeDepth, getNativeSamplingMode(depthTexture.samplingMode));
     this.updateTextureComparisonFunction(depthTexture, depthTexture._comparisonFunction);
   }
-  _createNativeMultiFrameBuffer(colorTextures, width, height, generateStencilBuffer, generateDepthBuffer, samples, layers, explicitDepthTexture) {
+  _createNativeMultiFrameBuffer(colorTextures, width, height, generateStencilBuffer, generateDepthBuffer, samples, layers, explicitDepthTexture, autoGenerateMips) {
     if (this._engine.createMultiFrameBuffer) {
-      return this._engine.createMultiFrameBuffer(colorTextures, width, height, generateStencilBuffer, generateDepthBuffer, samples, layers, explicitDepthTexture);
+      return this._engine.createMultiFrameBuffer(colorTextures, width, height, generateStencilBuffer, generateDepthBuffer, samples, layers, explicitDepthTexture, autoGenerateMips);
     }
     Logger.Warn("createMultiFrameBuffer is not supported by this version of Babylon Native; multi render targets are unavailable. Falling back to a single-attachment framebuffer bound to the first color target.", 1);
-    return this._engine.createFrameBuffer(colorTextures[0] ?? null, width, height, generateStencilBuffer, generateDepthBuffer, samples, layers?.[0]);
+    return this._engine.createFrameBuffer(colorTextures[0] ?? null, width, height, generateStencilBuffer, generateDepthBuffer, samples, layers?.[0], undefined, autoGenerateMips?.[0]);
   }
   generateMipMapsForCubemap(_texture, _unbind = true) {}
   bindAttachments(attachments) {
@@ -156784,7 +158736,7 @@ class ThinNativeEngine extends ThinEngine {
     if (requiredWidth || requiredHeight) {
       throw new Error("Required width/height for frame buffers not yet supported in NativeEngine.");
     }
-    if (!nativeRTWrapper._framebuffers && !nativeRTWrapper._framebufferDepthStencil && !nativeRTWrapper._framebuffer) {
+    if (!nativeRTWrapper._framebuffers && !nativeRTWrapper._framebufferDepthStencil && (!nativeRTWrapper._framebuffer || this._frameGraphFramebufferRefCount.has(nativeRTWrapper._framebuffer))) {
       this._buildFrameGraphFramebuffer(nativeRTWrapper);
     }
     if (nativeRTWrapper._framebuffers) {
@@ -156832,11 +158784,11 @@ class ThinNativeEngine extends ThinEngine {
         if (mip !== 0) {
           throw new Error("NativeEngine: explicit depth attachments on volume render targets only support rendering to mip 0.");
         }
-        framebuffer = this._engine.createMultiFrameBuffer([nativeTexture], width, height, HasStencilAspect(depthTexture.format), true, nativeRTWrapper.samples, [layer], nativeDepth);
+        framebuffer = this._createNativeMultiFrameBuffer([nativeTexture], width, height, HasStencilAspect(depthTexture.format), true, nativeRTWrapper.samples, [layer], nativeDepth, [nativeRTWrapper.texture.generateMipMaps]);
         this._setTextureSampling(nativeDepth, getNativeSamplingMode(depthTexture.samplingMode));
         this.updateTextureComparisonFunction(depthTexture, depthTexture._comparisonFunction);
       } else {
-        framebuffer = this._engine.createFrameBuffer(nativeTexture, width, height, nativeRTWrapper._generateStencilBuffer, nativeRTWrapper._generateDepthBuffer, nativeRTWrapper.samples, layer, mip);
+        framebuffer = this._engine.createFrameBuffer(nativeTexture, width, height, nativeRTWrapper._generateStencilBuffer, nativeRTWrapper._generateDepthBuffer, nativeRTWrapper.samples, layer, mip, nativeRTWrapper.texture.generateMipMaps);
       }
       nativeRTWrapper._layerFramebuffers.set(key, framebuffer);
     }
@@ -156906,20 +158858,22 @@ class ThinNativeEngine extends ThinEngine {
         throw new Error("NativeEngine: cannot bind a layered MRT until every color attachment is assigned.");
       }
       const attachmentLayer = tex.is3D ? layerIndices?.[i] ?? i : nativeRTWrapper.getBaseArrayLayer(i);
-      if (upToDate && (key.colors[i] !== nativeTexture || key.layers[i] !== attachmentLayer)) {
+      if (upToDate && (key.colors[i] !== nativeTexture || key.layers[i] !== attachmentLayer || key.autoGenerateMips[i] !== tex.generateMipMaps)) {
         upToDate = false;
       }
     }
     if (!upToDate) {
       const colorTextures = new Array(expectedCount);
       const layers = new Array(expectedCount);
+      const autoGenerateMips = new Array(expectedCount);
       for (let i = 0;i < expectedCount; i++) {
         const tex = textures[i];
         colorTextures[i] = tex._hardwareTexture.underlyingResource;
         layers[i] = tex.is3D ? layerIndices?.[i] ?? i : nativeRTWrapper.getBaseArrayLayer(i);
+        autoGenerateMips[i] = tex.generateMipMaps;
       }
-      nativeRTWrapper._framebuffer = this._createNativeMultiFrameBuffer(colorTextures, nativeRTWrapper.width, nativeRTWrapper.height, this._getDepthAttachmentStencil(nativeRTWrapper), !!depth || nativeRTWrapper._generateDepthBuffer, samples, layers, depth);
-      nativeRTWrapper._layeredFramebufferKey = { colors: colorTextures, layers, depth, samples };
+      nativeRTWrapper._framebuffer = this._createNativeMultiFrameBuffer(colorTextures, nativeRTWrapper.width, nativeRTWrapper.height, this._getDepthAttachmentStencil(nativeRTWrapper), !!depth || nativeRTWrapper._generateDepthBuffer, samples, layers, depth, autoGenerateMips);
+      nativeRTWrapper._layeredFramebufferKey = { colors: colorTextures, layers, depth, samples, autoGenerateMips };
       this._applyDepthTextureSampling(nativeRTWrapper);
     }
     this._bindUnboundFramebuffer(nativeRTWrapper._framebuffer);
@@ -157016,10 +158970,10 @@ class ThinNativeEngine extends ThinEngine {
   }
   _updateAnisotropicLevel(texture) {
     const internalTexture = texture.getInternalTexture();
-    const value = texture.anisotropicFilteringLevel;
     if (!internalTexture || !internalTexture._hardwareTexture) {
       return;
     }
+    const value = Math.min(texture.anisotropicFilteringLevel, this._caps.maxAnisotropy);
     if (internalTexture._cachedAnisotropicFilteringLevel !== value) {
       this._commandBufferEncoder.startEncodingCommand(_native.Engine.COMMAND_SETTEXTUREANISOTROPICLEVEL);
       this._commandBufferEncoder.encodeCommandArgAsNativeData(internalTexture._hardwareTexture.underlyingResource);
@@ -161785,6 +163739,10 @@ RegisterFlowGraphPointerOutEventBlock();
 init_flowGraphPointerOverEventBlock_pure();
 init_flowGraphPointerOverEventBlock_pure();
 RegisterFlowGraphPointerOverEventBlock();
+// ../../node_modules/@babylonjs/core/FlowGraph/Blocks/Event/flowGraphMeshIntersectionEventBlock.js
+init_flowGraphMeshIntersectionEventBlock_pure();
+init_flowGraphMeshIntersectionEventBlock_pure();
+RegisterFlowGraphMeshIntersectionEventBlock();
 // ../../node_modules/@babylonjs/core/FlowGraph/Blocks/Event/flowGraphPhysicsCollisionEventBlock.js
 init_flowGraphPhysicsCollisionEventBlock_pure();
 init_flowGraphPhysicsCollisionEventBlock_pure();
@@ -162859,12 +164817,12 @@ class NodeRenderGraphOutputBlock extends NodeRenderGraphBlock {
     }
   }
 }
-var _Registered217 = false;
+var _Registered218 = false;
 function RegisterOutputBlock() {
-  if (_Registered217) {
+  if (_Registered218) {
     return;
   }
-  _Registered217 = true;
+  _Registered218 = true;
   RegisterClass("BABYLON.NodeRenderGraphOutputBlock", NodeRenderGraphOutputBlock);
 }
 
@@ -164214,12 +166172,12 @@ var NodeRenderGraphInputBlock = (() => {
       Object.defineProperty(_a, Symbol.metadata, { enumerable: true, configurable: true, writable: true, value: _metadata });
   })(), _a;
 })();
-var _Registered218 = false;
+var _Registered219 = false;
 function RegisterFrameGraphNodeBlocksInputBlock() {
-  if (_Registered218) {
+  if (_Registered219) {
     return;
   }
-  _Registered218 = true;
+  _Registered219 = true;
   RegisterClass("BABYLON.NodeRenderGraphInputBlock", NodeRenderGraphInputBlock);
 }
 
@@ -164441,12 +166399,12 @@ var NodeRenderGraphClearBlock = (() => {
       Object.defineProperty(_a, Symbol.metadata, { enumerable: true, configurable: true, writable: true, value: _metadata });
   })(), _a;
 })();
-var _Registered219 = false;
+var _Registered220 = false;
 function RegisterClearBlock() {
-  if (_Registered219) {
+  if (_Registered220) {
     return;
   }
-  _Registered219 = true;
+  _Registered220 = true;
   RegisterClass("BABYLON.NodeRenderGraphClearBlock", NodeRenderGraphClearBlock);
 }
 
@@ -165657,12 +167615,12 @@ class NodeRenderGraphObjectRendererBlock extends NodeRenderGraphBaseObjectRender
     return "NodeRenderGraphObjectRendererBlock";
   }
 }
-var _Registered220 = false;
+var _Registered221 = false;
 function RegisterObjectRendererBlock() {
-  if (_Registered220) {
+  if (_Registered221) {
     return;
   }
-  _Registered220 = true;
+  _Registered221 = true;
   RegisterClass("BABYLON.NodeRenderGraphObjectRendererBlock", NodeRenderGraphObjectRendererBlock);
 }
 
@@ -165765,12 +167723,12 @@ class NodeRenderGraphCullObjectsBlock extends NodeRenderGraphBlock {
     super._deserialize(serializationObject);
   }
 }
-var _Registered221 = false;
+var _Registered222 = false;
 function RegisterCullObjectsBlock() {
-  if (_Registered221) {
+  if (_Registered222) {
     return;
   }
-  _Registered221 = true;
+  _Registered222 = true;
   RegisterClass("BABYLON.NodeRenderGraphCullObjectsBlock", NodeRenderGraphCullObjectsBlock);
 }
 // ../../node_modules/@babylonjs/core/FrameGraph/Tasks/Misc/computeShaderTask.js
@@ -165920,12 +167878,12 @@ fn main() {}`, computeShaderOptions = { bindingsMapping: {} }) {
     return this._outputs[0];
   }
 }
-var _Registered222 = false;
+var _Registered223 = false;
 function RegisterComputeShaderBlock() {
-  if (_Registered222) {
+  if (_Registered223) {
     return;
   }
-  _Registered222 = true;
+  _Registered223 = true;
   RegisterClass("BABYLON.NodeRenderGraphComputeShaderBlock", NodeRenderGraphComputeShaderBlock);
 }
 // ../../node_modules/@babylonjs/core/FrameGraph/Node/Blocks/computeShaderBlock.js
@@ -165958,12 +167916,12 @@ class NodeRenderGraphElbowBlock extends NodeRenderGraphBlock {
     this._propagateInputValueToOutput(input, output);
   }
 }
-var _Registered223 = false;
+var _Registered224 = false;
 function RegisterFrameGraphNodeBlocksElbowBlock() {
-  if (_Registered223) {
+  if (_Registered224) {
     return;
   }
-  _Registered223 = true;
+  _Registered224 = true;
   RegisterClass("BABYLON.NodeRenderGraphElbowBlock", NodeRenderGraphElbowBlock);
 }
 // ../../node_modules/@babylonjs/core/FrameGraph/Node/Blocks/elbowBlock.js
@@ -166027,12 +167985,12 @@ class NodeRenderGraphExecuteBlock extends NodeRenderGraphBlock {
     return this._outputs[0];
   }
 }
-var _Registered224 = false;
+var _Registered225 = false;
 function RegisterExecuteBlock() {
-  if (_Registered224) {
+  if (_Registered225) {
     return;
   }
-  _Registered224 = true;
+  _Registered225 = true;
   RegisterClass("BABYLON.NodeRenderGraphExecuteBlock", NodeRenderGraphExecuteBlock);
 }
 // ../../node_modules/@babylonjs/core/FrameGraph/Node/Blocks/executeBlock.js
@@ -166326,7 +168284,11 @@ var DirectionalLight = (() => {
     }
     _setDefaultFixedFrustumShadowProjectionMatrix(matrix) {
       const activeCamera = this.getScene().activeCamera;
-      Matrix.OrthoLHToRef(this.shadowFrustumSize, this.shadowFrustumSize, this.shadowMinZ !== undefined ? this.shadowMinZ : activeCamera ? activeCamera.minZ : 0, this.shadowMaxZ !== undefined ? this.shadowMaxZ : activeCamera ? activeCamera.maxZ : 1e4, matrix, this.getScene().getEngine().isNDCHalfZRange);
+      const engine = this.getScene().getEngine();
+      const minZ = this.shadowMinZ !== undefined ? this.shadowMinZ : activeCamera ? activeCamera.minZ : 0;
+      const maxZ = this.shadowMaxZ !== undefined ? this.shadowMaxZ : activeCamera ? activeCamera.maxZ : 1e4;
+      const useReverseDepthBuffer = engine.useReverseDepthBuffer;
+      Matrix.OrthoLHToRef(this.shadowFrustumSize, this.shadowFrustumSize, useReverseDepthBuffer ? maxZ : minZ, useReverseDepthBuffer ? minZ : maxZ, matrix, engine.isNDCHalfZRange);
     }
     _setDefaultAutoExtendShadowProjectionMatrix(matrix, viewMatrix, renderList) {
       const activeCamera = this.getScene().activeCamera;
@@ -166450,12 +168412,12 @@ var DirectionalLight = (() => {
       Object.defineProperty(_a, Symbol.metadata, { enumerable: true, configurable: true, writable: true, value: _metadata });
   })(), _a;
 })();
-var _Registered225 = false;
+var _Registered226 = false;
 function RegisterDirectionalLight() {
-  if (_Registered225) {
+  if (_Registered226) {
     return;
   }
-  _Registered225 = true;
+  _Registered226 = true;
   Node2.AddNodeConstructor("Light_Type_1", (name, scene) => {
     return () => new DirectionalLight(name, Vector3.Zero(), scene);
   });
@@ -167071,12 +169033,12 @@ var NodeRenderGraphLightingVolumeBlock = (() => {
       Object.defineProperty(_a, Symbol.metadata, { enumerable: true, configurable: true, writable: true, value: _metadata });
   })(), _a;
 })();
-var _Registered226 = false;
+var _Registered227 = false;
 function RegisterLightingVolumeBlock() {
-  if (_Registered226) {
+  if (_Registered227) {
     return;
   }
-  _Registered226 = true;
+  _Registered227 = true;
   RegisterClass("BABYLON.NodeRenderGraphLightingVolumeBlock", NodeRenderGraphLightingVolumeBlock);
 }
 // ../../node_modules/@babylonjs/core/FrameGraph/Node/Blocks/lightingVolumeBlock.js
@@ -167138,12 +169100,12 @@ class NodeRenderGraphResourceContainerBlock extends NodeRenderGraphBlock {
     return this._outputs[0];
   }
 }
-var _Registered227 = false;
+var _Registered228 = false;
 function RegisterResourceContainerBlock() {
-  if (_Registered227) {
+  if (_Registered228) {
     return;
   }
-  _Registered227 = true;
+  _Registered228 = true;
   RegisterClass("BABYLON.NodeRenderGraphResourceContainerBlock", NodeRenderGraphResourceContainerBlock);
 }
 // ../../node_modules/@babylonjs/core/FrameGraph/Node/Blocks/resourceContainerBlock.js
@@ -168752,12 +170714,12 @@ var NodeRenderGraphGlowLayerBlock = (() => {
       Object.defineProperty(_a, Symbol.metadata, { enumerable: true, configurable: true, writable: true, value: _metadata });
   })(), _a;
 })();
-var _Registered228 = false;
+var _Registered229 = false;
 function RegisterGlowLayerBlock() {
-  if (_Registered228) {
+  if (_Registered229) {
     return;
   }
-  _Registered228 = true;
+  _Registered229 = true;
   RegisterClass("BABYLON.NodeRenderGraphGlowLayerBlock", NodeRenderGraphGlowLayerBlock);
 }
 // ../../node_modules/@babylonjs/core/FrameGraph/Node/Blocks/Layers/glowLayerBlock.js
@@ -169275,12 +171237,12 @@ var NodeRenderGraphHighlightLayerBlock = (() => {
       Object.defineProperty(_a, Symbol.metadata, { enumerable: true, configurable: true, writable: true, value: _metadata });
   })(), _a;
 })();
-var _Registered229 = false;
+var _Registered230 = false;
 function RegisterHighlightLayerBlock() {
-  if (_Registered229) {
+  if (_Registered230) {
     return;
   }
-  _Registered229 = true;
+  _Registered230 = true;
   RegisterClass("BABYLON.NodeRenderGraphHighlightLayerBlock", NodeRenderGraphHighlightLayerBlock);
 }
 // ../../node_modules/@babylonjs/core/FrameGraph/Node/Blocks/Layers/highlightLayerBlock.js
@@ -170053,12 +172015,12 @@ var NodeRenderGraphSelectionOutlineLayerBlock = (() => {
       Object.defineProperty(_a, Symbol.metadata, { enumerable: true, configurable: true, writable: true, value: _metadata });
   })(), _a;
 })();
-var _Registered230 = false;
+var _Registered231 = false;
 function RegisterSelectionOutlineLayerBlock() {
-  if (_Registered230) {
+  if (_Registered231) {
     return;
   }
-  _Registered230 = true;
+  _Registered231 = true;
   RegisterClass("BABYLON.NodeRenderGraphSelectionOutlineLayerBlock", NodeRenderGraphSelectionOutlineLayerBlock);
 }
 // ../../node_modules/@babylonjs/core/FrameGraph/Node/Blocks/Layers/selectionOutlineLayerBlock.js
@@ -170358,12 +172320,12 @@ class NodeRenderGraphAnaglyphPostProcessBlock extends NodeRenderGraphBaseWithPro
     this._frameGraphTask.leftTexture = this.leftTexture.connectedPoint?.value;
   }
 }
-var _Registered231 = false;
+var _Registered232 = false;
 function RegisterAnaglyphPostProcessBlock() {
-  if (_Registered231) {
+  if (_Registered232) {
     return;
   }
-  _Registered231 = true;
+  _Registered232 = true;
   RegisterClass("BABYLON.NodeRenderGraphAnaglyphPostProcessBlock", NodeRenderGraphAnaglyphPostProcessBlock);
 }
 // ../../node_modules/@babylonjs/core/FrameGraph/Node/Blocks/PostProcesses/anaglyphPostProcessBlock.js
@@ -170463,12 +172425,12 @@ var NodeRenderGraphBlackAndWhitePostProcessBlock = (() => {
       Object.defineProperty(_a, Symbol.metadata, { enumerable: true, configurable: true, writable: true, value: _metadata });
   })(), _a;
 })();
-var _Registered232 = false;
+var _Registered233 = false;
 function RegisterBlackAndWhitePostProcessBlock() {
-  if (_Registered232) {
+  if (_Registered233) {
     return;
   }
-  _Registered232 = true;
+  _Registered233 = true;
   RegisterClass("BABYLON.NodeRenderGraphBlackAndWhitePostProcessBlock", NodeRenderGraphBlackAndWhitePostProcessBlock);
 }
 // ../../node_modules/@babylonjs/core/FrameGraph/Node/Blocks/PostProcesses/blackAndWhitePostProcessBlock.js
@@ -170831,12 +172793,12 @@ var NodeRenderGraphBloomPostProcessBlock = (() => {
       Object.defineProperty(_a, Symbol.metadata, { enumerable: true, configurable: true, writable: true, value: _metadata });
   })(), _a;
 })();
-var _Registered233 = false;
+var _Registered234 = false;
 function RegisterBloomPostProcessBlock() {
-  if (_Registered233) {
+  if (_Registered234) {
     return;
   }
-  _Registered233 = true;
+  _Registered234 = true;
   RegisterClass("BABYLON.NodeRenderGraphBloomPostProcessBlock", NodeRenderGraphBloomPostProcessBlock);
 }
 // ../../node_modules/@babylonjs/core/FrameGraph/Node/Blocks/PostProcesses/bloomPostProcessBlock.js
@@ -170904,12 +172866,12 @@ var NodeRenderGraphBlurPostProcessBlock = (() => {
       Object.defineProperty(_a, Symbol.metadata, { enumerable: true, configurable: true, writable: true, value: _metadata });
   })(), _a;
 })();
-var _Registered234 = false;
+var _Registered235 = false;
 function RegisterBlurPostProcessBlock() {
-  if (_Registered234) {
+  if (_Registered235) {
     return;
   }
-  _Registered234 = true;
+  _Registered235 = true;
   RegisterClass("BABYLON.NodeRenderGraphBlurPostProcessBlock", NodeRenderGraphBlurPostProcessBlock);
 }
 // ../../node_modules/@babylonjs/core/FrameGraph/Node/Blocks/PostProcesses/blurPostProcessBlock.js
@@ -171050,12 +173012,12 @@ var NodeRenderGraphChromaticAberrationPostProcessBlock = (() => {
       Object.defineProperty(_a, Symbol.metadata, { enumerable: true, configurable: true, writable: true, value: _metadata });
   })(), _a;
 })();
-var _Registered235 = false;
+var _Registered236 = false;
 function RegisterChromaticAberrationPostProcessBlock() {
-  if (_Registered235) {
+  if (_Registered236) {
     return;
   }
-  _Registered235 = true;
+  _Registered236 = true;
   RegisterClass("BABYLON.NodeRenderGraphChromaticAberrationPostProcessBlock", NodeRenderGraphChromaticAberrationPostProcessBlock);
 }
 // ../../node_modules/@babylonjs/core/FrameGraph/Node/Blocks/PostProcesses/chromaticAberrationPostProcessBlock.js
@@ -171245,12 +173207,12 @@ var NodeRenderGraphCircleOfConfusionPostProcessBlock = (() => {
       Object.defineProperty(_a, Symbol.metadata, { enumerable: true, configurable: true, writable: true, value: _metadata });
   })(), _a;
 })();
-var _Registered236 = false;
+var _Registered237 = false;
 function RegisterCircleOfConfusionPostProcessBlock() {
-  if (_Registered236) {
+  if (_Registered237) {
     return;
   }
-  _Registered236 = true;
+  _Registered237 = true;
   RegisterClass("BABYLON.NodeRenderGraphCircleOfConfusionPostProcessBlock", NodeRenderGraphCircleOfConfusionPostProcessBlock);
 }
 // ../../node_modules/@babylonjs/core/FrameGraph/Node/Blocks/PostProcesses/circleOfConfusionPostProcessBlock.js
@@ -171347,12 +173309,12 @@ var NodeRenderGraphColorCorrectionPostProcessBlock = (() => {
       Object.defineProperty(_a, Symbol.metadata, { enumerable: true, configurable: true, writable: true, value: _metadata });
   })(), _a;
 })();
-var _Registered237 = false;
+var _Registered238 = false;
 function RegisterColorCorrectionPostProcessBlock() {
-  if (_Registered237) {
+  if (_Registered238) {
     return;
   }
-  _Registered237 = true;
+  _Registered238 = true;
   RegisterClass("BABYLON.NodeRenderGraphColorCorrectionPostProcessBlock", NodeRenderGraphColorCorrectionPostProcessBlock);
 }
 // ../../node_modules/@babylonjs/core/FrameGraph/Node/Blocks/PostProcesses/colorCorrectionPostProcessBlock.js
@@ -171510,12 +173472,12 @@ var NodeRenderGraphConvolutionPostProcessBlock = (() => {
       Object.defineProperty(_a, Symbol.metadata, { enumerable: true, configurable: true, writable: true, value: _metadata });
   })(), _a;
 })();
-var _Registered238 = false;
+var _Registered239 = false;
 function RegisterConvolutionPostProcessBlock() {
-  if (_Registered238) {
+  if (_Registered239) {
     return;
   }
-  _Registered238 = true;
+  _Registered239 = true;
   RegisterClass("BABYLON.NodeRenderGraphConvolutionPostProcessBlock", NodeRenderGraphConvolutionPostProcessBlock);
 }
 // ../../node_modules/@babylonjs/core/FrameGraph/Node/Blocks/PostProcesses/convolutionPostProcessBlock.js
@@ -171983,12 +173945,12 @@ var NodeRenderGraphDepthOfFieldPostProcessBlock = (() => {
       Object.defineProperty(_a, Symbol.metadata, { enumerable: true, configurable: true, writable: true, value: _metadata });
   })(), _a;
 })();
-var _Registered239 = false;
+var _Registered240 = false;
 function RegisterDepthOfFieldPostProcessBlock() {
-  if (_Registered239) {
+  if (_Registered240) {
     return;
   }
-  _Registered239 = true;
+  _Registered240 = true;
   RegisterClass("BABYLON.NodeRenderGraphDepthOfFieldPostProcessBlock", NodeRenderGraphDepthOfFieldPostProcessBlock);
 }
 // ../../node_modules/@babylonjs/core/FrameGraph/Node/Blocks/PostProcesses/depthOfFieldPostProcessBlock.js
@@ -172043,12 +174005,12 @@ var NodeRenderGraphExtractHighlightsPostProcessBlock = (() => {
       Object.defineProperty(_a, Symbol.metadata, { enumerable: true, configurable: true, writable: true, value: _metadata });
   })(), _a;
 })();
-var _Registered240 = false;
+var _Registered241 = false;
 function RegisterExtractHighlightsPostProcessBlock() {
-  if (_Registered240) {
+  if (_Registered241) {
     return;
   }
-  _Registered240 = true;
+  _Registered241 = true;
   RegisterClass("BABYLON.NodeRenderGraphExtractHighlightsPostProcessBlock", NodeRenderGraphExtractHighlightsPostProcessBlock);
 }
 // ../../node_modules/@babylonjs/core/FrameGraph/Node/Blocks/PostProcesses/extractHighlightsPostProcessBlock.js
@@ -172150,12 +174112,12 @@ var NodeRenderGraphFilterPostProcessBlock = (() => {
       Object.defineProperty(_a, Symbol.metadata, { enumerable: true, configurable: true, writable: true, value: _metadata });
   })(), _a;
 })();
-var _Registered241 = false;
+var _Registered242 = false;
 function RegisterFilterPostProcessBlock() {
-  if (_Registered241) {
+  if (_Registered242) {
     return;
   }
-  _Registered241 = true;
+  _Registered242 = true;
   RegisterClass("BABYLON.NodeRenderGraphFilterPostProcessBlock", NodeRenderGraphFilterPostProcessBlock);
 }
 // ../../node_modules/@babylonjs/core/FrameGraph/Node/Blocks/PostProcesses/filterPostProcessBlock.js
@@ -172243,12 +174205,12 @@ class NodeRenderGraphFXAAPostProcessBlock extends NodeRenderGraphBaseWithPropert
     return "NodeRenderGraphFXAAPostProcessBlock";
   }
 }
-var _Registered242 = false;
+var _Registered243 = false;
 function RegisterFxaaPostProcessBlock() {
-  if (_Registered242) {
+  if (_Registered243) {
     return;
   }
-  _Registered242 = true;
+  _Registered243 = true;
   RegisterClass("BABYLON.NodeRenderGraphFXAAPostProcessBlock", NodeRenderGraphFXAAPostProcessBlock);
 }
 // ../../node_modules/@babylonjs/core/FrameGraph/Node/Blocks/PostProcesses/fxaaPostProcessBlock.js
@@ -172362,12 +174324,12 @@ var NodeRenderGraphGrainPostProcessBlock = (() => {
       Object.defineProperty(_a, Symbol.metadata, { enumerable: true, configurable: true, writable: true, value: _metadata });
   })(), _a;
 })();
-var _Registered243 = false;
+var _Registered244 = false;
 function RegisterGrainPostProcessBlock() {
-  if (_Registered243) {
+  if (_Registered244) {
     return;
   }
-  _Registered243 = true;
+  _Registered244 = true;
   RegisterClass("BABYLON.NodeRenderGraphGrainPostProcessBlock", NodeRenderGraphGrainPostProcessBlock);
 }
 // ../../node_modules/@babylonjs/core/FrameGraph/Node/Blocks/PostProcesses/grainPostProcessBlock.js
@@ -172929,12 +174891,12 @@ var NodeRenderGraphImageProcessingPostProcessBlock = (() => {
       Object.defineProperty(_a, Symbol.metadata, { enumerable: true, configurable: true, writable: true, value: _metadata });
   })(), _a;
 })();
-var _Registered244 = false;
+var _Registered245 = false;
 function RegisterImageProcessingPostProcessBlock() {
-  if (_Registered244) {
+  if (_Registered245) {
     return;
   }
-  _Registered244 = true;
+  _Registered245 = true;
   RegisterClass("BABYLON.NodeRenderGraphImageProcessingPostProcessBlock", NodeRenderGraphImageProcessingPostProcessBlock);
 }
 // ../../node_modules/@babylonjs/core/FrameGraph/Node/Blocks/PostProcesses/imageProcessingPostProcessBlock.js
@@ -173149,12 +175111,12 @@ var NodeRenderGraphMotionBlurPostProcessBlock = (() => {
       Object.defineProperty(_a, Symbol.metadata, { enumerable: true, configurable: true, writable: true, value: _metadata });
   })(), _a;
 })();
-var _Registered245 = false;
+var _Registered246 = false;
 function RegisterMotionBlurPostProcessBlock() {
-  if (_Registered245) {
+  if (_Registered246) {
     return;
   }
-  _Registered245 = true;
+  _Registered246 = true;
   RegisterClass("BABYLON.NodeRenderGraphMotionBlurPostProcessBlock", NodeRenderGraphMotionBlurPostProcessBlock);
 }
 // ../../node_modules/@babylonjs/core/FrameGraph/Node/Blocks/PostProcesses/motionBlurPostProcessBlock.js
@@ -174134,12 +176096,12 @@ var NodeRenderGraphMeshBlendingPostProcessBlock = (() => {
       Object.defineProperty(_a, Symbol.metadata, { enumerable: true, configurable: true, writable: true, value: _metadata });
   })(), _a;
 })();
-var _Registered246 = false;
+var _Registered247 = false;
 function RegisterMeshBlendingPostProcessBlock() {
-  if (_Registered246) {
+  if (_Registered247) {
     return;
   }
-  _Registered246 = true;
+  _Registered247 = true;
   RegisterClass("BABYLON.NodeRenderGraphMeshBlendingPostProcessBlock", NodeRenderGraphMeshBlendingPostProcessBlock);
 }
 // ../../node_modules/@babylonjs/core/FrameGraph/Node/Blocks/PostProcesses/meshBlendingPostProcessBlock.js
@@ -174196,12 +176158,12 @@ class NodeRenderGraphPassCubePostProcessBlock extends NodeRenderGraphBaseWithPro
     return "NodeRenderGraphPassCubePostProcessBlock";
   }
 }
-var _Registered247 = false;
+var _Registered248 = false;
 function RegisterPassPostProcessBlock() {
-  if (_Registered247) {
+  if (_Registered248) {
     return;
   }
-  _Registered247 = true;
+  _Registered248 = true;
   RegisterClass("BABYLON.NodeRenderGraphPassPostProcessBlock", NodeRenderGraphPassPostProcessBlock);
   RegisterClass("BABYLON.NodeRenderGraphPassCubePostProcessBlock", NodeRenderGraphPassCubePostProcessBlock);
 }
@@ -174325,12 +176287,12 @@ var NodeRenderGraphSharpenPostProcessBlock = (() => {
       Object.defineProperty(_a, Symbol.metadata, { enumerable: true, configurable: true, writable: true, value: _metadata });
   })(), _a;
 })();
-var _Registered248 = false;
+var _Registered249 = false;
 function RegisterSharpenPostProcessBlock() {
-  if (_Registered248) {
+  if (_Registered249) {
     return;
   }
-  _Registered248 = true;
+  _Registered249 = true;
   RegisterClass("BABYLON.NodeRenderGraphSharpenPostProcessBlock", NodeRenderGraphSharpenPostProcessBlock);
 }
 // ../../node_modules/@babylonjs/core/FrameGraph/Node/Blocks/PostProcesses/sharpenPostProcessBlock.js
@@ -174465,12 +176427,12 @@ var NodeRenderGraphScreenSpaceCurvaturePostProcessBlock = (() => {
       Object.defineProperty(_a, Symbol.metadata, { enumerable: true, configurable: true, writable: true, value: _metadata });
   })(), _a;
 })();
-var _Registered249 = false;
+var _Registered250 = false;
 function RegisterScreenSpaceCurvaturePostProcessBlock() {
-  if (_Registered249) {
+  if (_Registered250) {
     return;
   }
-  _Registered249 = true;
+  _Registered250 = true;
   RegisterClass("BABYLON.NodeRenderGraphScreenSpaceCurvaturePostProcessBlock", NodeRenderGraphScreenSpaceCurvaturePostProcessBlock);
 }
 // ../../node_modules/@babylonjs/core/FrameGraph/Node/Blocks/PostProcesses/screenSpaceCurvaturePostProcessBlock.js
@@ -175428,12 +177390,12 @@ var NodeRenderGraphSSAO2PostProcessBlock = (() => {
       Object.defineProperty(_a, Symbol.metadata, { enumerable: true, configurable: true, writable: true, value: _metadata });
   })(), _a;
 })();
-var _Registered250 = false;
+var _Registered251 = false;
 function RegisterSsao2PostProcessBlock() {
-  if (_Registered250) {
+  if (_Registered251) {
     return;
   }
-  _Registered250 = true;
+  _Registered251 = true;
   RegisterClass("BABYLON.NodeRenderGraphSSAO2PostProcessBlock", NodeRenderGraphSSAO2PostProcessBlock);
 }
 // ../../node_modules/@babylonjs/core/FrameGraph/Node/Blocks/PostProcesses/ssao2PostProcessBlock.js
@@ -176971,12 +178933,12 @@ var NodeRenderGraphSSRPostProcessBlock = (() => {
       Object.defineProperty(_a, Symbol.metadata, { enumerable: true, configurable: true, writable: true, value: _metadata });
   })(), _a;
 })();
-var _Registered251 = false;
+var _Registered252 = false;
 function RegisterSsrPostProcessBlock() {
-  if (_Registered251) {
+  if (_Registered252) {
     return;
   }
-  _Registered251 = true;
+  _Registered252 = true;
   RegisterClass("BABYLON.NodeRenderGraphSSRPostProcessBlock", NodeRenderGraphSSRPostProcessBlock);
 }
 // ../../node_modules/@babylonjs/core/FrameGraph/Node/Blocks/PostProcesses/ssrPostProcessBlock.js
@@ -177610,12 +179572,12 @@ var NodeRenderGraphTAAPostProcessBlock = (() => {
       Object.defineProperty(_a, Symbol.metadata, { enumerable: true, configurable: true, writable: true, value: _metadata });
   })(), _a;
 })();
-var _Registered252 = false;
+var _Registered253 = false;
 function RegisterTaaPostProcessBlock() {
-  if (_Registered252) {
+  if (_Registered253) {
     return;
   }
-  _Registered252 = true;
+  _Registered253 = true;
   RegisterClass("BABYLON.NodeRenderGraphTAAPostProcessBlock", NodeRenderGraphTAAPostProcessBlock);
 }
 // ../../node_modules/@babylonjs/core/FrameGraph/Node/Blocks/PostProcesses/taaPostProcessBlock.js
@@ -177763,12 +179725,12 @@ var NodeRenderGraphTonemapPostProcessBlock = (() => {
       Object.defineProperty(_a, Symbol.metadata, { enumerable: true, configurable: true, writable: true, value: _metadata });
   })(), _a;
 })();
-var _Registered253 = false;
+var _Registered254 = false;
 function RegisterTonemapPostProcessBlock() {
-  if (_Registered253) {
+  if (_Registered254) {
     return;
   }
-  _Registered253 = true;
+  _Registered254 = true;
   RegisterClass("BABYLON.NodeRenderGraphTonemapPostProcessBlock", NodeRenderGraphTonemapPostProcessBlock);
 }
 // ../../node_modules/@babylonjs/core/FrameGraph/Node/Blocks/PostProcesses/tonemapPostProcessBlock.js
@@ -178147,12 +180109,12 @@ var NodeRenderGraphVolumetricLightingBlock = (() => {
       Object.defineProperty(_a, Symbol.metadata, { enumerable: true, configurable: true, writable: true, value: _metadata });
   })(), _a;
 })();
-var _Registered254 = false;
+var _Registered255 = false;
 function RegisterVolumetricLightingBlock() {
-  if (_Registered254) {
+  if (_Registered255) {
     return;
   }
-  _Registered254 = true;
+  _Registered255 = true;
   RegisterClass("BABYLON.NodeRenderGraphVolumetricLightingBlock", NodeRenderGraphVolumetricLightingBlock);
 }
 // ../../node_modules/@babylonjs/core/FrameGraph/Node/Blocks/PostProcesses/volumetricLightingBlock.js
@@ -178262,12 +180224,12 @@ var BlurPostProcess = (() => {
       Object.defineProperty(_a, Symbol.metadata, { enumerable: true, configurable: true, writable: true, value: _metadata });
   })(), _a;
 })();
-var _Registered255 = false;
+var _Registered256 = false;
 function RegisterBlurPostProcess() {
-  if (_Registered255) {
+  if (_Registered256) {
     return;
   }
-  _Registered255 = true;
+  _Registered256 = true;
   RegisterClass("BABYLON.BlurPostProcess", BlurPostProcess);
 }
 
@@ -178329,12 +180291,12 @@ class ShadowGeneratorSceneComponent {
     }
   }
 }
-var _Registered256 = false;
+var _Registered257 = false;
 function RegisterShadowGeneratorSceneComponent(shadowGeneratorClass) {
-  if (_Registered256) {
+  if (_Registered257) {
     return;
   }
-  _Registered256 = true;
+  _Registered257 = true;
   AddParser(SceneComponentConstants.NAME_SHADOWGENERATOR, (parsedData, scene) => {
     if (parsedData.shadowGenerators !== undefined && parsedData.shadowGenerators !== null) {
       for (let index = 0, cache = parsedData.shadowGenerators.length;index < cache; index++) {
@@ -178421,6 +180383,14 @@ class ShadowGenerator {
   }
   set depthScale(value) {
     this._depthScale = value;
+  }
+  _getRecordedDrawsDomain() {
+    const domain = this._recordedDrawsDomain;
+    const depthScale = this.depthScale;
+    if (domain.bias !== this.bias || domain.normalBias !== this.normalBias || domain.depthScale !== depthScale) {
+      this._recordedDrawsDomain = { bias: this.bias, normalBias: this.normalBias, depthScale };
+    }
+    return this._recordedDrawsDomain;
   }
   _validateFilter(filter) {
     return filter;
@@ -178692,6 +180662,7 @@ class ShadowGenerator {
     this._blurScale = 2;
     this._blurKernel = 1;
     this._useKernelBlur = false;
+    this._recordedDrawsDomain = { bias: NaN, normalBias: NaN, depthScale: NaN };
     this._filter = ShadowGenerator.FILTER_NONE;
     this._filteringQuality = ShadowGenerator.QUALITY_HIGH;
     this._contactHardeningLightSizeUVRatio = 0.1;
@@ -178958,6 +180929,9 @@ class ShadowGenerator {
   _bindCustomEffectForRenderSubMeshForShadowMap(subMesh, effect, mesh) {
     effect.setMatrix("viewProjection", this.getTransformMatrix());
   }
+  _runsCodeOnShadowMapRender() {
+    return this.onBeforeShadowMapRenderMeshObservable.hasObservers() || this.onBeforeShadowMapRenderObservable.hasObservers() || this.onAfterShadowMapRenderObservable.hasObservers() || this.onAfterShadowMapRenderMeshObservable.hasObservers();
+  }
   _renderSubMeshForShadowMap(subMesh, isTransparent = false) {
     const renderingMesh = subMesh.getRenderingMesh();
     const effectiveMesh = subMesh.getEffectiveMesh();
@@ -178981,14 +180955,34 @@ class ShadowGenerator {
       return;
     }
     const hardwareInstancedRendering = engine.getCaps().instancedArrays && (batch.visibleInstances[subMesh._id] !== null && batch.visibleInstances[subMesh._id] !== undefined || renderingMesh.hasThinInstances);
-    if (this.customAllowRendering && !this.customAllowRendering(subMesh)) {
-      return;
+    if (this.customAllowRendering) {
+      const allowRendering = this.customAllowRendering(subMesh);
+      engine._recordedDrawReferencesEpoch++;
+      if (!allowRendering) {
+        return;
+      }
+    }
+    const domainState = (this.forceBackFacesOnly ? 1 : 0) + (this.useOpacityTextureForTransparentShadow ? 2 : 0);
+    const replayable = engine._recordsDraws && effectiveMesh === renderingMesh && !material.shadowDepthWrapper && (!hardwareInstancedRendering || renderingMesh.hasThinInstances && !batch.visibleInstances[subMesh._id]) && renderingMesh._canRecordThinInstances() && !renderingMesh.skeleton && !renderingMesh.morphTargetManager && !renderingMesh.bakedVertexAnimationManager && !renderingMesh._hasDrawObservers() && !(isTransparent && this.enableSoftTransparentShadow) && !this.onBeforeShadowMapRenderMeshObservable.hasObservers() && !this.onBeforeShadowMapRenderObservable.hasObservers() && !this.onAfterShadowMapRenderObservable.hasObservers() && !this.onAfterShadowMapRenderMeshObservable.hasObservers();
+    if (replayable) {
+      const recorded = subMesh._getDrawWrapper();
+      if (recorded && batch.renderSelf[subMesh._id] && renderingMesh._isRecordedDrawUnchanged(recorded, subMesh, material, effectiveMesh, false, this._getRecordedDrawsDomain(), domainState) && engine._replayRecordedDraw(recorded)) {
+        effectiveMesh._uniformBuffer._markBufferUsed();
+        subMesh._renderId = scene.getRenderId();
+        return;
+      }
+    }
+    if (renderingMesh._hasDrawObservers() || this._runsCodeOnShadowMapRender()) {
+      engine._recordedDrawReferencesEpoch++;
     }
     if (this.isReady(subMesh, hardwareInstancedRendering, isTransparent)) {
       subMesh._renderId = scene.getRenderId();
       const shadowDepthWrapper = material.shadowDepthWrapper;
       const drawWrapper = shadowDepthWrapper?.getEffect(subMesh, this, engine.currentRenderPassId) ?? subMesh._getDrawWrapper();
       const effect = DrawWrapper.GetEffect(drawWrapper);
+      if (replayable) {
+        engine._keepInheritedState(drawWrapper);
+      }
       engine.enableEffect(drawWrapper);
       if (!hardwareInstancedRendering) {
         renderingMesh._bind(subMesh, effect, material.fillMode);
@@ -179058,6 +181052,9 @@ class ShadowGenerator {
       }
       this.onAfterShadowMapRenderObservable.notifyObservers(effect);
       this.onAfterShadowMapRenderMeshObservable.notifyObservers(renderingMesh);
+      if (replayable && batch.renderSelf[subMesh._id]) {
+        renderingMesh._keepRecordedDraw(drawWrapper, subMesh, material, effectiveMesh, false, this._getRecordedDrawsDomain(), domainState);
+      }
     } else {
       if (this._shadowMap) {
         this._shadowMap.resetRefreshCounter();
@@ -179959,12 +181956,12 @@ class DepthRendererSceneComponent {
     }
   }
 }
-var _Registered257 = false;
+var _Registered258 = false;
 function RegisterDepthRendererSceneComponent(depthRendererClass) {
-  if (_Registered257) {
+  if (_Registered258) {
     return;
   }
-  _Registered257 = true;
+  _Registered258 = true;
   Scene.prototype.enableDepthRenderer = function(camera, storeNonLinearDepth = false, force32bitsFloat = false, samplingMode = 3, storeCameraSpaceZ = false, existingRenderTargetTexture) {
     camera = camera || this.activeCamera;
     if (!camera) {
@@ -181273,8 +183270,7 @@ class CascadedShadowGenerator extends ShadowGenerator {
         this._cascadesUbos = this._cascadesUbos || new Map;
         this._updateCascadesUbo();
       }
-      const cascades = this._cascadesBuffers;
-      const cascadesUbo = (scene.floatingOriginMode ? this._getCascadesBufferForEye(cascades, scene.floatingOriginOffset) : cascades.buffers[0]).ubo;
+      const cascadesUbo = this._getReceiversUniformBuffer();
       cascadesUbo.bindToEffect(effect, "cascades" + lightIndex);
       cascadesUbo.bindUniformBuffer();
     } else {
@@ -181303,6 +183299,14 @@ class CascadedShadowGenerator extends ShadowGenerator {
       light._uniformBuffer.updateFloat4("shadowsInfo", this.getDarkness(), width, 1 / width, this.frustumEdgeFalloff, lightIndex);
     }
     light._uniformBuffer.updateFloat2("depthValues", this.getLight().getDepthMinZ(camera), this.getLight().getDepthMinZ(camera) + this.getLight().getDepthMaxZ(camera), lightIndex);
+  }
+  _getReceiversUniformBuffer() {
+    const cascades = this._cascadesBuffers;
+    if (!cascades) {
+      return null;
+    }
+    const scene = this._scene;
+    return (scene.floatingOriginMode ? this._getCascadesBufferForEye(cascades, scene.floatingOriginOffset) : cascades.buffers[0]).ubo;
   }
   _computePCSSCorrections() {
     for (let cascadeIndex = 0;cascadeIndex < this._numCascades; ++cascadeIndex) {
@@ -181512,12 +183516,12 @@ CascadedShadowGenerator.MAX_CASCADES_COUNT = 4;
 CascadedShadowGenerator._SceneComponentInitialization = (_) => {
   throw _WarnImport("ShadowGeneratorSceneComponent");
 };
-var _Registered258 = false;
+var _Registered259 = false;
 function RegisterCascadedShadowGenerator() {
-  if (_Registered258) {
+  if (_Registered259) {
     return;
   }
-  _Registered258 = true;
+  _Registered259 = true;
   ShadowGenerator._CascadedShadowGeneratorParser = (parsedShadowGenerator, scene) => CascadedShadowGenerator.Parse(parsedShadowGenerator, scene);
 }
 
@@ -182179,12 +184183,12 @@ var NodeRenderGraphCascadedShadowGeneratorBlock = (() => {
       Object.defineProperty(_a, Symbol.metadata, { enumerable: true, configurable: true, writable: true, value: _metadata });
   })(), _a;
 })();
-var _Registered259 = false;
+var _Registered260 = false;
 function RegisterCsmShadowGeneratorBlock() {
-  if (_Registered259) {
+  if (_Registered260) {
     return;
   }
-  _Registered259 = true;
+  _Registered260 = true;
   RegisterClass("BABYLON.NodeRenderGraphCascadedShadowGeneratorBlock", NodeRenderGraphCascadedShadowGeneratorBlock);
 }
 // ../../node_modules/@babylonjs/core/FrameGraph/Node/Blocks/Rendering/csmShadowGeneratorBlock.js
@@ -183140,12 +185144,12 @@ var NodeRenderGraphGeometryRendererBlock = (() => {
       Object.defineProperty(_a, Symbol.metadata, { enumerable: true, configurable: true, writable: true, value: _metadata });
   })(), _a;
 })();
-var _Registered260 = false;
+var _Registered261 = false;
 function RegisterGeometryRendererBlock() {
-  if (_Registered260) {
+  if (_Registered261) {
     return;
   }
-  _Registered260 = true;
+  _Registered261 = true;
   RegisterClass("BABYLON.NodeRenderGraphGeometryRendererBlock", NodeRenderGraphGeometryRendererBlock);
 }
 // ../../node_modules/@babylonjs/core/FrameGraph/Node/Blocks/Rendering/geometryRendererBlock.js
@@ -183347,6 +185351,7 @@ var PBRBRDFConfiguration = (() => {
       this._conductorSpecularModel = (__runInitializers(this, _dielectricSpecularModel_extraInitializers), _a.DEFAULT_CONDUCTOR_SPECULAR_MODEL);
       _PBRBRDFConfiguration_conductorSpecularModel_accessor_storage.set(this, __runInitializers(this, _conductorSpecularModel_initializers, _a.DEFAULT_CONDUCTOR_SPECULAR_MODEL));
       this._internalMarkAllSubMeshesAsMiscDirty = __runInitializers(this, _conductorSpecularModel_extraInitializers);
+      this._bindsMaterialValuesOnly = true;
       this._internalMarkAllSubMeshesAsMiscDirty = material._dirtyCallbacks[16];
       this._enable(true);
     }
@@ -183571,6 +185576,7 @@ var PBRClearCoatConfiguration = (() => {
       this._tintTexture = (__runInitializers(this, _tintThickness_extraInitializers), null);
       _PBRClearCoatConfiguration_tintTexture_accessor_storage.set(this, __runInitializers(this, _tintTexture_initializers, null));
       this._internalMarkAllSubMeshesAsTexturesDirty = __runInitializers(this, _tintTexture_extraInitializers);
+      this._bindsMaterialValuesOnly = true;
       this._internalMarkAllSubMeshesAsTexturesDirty = material._dirtyCallbacks[1];
     }
     isReadyForSubMesh(defines, scene, engine) {
@@ -183945,6 +185951,7 @@ var PBRIridescenceConfiguration = (() => {
       this._thicknessTexture = (__runInitializers(this, _texture_extraInitializers), null);
       _PBRIridescenceConfiguration_thicknessTexture_accessor_storage.set(this, __runInitializers(this, _thicknessTexture_initializers, null));
       this._internalMarkAllSubMeshesAsTexturesDirty = __runInitializers(this, _thicknessTexture_extraInitializers);
+      this._bindsMaterialValuesOnly = true;
       this._internalMarkAllSubMeshesAsTexturesDirty = material._dirtyCallbacks[1];
     }
     isReadyForSubMesh(defines, scene) {
@@ -184190,6 +186197,7 @@ var PBRAnisotropicConfiguration = (() => {
       this._legacy = (__runInitializers(this, _texture_extraInitializers), false);
       _PBRAnisotropicConfiguration_legacy_accessor_storage.set(this, __runInitializers(this, _legacy_initializers, false));
       this._internalMarkAllSubMeshesAsTexturesDirty = __runInitializers(this, _legacy_extraInitializers);
+      this._bindsMaterialValuesOnly = true;
       this._internalMarkAllSubMeshesAsTexturesDirty = material._dirtyCallbacks[1];
       this._internalMarkAllSubMeshesAsMiscDirty = material._dirtyCallbacks[16];
     }
@@ -184450,6 +186458,7 @@ var PBRSheenConfiguration = (() => {
       this._albedoScaling = (__runInitializers(this, _textureRoughness_extraInitializers), false);
       _PBRSheenConfiguration_albedoScaling_accessor_storage.set(this, __runInitializers(this, _albedoScaling_initializers, false));
       this._internalMarkAllSubMeshesAsTexturesDirty = __runInitializers(this, _albedoScaling_extraInitializers);
+      this._bindsMaterialValuesOnly = true;
       this._internalMarkAllSubMeshesAsTexturesDirty = material._dirtyCallbacks[1];
     }
     isReadyForSubMesh(defines, scene) {
@@ -185468,7 +187477,6 @@ var PBRSubSurfaceConfiguration = (() => {
 init_clipPlaneMaterialHelper();
 init_materialHelper_functions();
 init_devTools();
-var onCreatedEffectParameters2 = { effect: null, subMesh: null };
 
 class PBRMaterialDefinesBase extends PrepassDefinesMixin(UVDefinesMixin(MaterialDefines)) {
 }
@@ -185492,6 +187500,8 @@ class PBRMaterialDefines extends ImageProcessingDefinesMixin(PBRMaterialDefinesB
     this.AMBIENT = false;
     this.AMBIENTDIRECTUV = 0;
     this.AMBIENTINGRAYSCALE = false;
+    this.BENTNORMAL = false;
+    this.BENTNORMALDIRECTUV = 0;
     this.OPACITY = false;
     this.VERTEXALPHA = false;
     this.OPACITYDIRECTUV = 0;
@@ -185679,6 +187689,7 @@ var PBRBaseMaterial = (() => {
       this._baseWeightTexture = null;
       this._baseDiffuseRoughnessTexture = null;
       this._ambientTexture = null;
+      this._bentNormalTexture = null;
       this._ambientTextureStrength = 1;
       this._ambientTextureImpactOnAnalyticalLights = _a.DEFAULT_AO_ON_ANALYTICAL_LIGHTS;
       this._opacityTexture = null;
@@ -185809,6 +187820,13 @@ var PBRBaseMaterial = (() => {
     getAlphaTestTexture() {
       return this._albedoTexture;
     }
+    _isEffectivelyUnlit(mesh) {
+      return this._unlit || (this.pointsCloud || this.wireframe) && !mesh.isVerticesDataPresent(VertexBuffer.NormalKind);
+    }
+    _isBentNormalTextureEnabled(mesh) {
+      const scene = this.getScene();
+      return !!(this._bentNormalTexture && !this._isEffectivelyUnlit(mesh) && scene.texturesEnabled && MaterialFlags.BentNormalTextureEnabled && MaterialFlags.ReflectionTextureEnabled && this._getReflectionTexture() && scene.getEngine().getCaps().standardDerivatives && (this._ambientTexture && MaterialFlags.AmbientTextureEnabled || this._metallicTexture && this._useAmbientOcclusionFromMetallicTextureRed && MaterialFlags.SpecularTextureEnabled));
+    }
     isReadyForSubMesh(mesh, subMesh, useInstances) {
       if (!this._uniformBufferLayoutBuilt) {
         this.buildUniformLayout();
@@ -185824,6 +187842,10 @@ var PBRBaseMaterial = (() => {
         subMesh.materialDefines = new PBRMaterialDefines(this._eventInfo.defineNames);
       }
       const defines = subMesh.materialDefines;
+      if (this._bentNormalTexture && defines.UNLIT !== this._isEffectivelyUnlit(mesh)) {
+        defines.markAsTexturesDirty();
+        defines.markAsMiscDirty();
+      }
       if (this._isReadyForSubMesh(subMesh)) {
         return true;
       }
@@ -185853,6 +187875,9 @@ var PBRBaseMaterial = (() => {
             if (!this._ambientTexture.isReadyOrNotBlocking()) {
               return false;
             }
+          }
+          if (this._bentNormalTexture && this._isBentNormalTextureEnabled(mesh) && !this._bentNormalTexture.isReadyOrNotBlocking()) {
+            return false;
           }
           if (this._opacityTexture && MaterialFlags.OpacityTextureEnabled) {
             if (!this._opacityTexture.isReadyOrNotBlocking()) {
@@ -185953,11 +187978,7 @@ var PBRBaseMaterial = (() => {
       const effect = this._prepareEffect(mesh, subMesh.getRenderingMesh(), defines, this.onCompiled, this.onError, useInstances, null);
       let forceWasNotReadyPreviously = false;
       if (effect) {
-        if (this._onEffectCreatedObservable) {
-          onCreatedEffectParameters2.effect = effect;
-          onCreatedEffectParameters2.subMesh = subMesh;
-          this._onEffectCreatedObservable.notifyObservers(onCreatedEffectParameters2);
-        }
+        this._notifyEffectCreated(effect, subMesh);
         if (this.allowShaderHotSwapping && previousEffect && !effect.isReady()) {
           defines.markAsUnprocessed();
           forceWasNotReadyPreviously = this.isFrozen;
@@ -186100,6 +188121,7 @@ var PBRBaseMaterial = (() => {
         "vBaseWeightInfos",
         "vBaseDiffuseRoughnessInfos",
         "vAmbientInfos",
+        "vBentNormalInfos",
         "vOpacityInfos",
         "vEmissiveInfos",
         "vReflectivityInfos",
@@ -186113,6 +188135,7 @@ var PBRBaseMaterial = (() => {
         "baseWeightMatrix",
         "baseDiffuseRoughnessMatrix",
         "ambientMatrix",
+        "bentNormalMatrix",
         "opacityMatrix",
         "emissiveMatrix",
         "reflectivityMatrix",
@@ -186138,6 +188161,7 @@ var PBRBaseMaterial = (() => {
         "baseDiffuseRoughnessSampler",
         "reflectivitySampler",
         "ambientSampler",
+        "bentNormalSampler",
         "emissiveSampler",
         "bumpSampler",
         "lightmapSampler",
@@ -186237,11 +188261,14 @@ var PBRBaseMaterial = (() => {
         for (let i = 1;i <= 6; ++i) {
           defines["MAINUV" + i] = false;
         }
+        defines.BENTNORMAL = false;
+        defines.BENTNORMALDIRECTUV = 0;
         if (scene.texturesEnabled) {
           defines.ALBEDODIRECTUV = 0;
           defines.BASE_WEIGHTDIRECTUV = 0;
           defines.BASE_DIFFUSE_ROUGHNESSDIRECTUV = 0;
           defines.AMBIENTDIRECTUV = 0;
+          defines.BENTNORMALDIRECTUV = 0;
           defines.OPACITYDIRECTUV = 0;
           defines.EMISSIVEDIRECTUV = 0;
           defines.REFLECTIVITYDIRECTUV = 0;
@@ -186284,6 +188311,9 @@ var PBRBaseMaterial = (() => {
           const reflectionTexture = this._getReflectionTexture();
           const useSHInFragment = this._forceIrradianceInFragment || this.realTimeFiltering || this._twoSidedLighting || engine.getCaps().maxVaryingVectors <= 8 || this._baseDiffuseRoughnessTexture != null;
           PrepareDefinesForIBL(scene, reflectionTexture, defines, this.realTimeFiltering, this.realTimeFilteringQuality, !useSHInFragment);
+          if (this._bentNormalTexture && this._isBentNormalTextureEnabled(mesh) && defines.REFLECTION) {
+            PrepareDefinesForMergedUV(this._bentNormalTexture, defines, "BENTNORMAL");
+          }
           if (this._lightmapTexture && MaterialFlags.LightmapTextureEnabled) {
             PrepareDefinesForMergedUV(this._lightmapTexture, defines, "LIGHTMAP");
             defines.USELIGHTMAPASSHADOWMAP = this._useLightmapAsShadowmap;
@@ -186409,7 +188439,7 @@ var PBRBaseMaterial = (() => {
       defines.HORIZONOCCLUSION = this._useHorizonOcclusion;
       if (defines._areMiscDirty) {
         PrepareDefinesForMisc(mesh, scene, this._useLogarithmicDepth, this.pointsCloud, this.fogEnabled, this.needAlphaTestingForMesh(mesh), defines, this._applyDecalMapAfterDetailMap, this._useVertexPulling, renderingMesh, this._isVertexOutputInvariant);
-        defines.UNLIT = this._unlit || (this.pointsCloud || this.wireframe) && !mesh.isVerticesDataPresent(VertexBuffer.NormalKind);
+        defines.UNLIT = this._isEffectivelyUnlit(mesh);
         defines.DEBUGMODE = this._debugMode;
       }
       PrepareDefinesForFrameBoundValues(scene, engine, this, defines, useInstances ? true : false, useClipPlane, useThinInstances);
@@ -186435,11 +188465,7 @@ var PBRBaseMaterial = (() => {
         }
         const defines = new PBRMaterialDefines(this._eventInfo.defineNames);
         const effect = this._prepareEffect(mesh, mesh, defines, undefined, undefined, localOptions.useInstances, localOptions.clipPlane);
-        if (this._onEffectCreatedObservable) {
-          onCreatedEffectParameters2.effect = effect;
-          onCreatedEffectParameters2.subMesh = null;
-          this._onEffectCreatedObservable.notifyObservers(onCreatedEffectParameters2);
-        }
+        this._notifyEffectCreated(effect, null);
         if (effect.isReady()) {
           if (onCompiled) {
             onCompiled(this);
@@ -186460,6 +188486,7 @@ var PBRBaseMaterial = (() => {
       ubo.addUniform("vBaseWeightInfos", 2);
       ubo.addUniform("vBaseDiffuseRoughnessInfos", 2);
       ubo.addUniform("vAmbientInfos", 4);
+      ubo.addUniform("vBentNormalInfos", 2);
       ubo.addUniform("vOpacityInfos", 2);
       ubo.addUniform("vEmissiveInfos", 2);
       ubo.addUniform("vLightmapInfos", 2);
@@ -186470,6 +188497,7 @@ var PBRBaseMaterial = (() => {
       ubo.addUniform("baseWeightMatrix", 16);
       ubo.addUniform("baseDiffuseRoughnessMatrix", 16);
       ubo.addUniform("ambientMatrix", 16);
+      ubo.addUniform("bentNormalMatrix", 16);
       ubo.addUniform("opacityMatrix", 16);
       ubo.addUniform("emissiveMatrix", 16);
       ubo.addUniform("lightmapMatrix", 16);
@@ -186556,6 +188584,10 @@ var PBRBaseMaterial = (() => {
               ubo.updateFloat4("vAmbientInfos", this._ambientTexture.coordinatesIndex, this._ambientTexture.level, this._ambientTextureStrength, this._ambientTextureImpactOnAnalyticalLights);
               BindTextureMatrix(this._ambientTexture, ubo, "ambient");
             }
+            if (defines.BENTNORMAL && this._bentNormalTexture) {
+              ubo.updateFloat2("vBentNormalInfos", this._bentNormalTexture.coordinatesIndex, this._bentNormalTexture.level);
+              BindTextureMatrix(this._bentNormalTexture, ubo, "bentNormal");
+            }
             if (this._opacityTexture && MaterialFlags.OpacityTextureEnabled) {
               ubo.updateFloat2("vOpacityInfos", this._opacityTexture.coordinatesIndex, this._opacityTexture.level);
               BindTextureMatrix(this._opacityTexture, ubo, "opacity");
@@ -186592,6 +188624,8 @@ var PBRBaseMaterial = (() => {
             if (this._bumpTexture && engine.getCaps().standardDerivatives && MaterialFlags.BumpTextureEnabled && !this._disableBumpMap) {
               ubo.updateFloat3("vBumpInfos", this._bumpTexture.coordinatesIndex, this._bumpTexture.level, this._parallaxScaleBias);
               BindTextureMatrix(this._bumpTexture, ubo, "bump");
+            }
+            if (defines.BUMP || defines.BENTNORMAL) {
               if (scene._mirroredCameraPosition) {
                 ubo.updateFloat2("vTangentSpaceParams", this._invertNormalMapX ? 1 : -1, this._invertNormalMapY ? 1 : -1);
               } else {
@@ -186645,6 +188679,9 @@ var PBRBaseMaterial = (() => {
           }
           if (this._ambientTexture && MaterialFlags.AmbientTextureEnabled) {
             ubo.setTexture("ambientSampler", this._ambientTexture);
+          }
+          if (defines.BENTNORMAL && this._bentNormalTexture) {
+            ubo.setTexture("bentNormalSampler", this._bentNormalTexture);
           }
           if (this._opacityTexture && MaterialFlags.OpacityTextureEnabled) {
             ubo.setTexture("opacitySampler", this._opacityTexture);
@@ -186723,6 +188760,9 @@ var PBRBaseMaterial = (() => {
       if (this._ambientTexture && this._ambientTexture.animations && this._ambientTexture.animations.length > 0) {
         results.push(this._ambientTexture);
       }
+      if (this._bentNormalTexture && this._bentNormalTexture.animations && this._bentNormalTexture.animations.length > 0) {
+        results.push(this._bentNormalTexture);
+      }
       if (this._opacityTexture && this._opacityTexture.animations && this._opacityTexture.animations.length > 0) {
         results.push(this._opacityTexture);
       }
@@ -186774,6 +188814,9 @@ var PBRBaseMaterial = (() => {
       if (this._ambientTexture) {
         activeTextures.push(this._ambientTexture);
       }
+      if (this._bentNormalTexture) {
+        activeTextures.push(this._bentNormalTexture);
+      }
       if (this._opacityTexture) {
         activeTextures.push(this._opacityTexture);
       }
@@ -186820,6 +188863,9 @@ var PBRBaseMaterial = (() => {
         return true;
       }
       if (this._ambientTexture === texture) {
+        return true;
+      }
+      if (this._bentNormalTexture === texture) {
         return true;
       }
       if (this._opacityTexture === texture) {
@@ -186874,6 +188920,7 @@ var PBRBaseMaterial = (() => {
         this._baseWeightTexture?.dispose();
         this._baseDiffuseRoughnessTexture?.dispose();
         this._ambientTexture?.dispose();
+        this._bentNormalTexture?.dispose();
         this._opacityTexture?.dispose();
         this._reflectionTexture?.dispose();
         this._emissiveTexture?.dispose();
@@ -187289,12 +189336,12 @@ class GeometryBufferRendererSceneComponent {
     }
   }
 }
-var _Registered261 = false;
+var _Registered262 = false;
 function RegisterGeometryBufferRendererSceneComponent(geometryBufferRendererClass) {
-  if (_Registered261) {
+  if (_Registered262) {
     return;
   }
-  _Registered261 = true;
+  _Registered262 = true;
   Object.defineProperty(Scene.prototype, "geometryBufferRenderer", {
     get: function() {
       return this._geometryBufferRenderer;
@@ -188578,19 +190625,18 @@ GeometryBufferRenderer.MESH_BLEND_TAG_TEXTURE_TYPE = 9;
 GeometryBufferRenderer._SceneComponentInitialization = (_) => {
   throw _WarnImport("GeometryBufferRendererSceneComponent");
 };
-var _Registered262 = false;
+var _Registered263 = false;
 function RegisterGeometryBufferRenderer() {
-  if (_Registered262) {
+  if (_Registered263) {
     return;
   }
-  _Registered262 = true;
+  _Registered263 = true;
   PrepareUniformsAndSamplersForIBL(Uniforms, Samplers, true);
   AddClipPlaneUniforms(Uniforms);
 }
 
 // ../../node_modules/@babylonjs/core/Materials/PBR/openpbrMaterial.pure.js
 init_typeStore();
-var onCreatedEffectParameters3 = { effect: null, subMesh: null };
 function _GetComponentCount(value) {
   if (typeof value === "number") {
     return 1;
@@ -190320,11 +192366,7 @@ var OpenPBRMaterial = (() => {
           ...this._samplerDefines || {}
         });
         const effect = this._prepareEffect(mesh, mesh, defines, undefined, undefined, localOptions.useInstances, localOptions.clipPlane);
-        if (this._onEffectCreatedObservable) {
-          onCreatedEffectParameters3.effect = effect;
-          onCreatedEffectParameters3.subMesh = null;
-          this._onEffectCreatedObservable.notifyObservers(onCreatedEffectParameters3);
-        }
+        this._notifyEffectCreated(effect, null);
         if (effect.isReady()) {
           if (onCompiled) {
             onCompiled(this);
@@ -190451,11 +192493,7 @@ var OpenPBRMaterial = (() => {
       const effect = this._prepareEffect(mesh, subMesh.getRenderingMesh(), defines, this.onCompiled, this.onError, useInstances, null);
       let forceWasNotReadyPreviously = false;
       if (effect) {
-        if (this._onEffectCreatedObservable) {
-          onCreatedEffectParameters3.effect = effect;
-          onCreatedEffectParameters3.subMesh = subMesh;
-          this._onEffectCreatedObservable.notifyObservers(onCreatedEffectParameters3);
-        }
+        this._notifyEffectCreated(effect, subMesh);
         if (this.allowShaderHotSwapping && previousEffect && !effect.isReady()) {
           defines.markAsUnprocessed();
           forceWasNotReadyPreviously = this.isFrozen;
@@ -191544,12 +193582,12 @@ var OpenPBRMaterial = (() => {
       Object.defineProperty(_a, Symbol.metadata, { enumerable: true, configurable: true, writable: true, value: _metadata });
   })(), _a.SSS_QUALITY_LOW = 0, _a.SSS_QUALITY_MEDIUM = 1, _a.SSS_QUALITY_HIGH = 2, _a._noiseTextures = {}, _a.ForceGLSL = false, _a._ShaderLoader = new _ShaderImportLoader(() => [Promise.resolve().then(() => (init_openpbr_vertex(), exports_openpbr_vertex)), Promise.resolve().then(() => (init_openpbr_fragment(), exports_openpbr_fragment))], () => [Promise.resolve().then(() => (init_openpbr_vertex2(), exports_openpbr_vertex2)), Promise.resolve().then(() => (init_openpbr_fragment2(), exports_openpbr_fragment2))]), _a;
 })();
-var _Registered263 = false;
+var _Registered264 = false;
 function RegisterOpenpbrMaterial() {
-  if (_Registered263) {
+  if (_Registered264) {
     return;
   }
-  _Registered263 = true;
+  _Registered264 = true;
   RegisterImageProcessingConfiguration();
   RegisterClass("BABYLON.OpenPBRMaterial", OpenPBRMaterial);
 }
@@ -192506,6 +194544,14 @@ var ProceduralTexture = (() => {
       }
       this.onGeneratedObservable.clear();
       this.onBeforeGenerationObservable.clear();
+      if (this._rtWrapper) {
+        if (this._texture !== this._rtWrapper.texture) {
+          this._rtWrapper.setTextures(null);
+        }
+        this._rtWrapper.dispose();
+        this._rtWrapper = null;
+        this._texture = null;
+      }
       super.dispose();
     }
   }, (() => {
@@ -192532,12 +194578,12 @@ var ProceduralTexture = (() => {
       Object.defineProperty(_a, Symbol.metadata, { enumerable: true, configurable: true, writable: true, value: _metadata });
   })(), _a;
 })();
-var _Registered264 = false;
+var _Registered265 = false;
 function RegisterProceduralTexture() {
-  if (_Registered264) {
+  if (_Registered265) {
     return;
   }
-  _Registered264 = true;
+  _Registered265 = true;
   RegisterClass("BABYLON.ProceduralTexture", ProceduralTexture);
 }
 
@@ -193740,7 +195786,7 @@ var CubeTexture = (() => {
       Object.defineProperty(_a, Symbol.metadata, { enumerable: true, configurable: true, writable: true, value: _metadata });
   })(), _a;
 })();
-var _Registered265 = false;
+var _Registered266 = false;
 function CubeTextureCreateFromImages(files, scene, noMipmap) {
   let rootUrlKey = "";
   for (const url of files) {
@@ -193781,10 +195827,10 @@ function CubeTextureParse(parsedTexture, scene, rootUrl) {
   return texture;
 }
 function RegisterCubeTexture() {
-  if (_Registered265) {
+  if (_Registered266) {
     return;
   }
-  _Registered265 = true;
+  _Registered266 = true;
   CubeTexture.CreateFromImages = CubeTextureCreateFromImages;
   CubeTexture.CreateFromPrefilteredData = CubeTextureCreateFromPrefilteredData;
   CubeTexture.Parse = CubeTextureParse;
@@ -193839,12 +195885,12 @@ class IblCdfGeneratorSceneComponent {
     }
   }
 }
-var _Registered266 = false;
+var _Registered267 = false;
 function RegisterIblCdfGeneratorSceneComponent(iblCdfGeneratorClass) {
-  if (_Registered266) {
+  if (_Registered267) {
     return;
   }
-  _Registered266 = true;
+  _Registered267 = true;
   Object.defineProperty(Scene.prototype, "iblCdfGenerator", {
     get: function() {
       return this._iblCdfGenerator;
@@ -193904,10 +195950,19 @@ class IblCdfGenerator {
       return;
     }
     this._clearIblSourceReadinessObservers();
+    this._clearIblSourceImageObserver();
     this._disposeTextures();
     this._iblSource = source;
     if (!source) {
       return;
+    }
+    if (source instanceof Texture) {
+      const observer = source._onImageReplaced.add(() => {
+        this._cachedDominantDirection = null;
+        this._disposeTextures();
+        this._recreateAssetsFromNewIbl();
+      });
+      this._iblSourceImageUnsubscribe = () => source._onImageReplaced.remove(observer);
     }
     const recreateFromObservedSourceIfReady = () => {
       if (this._iblSource !== source || !this._isIblSourceReady(source)) {
@@ -193943,6 +195998,10 @@ class IblCdfGenerator {
     const internalTexture = source.getInternalTexture();
     return !!internalTexture && internalTexture.isReady;
   }
+  _clearIblSourceImageObserver() {
+    this._iblSourceImageUnsubscribe?.();
+    this._iblSourceImageUnsubscribe = null;
+  }
   _clearIblSourceReadinessObservers() {
     this._iblSourceReadyRetryObserver?.();
     this._iblSourceReadyRetryObserver = null;
@@ -193976,6 +196035,7 @@ class IblCdfGenerator {
   constructor(sceneOrEngine) {
     this._iblSourceLoadUnsubscribe = null;
     this._iblSourceReadyRetryObserver = null;
+    this._iblSourceImageUnsubscribe = null;
     this._cachedDominantDirection = null;
     this.debugEnabled = false;
     this._debugSizeParams = new Vector4(0, 0, 1, 1);
@@ -194217,6 +196277,7 @@ class IblCdfGenerator {
   }
   dispose() {
     this._clearIblSourceReadinessObservers();
+    this._clearIblSourceImageObserver();
     this._disposeTextures();
     this._dummyTexture.dispose();
     if (this._debugPass) {
@@ -195020,12 +197081,12 @@ var NodeRenderGraphIblShadowsRendererBlock = (() => {
       Object.defineProperty(_a, Symbol.metadata, { enumerable: true, configurable: true, writable: true, value: _metadata });
   })(), _a;
 })();
-var _Registered267 = false;
+var _Registered268 = false;
 function RegisterIblShadowsRendererBlock() {
-  if (_Registered267) {
+  if (_Registered268) {
     return;
   }
-  _Registered267 = true;
+  _Registered268 = true;
   RegisterClass("BABYLON.NodeRenderGraphIblShadowsRendererBlock", NodeRenderGraphIblShadowsRendererBlock);
 }
 // ../../node_modules/@babylonjs/core/FrameGraph/Node/Blocks/Rendering/iblShadowsRendererBlock.js
@@ -195045,12 +197106,12 @@ class NodeRenderGraphShadowGeneratorBlock extends NodeRenderGraphBaseShadowGener
     return "NodeRenderGraphShadowGeneratorBlock";
   }
 }
-var _Registered268 = false;
+var _Registered269 = false;
 function RegisterShadowGeneratorBlock() {
-  if (_Registered268) {
+  if (_Registered269) {
     return;
   }
-  _Registered268 = true;
+  _Registered269 = true;
   RegisterClass("BABYLON.NodeRenderGraphShadowGeneratorBlock", NodeRenderGraphShadowGeneratorBlock);
 }
 // ../../node_modules/@babylonjs/core/FrameGraph/Node/Blocks/Rendering/shadowGeneratorBlock.js
@@ -195159,12 +197220,12 @@ var NodeRenderGraphUtilityLayerRendererBlock = (() => {
       Object.defineProperty(_a, Symbol.metadata, { enumerable: true, configurable: true, writable: true, value: _metadata });
   })(), _a;
 })();
-var _Registered269 = false;
+var _Registered270 = false;
 function RegisterUtilityLayerRendererBlock() {
-  if (_Registered269) {
+  if (_Registered270) {
     return;
   }
-  _Registered269 = true;
+  _Registered270 = true;
   RegisterClass("BABYLON.NodeRenderGraphUtilityLayerRendererBlock", NodeRenderGraphUtilityLayerRendererBlock);
 }
 // ../../node_modules/@babylonjs/core/FrameGraph/Node/Blocks/Rendering/utilityLayerRendererBlock.js
@@ -195255,12 +197316,12 @@ class NodeRenderGraphTeleportInBlock extends NodeRenderGraphBlock {
     this._endpoints = [];
   }
 }
-var _Registered270 = false;
+var _Registered271 = false;
 function RegisterFrameGraphNodeBlocksTeleportTeleportInBlock() {
-  if (_Registered270) {
+  if (_Registered271) {
     return;
   }
-  _Registered270 = true;
+  _Registered271 = true;
   RegisterClass("BABYLON.NodeRenderGraphTeleportInBlock", NodeRenderGraphTeleportInBlock);
 }
 // ../../node_modules/@babylonjs/core/FrameGraph/Node/Blocks/Teleport/teleportInBlock.js
@@ -195338,12 +197399,12 @@ class NodeRenderGraphTeleportOutBlock extends NodeRenderGraphBlock {
     this._tempEntryPointUniqueId = serializationObject.entryPoint;
   }
 }
-var _Registered271 = false;
+var _Registered272 = false;
 function RegisterFrameGraphNodeBlocksTeleportTeleportOutBlock() {
-  if (_Registered271) {
+  if (_Registered272) {
     return;
   }
-  _Registered271 = true;
+  _Registered272 = true;
   RegisterClass("BABYLON.NodeRenderGraphTeleportOutBlock", NodeRenderGraphTeleportOutBlock);
 }
 // ../../node_modules/@babylonjs/core/FrameGraph/Node/Blocks/Teleport/teleportOutBlock.js
@@ -195514,12 +197575,12 @@ var NodeRenderGraphCopyTextureBlock = (() => {
       Object.defineProperty(_a, Symbol.metadata, { enumerable: true, configurable: true, writable: true, value: _metadata });
   })(), _a;
 })();
-var _Registered272 = false;
+var _Registered273 = false;
 function RegisterCopyTextureBlock() {
-  if (_Registered272) {
+  if (_Registered273) {
     return;
   }
-  _Registered272 = true;
+  _Registered273 = true;
   RegisterClass("BABYLON.NodeRenderGraphCopyTextureBlock", NodeRenderGraphCopyTextureBlock);
 }
 // ../../node_modules/@babylonjs/core/FrameGraph/Node/Blocks/Textures/copyTextureBlock.js
@@ -195584,12 +197645,12 @@ class NodeRenderGraphGenerateMipmapsBlock extends NodeRenderGraphBlock {
     this._frameGraphTask.targetTexture = this.target.connectedPoint?.value;
   }
 }
-var _Registered273 = false;
+var _Registered274 = false;
 function RegisterGenerateMipmapsBlock() {
-  if (_Registered273) {
+  if (_Registered274) {
     return;
   }
-  _Registered273 = true;
+  _Registered274 = true;
   RegisterClass("BABYLON.NodeRenderGraphGenerateMipmapsBlock", NodeRenderGraphGenerateMipmapsBlock);
 }
 // ../../node_modules/@babylonjs/core/FrameGraph/Node/Blocks/Textures/generateMipmapsBlock.js
@@ -195824,12 +197885,12 @@ var NodeRenderGraphMinMaxReducerBlock = (() => {
       Object.defineProperty(_a, Symbol.metadata, { enumerable: true, configurable: true, writable: true, value: _metadata });
   })(), _a;
 })();
-var _Registered274 = false;
+var _Registered275 = false;
 function RegisterMinMaxReducerBlock() {
-  if (_Registered274) {
+  if (_Registered275) {
     return;
   }
-  _Registered274 = true;
+  _Registered275 = true;
   RegisterClass("BABYLON.NodeRenderGraphMinMaxReducerBlock", NodeRenderGraphMinMaxReducerBlock);
 }
 // ../../node_modules/@babylonjs/core/FrameGraph/Node/Blocks/Textures/minMaxReducerBlock.js
@@ -195854,12 +197915,12 @@ function CreateHemisphere(name, options = {}, scene) {
   merged.name = name;
   return merged;
 }
-var _Registered275 = false;
+var _Registered276 = false;
 function RegisterHemisphereBuilder() {
-  if (_Registered275) {
+  if (_Registered276) {
     return;
   }
-  _Registered275 = true;
+  _Registered276 = true;
   Mesh.CreateHemisphere = (name, segments, diameter, scene) => {
     const options = {
       segments,
@@ -196187,12 +198248,12 @@ var SpotLight = (() => {
       Object.defineProperty(_a, Symbol.metadata, { enumerable: true, configurable: true, writable: true, value: _metadata });
   })(), _a;
 })();
-var _Registered276 = false;
+var _Registered277 = false;
 function RegisterSpotLight() {
-  if (_Registered276) {
+  if (_Registered277) {
     return;
   }
-  _Registered276 = true;
+  _Registered277 = true;
   Node2.AddNodeConstructor("Light_Type_2", (name, scene) => {
     return () => new SpotLight(name, Vector3.Zero(), Vector3.Zero(), 0, 0, scene);
   });
@@ -196394,12 +198455,12 @@ class MirrorTexture extends RenderTargetTexture {
     this._sceneUBO?.dispose();
   }
 }
-var _Registered277 = false;
+var _Registered278 = false;
 function RegisterMirrorTexture() {
-  if (_Registered277) {
+  if (_Registered278) {
     return;
   }
-  _Registered277 = true;
+  _Registered278 = true;
   Texture._CreateMirror = (name, renderTargetSize, scene, generateMipMaps) => {
     return new MirrorTexture(name, renderTargetSize, scene, generateMipMaps);
   };
@@ -197361,12 +199422,12 @@ var BackgroundMaterial = (() => {
       Object.defineProperty(_a, Symbol.metadata, { enumerable: true, configurable: true, writable: true, value: _metadata });
   })(), _a.StandardReflectance0 = 0.05, _a.StandardReflectance90 = 0.5, _a._ShaderLoader = new _ShaderImportLoader(() => [Promise.resolve().then(() => (init_background_vertex(), exports_background_vertex)), Promise.resolve().then(() => (init_background_fragment(), exports_background_fragment))], () => [Promise.resolve().then(() => (init_background_vertex2(), exports_background_vertex2)), Promise.resolve().then(() => (init_background_fragment2(), exports_background_fragment2))]), _a;
 })();
-var _Registered278 = false;
+var _Registered279 = false;
 function RegisterBackgroundMaterial() {
-  if (_Registered278) {
+  if (_Registered279) {
     return;
   }
-  _Registered278 = true;
+  _Registered279 = true;
   RegisterImageProcessingConfiguration();
   RegisterClass("BABYLON.BackgroundMaterial", BackgroundMaterial);
 }
@@ -197721,7 +199782,7 @@ init_imageProcessingConfiguration_pure();
 init_decorators_serialization();
 init_typeStore();
 var PBRMaterial = (() => {
-  var _a, _PBRMaterial_directIntensity_accessor_storage, _PBRMaterial_emissiveIntensity_accessor_storage, _PBRMaterial_environmentIntensity_accessor_storage, _PBRMaterial_specularIntensity_accessor_storage, _PBRMaterial_disableBumpMap_accessor_storage, _PBRMaterial_albedoTexture_accessor_storage, _PBRMaterial_baseWeightTexture_accessor_storage, _PBRMaterial_baseDiffuseRoughnessTexture_accessor_storage, _PBRMaterial_ambientTexture_accessor_storage, _PBRMaterial_ambientTextureStrength_accessor_storage, _PBRMaterial_ambientTextureImpactOnAnalyticalLights_accessor_storage, _PBRMaterial_opacityTexture_accessor_storage, _PBRMaterial_reflectionTexture_accessor_storage, _PBRMaterial_emissiveTexture_accessor_storage, _PBRMaterial_reflectivityTexture_accessor_storage, _PBRMaterial_metallicTexture_accessor_storage, _PBRMaterial_metallic_accessor_storage, _PBRMaterial_roughness_accessor_storage, _PBRMaterial_metallicF0Factor_accessor_storage, _PBRMaterial_metallicReflectanceColor_accessor_storage, _PBRMaterial_useOnlyMetallicFromMetallicReflectanceTexture_accessor_storage, _PBRMaterial_metallicReflectanceTexture_accessor_storage, _PBRMaterial_reflectanceTexture_accessor_storage, _PBRMaterial_microSurfaceTexture_accessor_storage, _PBRMaterial_bumpTexture_accessor_storage, _PBRMaterial_lightmapTexture_accessor_storage, _PBRMaterial_ambientColor_accessor_storage, _PBRMaterial_albedoColor_accessor_storage, _PBRMaterial_baseWeight_accessor_storage, _PBRMaterial_baseDiffuseRoughness_accessor_storage, _PBRMaterial_reflectivityColor_accessor_storage, _PBRMaterial_reflectionColor_accessor_storage, _PBRMaterial_emissiveColor_accessor_storage, _PBRMaterial_microSurface_accessor_storage, _PBRMaterial_useLightmapAsShadowmap_accessor_storage, _PBRMaterial_useAlphaFromAlbedoTexture_accessor_storage, _PBRMaterial_forceAlphaTest_accessor_storage, _PBRMaterial_alphaCutOff_accessor_storage, _PBRMaterial_useSpecularOverAlpha_accessor_storage, _PBRMaterial_useMicroSurfaceFromReflectivityMapAlpha_accessor_storage, _PBRMaterial_useRoughnessFromMetallicTextureAlpha_accessor_storage, _PBRMaterial_useRoughnessFromMetallicTextureGreen_accessor_storage, _PBRMaterial_useMetallnessFromMetallicTextureBlue_accessor_storage, _PBRMaterial_useAmbientOcclusionFromMetallicTextureRed_accessor_storage, _PBRMaterial_useAmbientInGrayScale_accessor_storage, _PBRMaterial_useAutoMicroSurfaceFromReflectivityMap_accessor_storage, _PBRMaterial_useRadianceOverAlpha_accessor_storage, _PBRMaterial_useObjectSpaceNormalMap_accessor_storage, _PBRMaterial_useParallax_accessor_storage, _PBRMaterial_useParallaxOcclusion_accessor_storage, _PBRMaterial_parallaxScaleBias_accessor_storage, _PBRMaterial_disableLighting_accessor_storage, _PBRMaterial_forceIrradianceInFragment_accessor_storage, _PBRMaterial_maxSimultaneousLights_accessor_storage, _PBRMaterial_invertNormalMapX_accessor_storage, _PBRMaterial_invertNormalMapY_accessor_storage, _PBRMaterial_twoSidedLighting_accessor_storage, _PBRMaterial_useAlphaFresnel_accessor_storage, _PBRMaterial_useLinearAlphaFresnel_accessor_storage, _PBRMaterial_environmentBRDFTexture_accessor_storage, _PBRMaterial_forceNormalForward_accessor_storage, _PBRMaterial_enableSpecularAntiAliasing_accessor_storage, _PBRMaterial_useHorizonOcclusion_accessor_storage, _PBRMaterial_useRadianceOcclusion_accessor_storage, _PBRMaterial_unlit_accessor_storage, _PBRMaterial_applyDecalMapAfterDetailMap_accessor_storage;
+  var _a, _PBRMaterial_directIntensity_accessor_storage, _PBRMaterial_emissiveIntensity_accessor_storage, _PBRMaterial_environmentIntensity_accessor_storage, _PBRMaterial_specularIntensity_accessor_storage, _PBRMaterial_disableBumpMap_accessor_storage, _PBRMaterial_albedoTexture_accessor_storage, _PBRMaterial_baseWeightTexture_accessor_storage, _PBRMaterial_baseDiffuseRoughnessTexture_accessor_storage, _PBRMaterial_ambientTexture_accessor_storage, _PBRMaterial_bentNormalTexture_accessor_storage, _PBRMaterial_ambientTextureStrength_accessor_storage, _PBRMaterial_ambientTextureImpactOnAnalyticalLights_accessor_storage, _PBRMaterial_opacityTexture_accessor_storage, _PBRMaterial_reflectionTexture_accessor_storage, _PBRMaterial_emissiveTexture_accessor_storage, _PBRMaterial_reflectivityTexture_accessor_storage, _PBRMaterial_metallicTexture_accessor_storage, _PBRMaterial_metallic_accessor_storage, _PBRMaterial_roughness_accessor_storage, _PBRMaterial_metallicF0Factor_accessor_storage, _PBRMaterial_metallicReflectanceColor_accessor_storage, _PBRMaterial_useOnlyMetallicFromMetallicReflectanceTexture_accessor_storage, _PBRMaterial_metallicReflectanceTexture_accessor_storage, _PBRMaterial_reflectanceTexture_accessor_storage, _PBRMaterial_microSurfaceTexture_accessor_storage, _PBRMaterial_bumpTexture_accessor_storage, _PBRMaterial_lightmapTexture_accessor_storage, _PBRMaterial_ambientColor_accessor_storage, _PBRMaterial_albedoColor_accessor_storage, _PBRMaterial_baseWeight_accessor_storage, _PBRMaterial_baseDiffuseRoughness_accessor_storage, _PBRMaterial_reflectivityColor_accessor_storage, _PBRMaterial_reflectionColor_accessor_storage, _PBRMaterial_emissiveColor_accessor_storage, _PBRMaterial_microSurface_accessor_storage, _PBRMaterial_useLightmapAsShadowmap_accessor_storage, _PBRMaterial_useAlphaFromAlbedoTexture_accessor_storage, _PBRMaterial_forceAlphaTest_accessor_storage, _PBRMaterial_alphaCutOff_accessor_storage, _PBRMaterial_useSpecularOverAlpha_accessor_storage, _PBRMaterial_useMicroSurfaceFromReflectivityMapAlpha_accessor_storage, _PBRMaterial_useRoughnessFromMetallicTextureAlpha_accessor_storage, _PBRMaterial_useRoughnessFromMetallicTextureGreen_accessor_storage, _PBRMaterial_useMetallnessFromMetallicTextureBlue_accessor_storage, _PBRMaterial_useAmbientOcclusionFromMetallicTextureRed_accessor_storage, _PBRMaterial_useAmbientInGrayScale_accessor_storage, _PBRMaterial_useAutoMicroSurfaceFromReflectivityMap_accessor_storage, _PBRMaterial_useRadianceOverAlpha_accessor_storage, _PBRMaterial_useObjectSpaceNormalMap_accessor_storage, _PBRMaterial_useParallax_accessor_storage, _PBRMaterial_useParallaxOcclusion_accessor_storage, _PBRMaterial_parallaxScaleBias_accessor_storage, _PBRMaterial_disableLighting_accessor_storage, _PBRMaterial_forceIrradianceInFragment_accessor_storage, _PBRMaterial_maxSimultaneousLights_accessor_storage, _PBRMaterial_invertNormalMapX_accessor_storage, _PBRMaterial_invertNormalMapY_accessor_storage, _PBRMaterial_twoSidedLighting_accessor_storage, _PBRMaterial_useAlphaFresnel_accessor_storage, _PBRMaterial_useLinearAlphaFresnel_accessor_storage, _PBRMaterial_environmentBRDFTexture_accessor_storage, _PBRMaterial_forceNormalForward_accessor_storage, _PBRMaterial_enableSpecularAntiAliasing_accessor_storage, _PBRMaterial_useHorizonOcclusion_accessor_storage, _PBRMaterial_useRadianceOcclusion_accessor_storage, _PBRMaterial_unlit_accessor_storage, _PBRMaterial_applyDecalMapAfterDetailMap_accessor_storage;
   let _classSuper = PBRBaseMaterial;
   let _instanceExtraInitializers = [];
   let _directIntensity_decorators;
@@ -197751,6 +199812,9 @@ var PBRMaterial = (() => {
   let _ambientTexture_decorators;
   let _ambientTexture_initializers = [];
   let _ambientTexture_extraInitializers = [];
+  let _bentNormalTexture_decorators;
+  let _bentNormalTexture_initializers = [];
+  let _bentNormalTexture_extraInitializers = [];
   let _ambientTextureStrength_decorators;
   let _ambientTextureStrength_initializers = [];
   let _ambientTextureStrength_extraInitializers = [];
@@ -197978,6 +200042,12 @@ var PBRMaterial = (() => {
     }
     set ambientTexture(value) {
       __classPrivateFieldSet(this, _PBRMaterial_ambientTexture_accessor_storage, value, "f");
+    }
+    get bentNormalTexture() {
+      return __classPrivateFieldGet(this, _PBRMaterial_bentNormalTexture_accessor_storage, "f");
+    }
+    set bentNormalTexture(value) {
+      __classPrivateFieldSet(this, _PBRMaterial_bentNormalTexture_accessor_storage, value, "f");
     }
     get ambientTextureStrength() {
       return __classPrivateFieldGet(this, _PBRMaterial_ambientTextureStrength_accessor_storage, "f");
@@ -198390,7 +200460,8 @@ var PBRMaterial = (() => {
       _PBRMaterial_baseWeightTexture_accessor_storage.set(this, (__runInitializers(this, _albedoTexture_extraInitializers), __runInitializers(this, _baseWeightTexture_initializers, undefined)));
       _PBRMaterial_baseDiffuseRoughnessTexture_accessor_storage.set(this, (__runInitializers(this, _baseWeightTexture_extraInitializers), __runInitializers(this, _baseDiffuseRoughnessTexture_initializers, undefined)));
       _PBRMaterial_ambientTexture_accessor_storage.set(this, (__runInitializers(this, _baseDiffuseRoughnessTexture_extraInitializers), __runInitializers(this, _ambientTexture_initializers, undefined)));
-      _PBRMaterial_ambientTextureStrength_accessor_storage.set(this, (__runInitializers(this, _ambientTexture_extraInitializers), __runInitializers(this, _ambientTextureStrength_initializers, 1)));
+      _PBRMaterial_bentNormalTexture_accessor_storage.set(this, (__runInitializers(this, _ambientTexture_extraInitializers), __runInitializers(this, _bentNormalTexture_initializers, undefined)));
+      _PBRMaterial_ambientTextureStrength_accessor_storage.set(this, (__runInitializers(this, _bentNormalTexture_extraInitializers), __runInitializers(this, _ambientTextureStrength_initializers, 1)));
       _PBRMaterial_ambientTextureImpactOnAnalyticalLights_accessor_storage.set(this, (__runInitializers(this, _ambientTextureStrength_extraInitializers), __runInitializers(this, _ambientTextureImpactOnAnalyticalLights_initializers, _a.DEFAULT_AO_ON_ANALYTICAL_LIGHTS)));
       _PBRMaterial_opacityTexture_accessor_storage.set(this, (__runInitializers(this, _ambientTextureImpactOnAnalyticalLights_extraInitializers), __runInitializers(this, _opacityTexture_initializers, undefined)));
       _PBRMaterial_reflectionTexture_accessor_storage.set(this, (__runInitializers(this, _opacityTexture_extraInitializers), __runInitializers(this, _reflectionTexture_initializers, undefined)));
@@ -198492,7 +200563,7 @@ var PBRMaterial = (() => {
       }
       return material;
     }
-  }, _PBRMaterial_directIntensity_accessor_storage = new WeakMap, _PBRMaterial_emissiveIntensity_accessor_storage = new WeakMap, _PBRMaterial_environmentIntensity_accessor_storage = new WeakMap, _PBRMaterial_specularIntensity_accessor_storage = new WeakMap, _PBRMaterial_disableBumpMap_accessor_storage = new WeakMap, _PBRMaterial_albedoTexture_accessor_storage = new WeakMap, _PBRMaterial_baseWeightTexture_accessor_storage = new WeakMap, _PBRMaterial_baseDiffuseRoughnessTexture_accessor_storage = new WeakMap, _PBRMaterial_ambientTexture_accessor_storage = new WeakMap, _PBRMaterial_ambientTextureStrength_accessor_storage = new WeakMap, _PBRMaterial_ambientTextureImpactOnAnalyticalLights_accessor_storage = new WeakMap, _PBRMaterial_opacityTexture_accessor_storage = new WeakMap, _PBRMaterial_reflectionTexture_accessor_storage = new WeakMap, _PBRMaterial_emissiveTexture_accessor_storage = new WeakMap, _PBRMaterial_reflectivityTexture_accessor_storage = new WeakMap, _PBRMaterial_metallicTexture_accessor_storage = new WeakMap, _PBRMaterial_metallic_accessor_storage = new WeakMap, _PBRMaterial_roughness_accessor_storage = new WeakMap, _PBRMaterial_metallicF0Factor_accessor_storage = new WeakMap, _PBRMaterial_metallicReflectanceColor_accessor_storage = new WeakMap, _PBRMaterial_useOnlyMetallicFromMetallicReflectanceTexture_accessor_storage = new WeakMap, _PBRMaterial_metallicReflectanceTexture_accessor_storage = new WeakMap, _PBRMaterial_reflectanceTexture_accessor_storage = new WeakMap, _PBRMaterial_microSurfaceTexture_accessor_storage = new WeakMap, _PBRMaterial_bumpTexture_accessor_storage = new WeakMap, _PBRMaterial_lightmapTexture_accessor_storage = new WeakMap, _PBRMaterial_ambientColor_accessor_storage = new WeakMap, _PBRMaterial_albedoColor_accessor_storage = new WeakMap, _PBRMaterial_baseWeight_accessor_storage = new WeakMap, _PBRMaterial_baseDiffuseRoughness_accessor_storage = new WeakMap, _PBRMaterial_reflectivityColor_accessor_storage = new WeakMap, _PBRMaterial_reflectionColor_accessor_storage = new WeakMap, _PBRMaterial_emissiveColor_accessor_storage = new WeakMap, _PBRMaterial_microSurface_accessor_storage = new WeakMap, _PBRMaterial_useLightmapAsShadowmap_accessor_storage = new WeakMap, _PBRMaterial_useAlphaFromAlbedoTexture_accessor_storage = new WeakMap, _PBRMaterial_forceAlphaTest_accessor_storage = new WeakMap, _PBRMaterial_alphaCutOff_accessor_storage = new WeakMap, _PBRMaterial_useSpecularOverAlpha_accessor_storage = new WeakMap, _PBRMaterial_useMicroSurfaceFromReflectivityMapAlpha_accessor_storage = new WeakMap, _PBRMaterial_useRoughnessFromMetallicTextureAlpha_accessor_storage = new WeakMap, _PBRMaterial_useRoughnessFromMetallicTextureGreen_accessor_storage = new WeakMap, _PBRMaterial_useMetallnessFromMetallicTextureBlue_accessor_storage = new WeakMap, _PBRMaterial_useAmbientOcclusionFromMetallicTextureRed_accessor_storage = new WeakMap, _PBRMaterial_useAmbientInGrayScale_accessor_storage = new WeakMap, _PBRMaterial_useAutoMicroSurfaceFromReflectivityMap_accessor_storage = new WeakMap, _PBRMaterial_useRadianceOverAlpha_accessor_storage = new WeakMap, _PBRMaterial_useObjectSpaceNormalMap_accessor_storage = new WeakMap, _PBRMaterial_useParallax_accessor_storage = new WeakMap, _PBRMaterial_useParallaxOcclusion_accessor_storage = new WeakMap, _PBRMaterial_parallaxScaleBias_accessor_storage = new WeakMap, _PBRMaterial_disableLighting_accessor_storage = new WeakMap, _PBRMaterial_forceIrradianceInFragment_accessor_storage = new WeakMap, _PBRMaterial_maxSimultaneousLights_accessor_storage = new WeakMap, _PBRMaterial_invertNormalMapX_accessor_storage = new WeakMap, _PBRMaterial_invertNormalMapY_accessor_storage = new WeakMap, _PBRMaterial_twoSidedLighting_accessor_storage = new WeakMap, _PBRMaterial_useAlphaFresnel_accessor_storage = new WeakMap, _PBRMaterial_useLinearAlphaFresnel_accessor_storage = new WeakMap, _PBRMaterial_environmentBRDFTexture_accessor_storage = new WeakMap, _PBRMaterial_forceNormalForward_accessor_storage = new WeakMap, _PBRMaterial_enableSpecularAntiAliasing_accessor_storage = new WeakMap, _PBRMaterial_useHorizonOcclusion_accessor_storage = new WeakMap, _PBRMaterial_useRadianceOcclusion_accessor_storage = new WeakMap, _PBRMaterial_unlit_accessor_storage = new WeakMap, _PBRMaterial_applyDecalMapAfterDetailMap_accessor_storage = new WeakMap, (() => {
+  }, _PBRMaterial_directIntensity_accessor_storage = new WeakMap, _PBRMaterial_emissiveIntensity_accessor_storage = new WeakMap, _PBRMaterial_environmentIntensity_accessor_storage = new WeakMap, _PBRMaterial_specularIntensity_accessor_storage = new WeakMap, _PBRMaterial_disableBumpMap_accessor_storage = new WeakMap, _PBRMaterial_albedoTexture_accessor_storage = new WeakMap, _PBRMaterial_baseWeightTexture_accessor_storage = new WeakMap, _PBRMaterial_baseDiffuseRoughnessTexture_accessor_storage = new WeakMap, _PBRMaterial_ambientTexture_accessor_storage = new WeakMap, _PBRMaterial_bentNormalTexture_accessor_storage = new WeakMap, _PBRMaterial_ambientTextureStrength_accessor_storage = new WeakMap, _PBRMaterial_ambientTextureImpactOnAnalyticalLights_accessor_storage = new WeakMap, _PBRMaterial_opacityTexture_accessor_storage = new WeakMap, _PBRMaterial_reflectionTexture_accessor_storage = new WeakMap, _PBRMaterial_emissiveTexture_accessor_storage = new WeakMap, _PBRMaterial_reflectivityTexture_accessor_storage = new WeakMap, _PBRMaterial_metallicTexture_accessor_storage = new WeakMap, _PBRMaterial_metallic_accessor_storage = new WeakMap, _PBRMaterial_roughness_accessor_storage = new WeakMap, _PBRMaterial_metallicF0Factor_accessor_storage = new WeakMap, _PBRMaterial_metallicReflectanceColor_accessor_storage = new WeakMap, _PBRMaterial_useOnlyMetallicFromMetallicReflectanceTexture_accessor_storage = new WeakMap, _PBRMaterial_metallicReflectanceTexture_accessor_storage = new WeakMap, _PBRMaterial_reflectanceTexture_accessor_storage = new WeakMap, _PBRMaterial_microSurfaceTexture_accessor_storage = new WeakMap, _PBRMaterial_bumpTexture_accessor_storage = new WeakMap, _PBRMaterial_lightmapTexture_accessor_storage = new WeakMap, _PBRMaterial_ambientColor_accessor_storage = new WeakMap, _PBRMaterial_albedoColor_accessor_storage = new WeakMap, _PBRMaterial_baseWeight_accessor_storage = new WeakMap, _PBRMaterial_baseDiffuseRoughness_accessor_storage = new WeakMap, _PBRMaterial_reflectivityColor_accessor_storage = new WeakMap, _PBRMaterial_reflectionColor_accessor_storage = new WeakMap, _PBRMaterial_emissiveColor_accessor_storage = new WeakMap, _PBRMaterial_microSurface_accessor_storage = new WeakMap, _PBRMaterial_useLightmapAsShadowmap_accessor_storage = new WeakMap, _PBRMaterial_useAlphaFromAlbedoTexture_accessor_storage = new WeakMap, _PBRMaterial_forceAlphaTest_accessor_storage = new WeakMap, _PBRMaterial_alphaCutOff_accessor_storage = new WeakMap, _PBRMaterial_useSpecularOverAlpha_accessor_storage = new WeakMap, _PBRMaterial_useMicroSurfaceFromReflectivityMapAlpha_accessor_storage = new WeakMap, _PBRMaterial_useRoughnessFromMetallicTextureAlpha_accessor_storage = new WeakMap, _PBRMaterial_useRoughnessFromMetallicTextureGreen_accessor_storage = new WeakMap, _PBRMaterial_useMetallnessFromMetallicTextureBlue_accessor_storage = new WeakMap, _PBRMaterial_useAmbientOcclusionFromMetallicTextureRed_accessor_storage = new WeakMap, _PBRMaterial_useAmbientInGrayScale_accessor_storage = new WeakMap, _PBRMaterial_useAutoMicroSurfaceFromReflectivityMap_accessor_storage = new WeakMap, _PBRMaterial_useRadianceOverAlpha_accessor_storage = new WeakMap, _PBRMaterial_useObjectSpaceNormalMap_accessor_storage = new WeakMap, _PBRMaterial_useParallax_accessor_storage = new WeakMap, _PBRMaterial_useParallaxOcclusion_accessor_storage = new WeakMap, _PBRMaterial_parallaxScaleBias_accessor_storage = new WeakMap, _PBRMaterial_disableLighting_accessor_storage = new WeakMap, _PBRMaterial_forceIrradianceInFragment_accessor_storage = new WeakMap, _PBRMaterial_maxSimultaneousLights_accessor_storage = new WeakMap, _PBRMaterial_invertNormalMapX_accessor_storage = new WeakMap, _PBRMaterial_invertNormalMapY_accessor_storage = new WeakMap, _PBRMaterial_twoSidedLighting_accessor_storage = new WeakMap, _PBRMaterial_useAlphaFresnel_accessor_storage = new WeakMap, _PBRMaterial_useLinearAlphaFresnel_accessor_storage = new WeakMap, _PBRMaterial_environmentBRDFTexture_accessor_storage = new WeakMap, _PBRMaterial_forceNormalForward_accessor_storage = new WeakMap, _PBRMaterial_enableSpecularAntiAliasing_accessor_storage = new WeakMap, _PBRMaterial_useHorizonOcclusion_accessor_storage = new WeakMap, _PBRMaterial_useRadianceOcclusion_accessor_storage = new WeakMap, _PBRMaterial_unlit_accessor_storage = new WeakMap, _PBRMaterial_applyDecalMapAfterDetailMap_accessor_storage = new WeakMap, (() => {
     const _metadata = typeof Symbol === "function" && Symbol.metadata ? Object.create(_classSuper[Symbol.metadata] ?? null) : undefined;
     _directIntensity_decorators = [serialize(), expandToProperty("_markAllSubMeshesAsTexturesDirty")];
     _emissiveIntensity_decorators = [serialize(), expandToProperty("_markAllSubMeshesAsTexturesDirty")];
@@ -198503,6 +200574,7 @@ var PBRMaterial = (() => {
     _baseWeightTexture_decorators = [serializeAsTexture(), expandToProperty("_markAllSubMeshesAsTexturesDirty")];
     _baseDiffuseRoughnessTexture_decorators = [serializeAsTexture(), expandToProperty("_markAllSubMeshesAsTexturesDirty")];
     _ambientTexture_decorators = [serializeAsTexture(), expandToProperty("_markAllSubMeshesAsTexturesDirty")];
+    _bentNormalTexture_decorators = [serializeAsTexture(), expandToProperty("_markAllSubMeshesAsTexturesDirty")];
     _ambientTextureStrength_decorators = [serialize(), expandToProperty("_markAllSubMeshesAsTexturesDirty")];
     _ambientTextureImpactOnAnalyticalLights_decorators = [serialize(), expandToProperty("_markAllSubMeshesAsTexturesDirty")];
     _opacityTexture_decorators = [serializeAsTexture(), expandToProperty("_markAllSubMeshesAsTexturesAndMiscDirty")];
@@ -198560,7 +200632,7 @@ var PBRMaterial = (() => {
     _enableSpecularAntiAliasing_decorators = [serialize(), expandToProperty("_markAllSubMeshesAsTexturesDirty")];
     _useHorizonOcclusion_decorators = [serialize(), expandToProperty("_markAllSubMeshesAsTexturesDirty")];
     _useRadianceOcclusion_decorators = [serialize(), expandToProperty("_markAllSubMeshesAsTexturesDirty")];
-    _unlit_decorators = [serialize(), expandToProperty("_markAllSubMeshesAsMiscDirty")];
+    _unlit_decorators = [serialize(), expandToProperty("_markAllSubMeshesAsTexturesAndMiscDirty")];
     _applyDecalMapAfterDetailMap_decorators = [serialize(), expandToProperty("_markAllSubMeshesAsMiscDirty")];
     __esDecorate(_a, null, _directIntensity_decorators, { kind: "accessor", name: "directIntensity", static: false, private: false, access: { has: (obj) => ("directIntensity" in obj), get: (obj) => obj.directIntensity, set: (obj, value) => {
       obj.directIntensity = value;
@@ -198589,6 +200661,9 @@ var PBRMaterial = (() => {
     __esDecorate(_a, null, _ambientTexture_decorators, { kind: "accessor", name: "ambientTexture", static: false, private: false, access: { has: (obj) => ("ambientTexture" in obj), get: (obj) => obj.ambientTexture, set: (obj, value) => {
       obj.ambientTexture = value;
     } }, metadata: _metadata }, _ambientTexture_initializers, _ambientTexture_extraInitializers);
+    __esDecorate(_a, null, _bentNormalTexture_decorators, { kind: "accessor", name: "bentNormalTexture", static: false, private: false, access: { has: (obj) => ("bentNormalTexture" in obj), get: (obj) => obj.bentNormalTexture, set: (obj, value) => {
+      obj.bentNormalTexture = value;
+    } }, metadata: _metadata }, _bentNormalTexture_initializers, _bentNormalTexture_extraInitializers);
     __esDecorate(_a, null, _ambientTextureStrength_decorators, { kind: "accessor", name: "ambientTextureStrength", static: false, private: false, access: { has: (obj) => ("ambientTextureStrength" in obj), get: (obj) => obj.ambientTextureStrength, set: (obj, value) => {
       obj.ambientTextureStrength = value;
     } }, metadata: _metadata }, _ambientTextureStrength_initializers, _ambientTextureStrength_extraInitializers);
@@ -198766,12 +200841,12 @@ var PBRMaterial = (() => {
       Object.defineProperty(_a, Symbol.metadata, { enumerable: true, configurable: true, writable: true, value: _metadata });
   })(), _a.PBRMATERIAL_OPAQUE = PBRBaseMaterial.PBRMATERIAL_OPAQUE, _a.PBRMATERIAL_ALPHATEST = PBRBaseMaterial.PBRMATERIAL_ALPHATEST, _a.PBRMATERIAL_ALPHABLEND = PBRBaseMaterial.PBRMATERIAL_ALPHABLEND, _a.PBRMATERIAL_ALPHATESTANDBLEND = PBRBaseMaterial.PBRMATERIAL_ALPHATESTANDBLEND, _a.DEFAULT_AO_ON_ANALYTICAL_LIGHTS = PBRBaseMaterial.DEFAULT_AO_ON_ANALYTICAL_LIGHTS, _a;
 })();
-var _Registered279 = false;
+var _Registered280 = false;
 function RegisterPbrMaterial() {
-  if (_Registered279) {
+  if (_Registered280) {
     return;
   }
-  _Registered279 = true;
+  _Registered280 = true;
   RegisterImageProcessingConfiguration();
   RegisterClass("BABYLON.PBRMaterial", PBRMaterial);
 }
@@ -200649,12 +202724,12 @@ WebXRMotionControllerManager.BaseRepositoryUrl = "https://immersive-web.github.i
 WebXRMotionControllerManager.PrioritizeOnlineRepository = true;
 WebXRMotionControllerManager.UseOnlineRepository = true;
 WebXRMotionControllerManager.DisableControllerCache = true;
-var _Registered280 = false;
+var _Registered281 = false;
 function RegisterWebXRMotionControllerManager() {
-  if (_Registered280) {
+  if (_Registered281) {
     return;
   }
-  _Registered280 = true;
+  _Registered281 = true;
   WebXRMotionControllerManager.RegisterController(WebXRGenericTriggerMotionController.ProfileId, (xrInput, scene) => {
     return new WebXRGenericTriggerMotionController(scene, xrInput.gamepad, xrInput.handedness);
   });
@@ -201570,12 +203645,12 @@ class WebXRControllerPointerSelection extends WebXRAbstractFeature {
 WebXRControllerPointerSelection._IdCounter = 200;
 WebXRControllerPointerSelection.Name = WebXRFeatureName.POINTER_SELECTION;
 WebXRControllerPointerSelection.Version = 1;
-var _Registered281 = false;
+var _Registered282 = false;
 function RegisterWebXRControllerPointerSelection() {
-  if (_Registered281) {
+  if (_Registered282) {
     return;
   }
-  _Registered281 = true;
+  _Registered282 = true;
   RegisterRay();
   WebXRFeaturesManager.AddWebXRFeature(WebXRControllerPointerSelection.Name, (xrSessionManager, options) => {
     return () => new WebXRControllerPointerSelection(xrSessionManager, options);
@@ -202229,6 +204304,18 @@ ${this.functions[key]}#endif
       return `toLinearSpace(${output.associatedVariableName})`;
     }
     return `toLinearSpace(${output.associatedVariableName})`;
+  }
+  _toGammaSpace(output) {
+    if (this.shaderLanguage === 1) {
+      if (output.type === NodeMaterialBlockConnectionPointTypes.Color3 || output.type === NodeMaterialBlockConnectionPointTypes.Vector3) {
+        return `toGammaSpaceVec3(${output.associatedVariableName})`;
+      }
+      if (output.type === NodeMaterialBlockConnectionPointTypes.Float) {
+        return `toGammaSpaceVec3(vec3f(${output.associatedVariableName})).x`;
+      }
+      return `toGammaSpace(${output.associatedVariableName})`;
+    }
+    return `toGammaSpace(${output.associatedVariableName})`;
   }
   _generateTextureSample(uv, samplerName) {
     if (this.shaderLanguage === 1) {
@@ -202992,6 +205079,9 @@ class NodeMaterialBlock {
     this._originalTargetIsNeutral = target === NodeMaterialBlockTargets.Neutral;
   }
   initialize(state) {}
+  get _bindsMaterialValuesOnly() {
+    return true;
+  }
   bind(effect, nodeMaterial, mesh, subMesh) {}
   _writeVariable(currentPoint) {
     const connectionPoint = currentPoint.connectedPoint;
@@ -203542,6 +205632,9 @@ fragmentOutputs.fragData${index} = ${value};\r
         defines.setValue(this._additionalColorDefineName, !!this.additionalColor.connectedPoint && nodeMaterial._useAdditionalColor, true);
       }
     }
+    get _bindsMaterialValuesOnly() {
+      return true;
+    }
     bind(effect, nodeMaterial, mesh) {
       if ((this.useLogarithmicDepth || nodeMaterial.useLogarithmicDepth) && mesh) {
         BindLogDepth(undefined, effect, mesh.getScene());
@@ -203712,12 +205805,12 @@ fragmentOutputs.fragData${index} = ${value};\r
       Object.defineProperty(_a, Symbol.metadata, { enumerable: true, configurable: true, writable: true, value: _metadata });
   })(), _a;
 })();
-var _Registered282 = false;
+var _Registered283 = false;
 function RegisterFragmentOutputBlock() {
-  if (_Registered282) {
+  if (_Registered283) {
     return;
   }
-  _Registered282 = true;
+  _Registered283 = true;
   RegisterClass("BABYLON.FragmentOutputBlock", FragmentOutputBlock);
 }
 
@@ -204482,12 +206575,12 @@ class InputBlock extends NodeMaterialBlock {
     }
   }
 }
-var _Registered283 = false;
+var _Registered284 = false;
 function RegisterMaterialsNodeBlocksInputInputBlock() {
-  if (_Registered283) {
+  if (_Registered284) {
     return;
   }
-  _Registered283 = true;
+  _Registered284 = true;
   RegisterClass("BABYLON.InputBlock", InputBlock);
 }
 
@@ -204515,6 +206608,9 @@ class ScreenSizeBlock extends NodeMaterialBlock {
   }
   get y() {
     return this._outputs[2];
+  }
+  get _bindsMaterialValuesOnly() {
+    return true;
   }
   bind(effect) {
     const engine = this._scene.getEngine();
@@ -204545,12 +206641,12 @@ class ScreenSizeBlock extends NodeMaterialBlock {
     return this;
   }
 }
-var _Registered284 = false;
+var _Registered285 = false;
 function RegisterScreenSizeBlock() {
-  if (_Registered284) {
+  if (_Registered285) {
     return;
   }
-  _Registered284 = true;
+  _Registered285 = true;
   RegisterClass("BABYLON.ScreenSizeBlock", ScreenSizeBlock);
 }
 
@@ -204643,12 +206739,12 @@ class SmartFilterFragmentOutputBlock extends FragmentOutputBlock {
     return this;
   }
 }
-var _Registered285 = false;
+var _Registered286 = false;
 function RegisterSmartFilterFragmentOutputBlock() {
-  if (_Registered285) {
+  if (_Registered286) {
     return;
   }
-  _Registered285 = true;
+  _Registered286 = true;
   RegisterClass("BABYLON.SmartFilterFragmentOutputBlock", SmartFilterFragmentOutputBlock);
 }
 
@@ -204809,12 +206905,12 @@ var TransformBlock = (() => {
       Object.defineProperty(_a, Symbol.metadata, { enumerable: true, configurable: true, writable: true, value: _metadata });
   })(), _a;
 })();
-var _Registered286 = false;
+var _Registered287 = false;
 function RegisterTransformBlock() {
-  if (_Registered286) {
+  if (_Registered287) {
     return;
   }
-  _Registered286 = true;
+  _Registered287 = true;
   RegisterClass("BABYLON.TransformBlock", TransformBlock);
 }
 
@@ -204868,12 +206964,12 @@ class VertexOutputBlock extends NodeMaterialBlock {
     return this;
   }
 }
-var _Registered287 = false;
+var _Registered288 = false;
 function RegisterVertexOutputBlock() {
-  if (_Registered287) {
+  if (_Registered288) {
     return;
   }
-  _Registered287 = true;
+  _Registered288 = true;
   RegisterClass("BABYLON.VertexOutputBlock", VertexOutputBlock);
 }
 
@@ -205098,12 +207194,12 @@ class CurrentScreenBlock extends NodeMaterialBlock {
     }
   }
 }
-var _Registered288 = false;
+var _Registered289 = false;
 function RegisterCurrentScreenBlock() {
-  if (_Registered288) {
+  if (_Registered289) {
     return;
   }
-  _Registered288 = true;
+  _Registered289 = true;
   RegisterClass("BABYLON.CurrentScreenBlock", CurrentScreenBlock);
 }
 
@@ -205243,12 +207339,12 @@ class ParticleTextureBlock extends NodeMaterialBlock {
     }
   }
 }
-var _Registered289 = false;
+var _Registered290 = false;
 function RegisterParticleTextureBlock() {
-  if (_Registered289) {
+  if (_Registered290) {
     return;
   }
-  _Registered289 = true;
+  _Registered290 = true;
   RegisterClass("BABYLON.ParticleTextureBlock", ParticleTextureBlock);
 }
 
@@ -205305,12 +207401,12 @@ class ParticleRampGradientBlock extends NodeMaterialBlock {
     return this;
   }
 }
-var _Registered290 = false;
+var _Registered291 = false;
 function RegisterParticleRampGradientBlock() {
-  if (_Registered290) {
+  if (_Registered291) {
     return;
   }
-  _Registered290 = true;
+  _Registered291 = true;
   RegisterClass("BABYLON.ParticleRampGradientBlock", ParticleRampGradientBlock);
 }
 
@@ -205361,12 +207457,12 @@ class ParticleBlendMultiplyBlock extends NodeMaterialBlock {
     return this;
   }
 }
-var _Registered291 = false;
+var _Registered292 = false;
 function RegisterParticleBlendMultiplyBlock() {
-  if (_Registered291) {
+  if (_Registered292) {
     return;
   }
-  _Registered291 = true;
+  _Registered292 = true;
   RegisterClass("BABYLON.ParticleBlendMultiplyBlock", ParticleBlendMultiplyBlock);
 }
 
@@ -205589,12 +207685,12 @@ class VectorMergerBlock extends NodeMaterialBlock {
     return codeString;
   }
 }
-var _Registered292 = false;
+var _Registered293 = false;
 function RegisterVectorMergerBlock() {
-  if (_Registered292) {
+  if (_Registered293) {
     return;
   }
-  _Registered292 = true;
+  _Registered293 = true;
   RegisterClass("BABYLON.VectorMergerBlock", VectorMergerBlock);
 }
 
@@ -205689,12 +207785,12 @@ var RemapBlock = (() => {
       Object.defineProperty(_a, Symbol.metadata, { enumerable: true, configurable: true, writable: true, value: _metadata });
   })(), _a;
 })();
-var _Registered293 = false;
+var _Registered294 = false;
 function RegisterRemapBlock() {
-  if (_Registered293) {
+  if (_Registered294) {
     return;
   }
-  _Registered293 = true;
+  _Registered294 = true;
   RegisterClass("BABYLON.RemapBlock", RemapBlock);
 }
 
@@ -205774,12 +207870,12 @@ class MultiplyBlock extends BaseMathBlock {
     return this;
   }
 }
-var _Registered294 = false;
+var _Registered295 = false;
 function RegisterMultiplyBlock() {
-  if (_Registered294) {
+  if (_Registered295) {
     return;
   }
-  _Registered294 = true;
+  _Registered295 = true;
   RegisterClass("BABYLON.MultiplyBlock", MultiplyBlock);
 }
 
@@ -207053,12 +209149,12 @@ BaseParticleSystem.BLENDMODE_ADD = 2;
 BaseParticleSystem.BLENDMODE_MULTIPLY = 3;
 BaseParticleSystem.BLENDMODE_MULTIPLYADD = 4;
 BaseParticleSystem.BLENDMODE_SUBTRACT = -1;
-var _Registered295 = false;
+var _Registered296 = false;
 function RegisterBaseParticleSystem() {
-  if (_Registered295) {
+  if (_Registered296) {
     return;
   }
-  _Registered295 = true;
+  _Registered296 = true;
   RegisterClass("BABYLON.BaseParticleSystem", BaseParticleSystem);
 }
 
@@ -207147,12 +209243,12 @@ class ColorSplitterBlock extends NodeMaterialBlock {
     return this;
   }
 }
-var _Registered296 = false;
+var _Registered297 = false;
 function RegisterColorSplitterBlock() {
-  if (_Registered296) {
+  if (_Registered297) {
     return;
   }
-  _Registered296 = true;
+  _Registered297 = true;
   RegisterClass("BABYLON.ColorSplitterBlock", ColorSplitterBlock);
 }
 
@@ -207342,12 +209438,12 @@ var TrigonometryBlock = (() => {
       Object.defineProperty(_a, Symbol.metadata, { enumerable: true, configurable: true, writable: true, value: _metadata });
   })(), _a;
 })();
-var _Registered297 = false;
+var _Registered298 = false;
 function RegisterTrigonometryBlock() {
-  if (_Registered297) {
+  if (_Registered298) {
     return;
   }
-  _Registered297 = true;
+  _Registered298 = true;
   RegisterClass("BABYLON.TrigonometryBlock", TrigonometryBlock);
 }
 
@@ -207357,8 +209453,6 @@ init_logger();
 init_materialHelper_functions();
 init_imageProcessingConfiguration_pure();
 init_abstractEngine_pure();
-var onCreatedEffectParameters4 = { effect: null, subMesh: null };
-
 class NodeMaterialDefinesBase extends UVDefinesMixin(MaterialDefines) {
 }
 
@@ -208322,11 +210416,7 @@ var NodeMaterial = (() => {
           shaderLanguage: this.shaderLanguage
         }, engine);
         if (effect) {
-          if (this._onEffectCreatedObservable) {
-            onCreatedEffectParameters4.effect = effect;
-            onCreatedEffectParameters4.subMesh = subMesh;
-            this._onEffectCreatedObservable.notifyObservers(onCreatedEffectParameters4);
-          }
+          this._notifyEffectCreated(effect, subMesh);
           if (this.allowShaderHotSwapping && previousEffect && !effect.isReady()) {
             defines.markAsUnprocessed();
             if (result.lightDisposed) {
@@ -208393,6 +210483,35 @@ ${this._fragmentCompilationState.compilationString}`;
       for (const inputBlock of this._sharedData.inputBlocks) {
         inputBlock._transmitWorld(this._activeEffect, world, this._cachedWorldViewMatrix, this._cachedWorldViewProjectionMatrix);
       }
+    }
+    _runsCodeOnBind() {
+      if (super._runsCodeOnBind()) {
+        return true;
+      }
+      const sharedData = this._sharedData;
+      if (!sharedData) {
+        return true;
+      }
+      for (const blocks of [sharedData.bindableBlocks, sharedData.forcedBindableBlocks]) {
+        for (const block of blocks) {
+          if (!_a._BindsMaterialValuesOnly(block)) {
+            return true;
+          }
+        }
+      }
+      for (const inputBlock of sharedData.inputBlocks) {
+        if (typeof inputBlock.valueCallback === "function") {
+          return true;
+        }
+      }
+      return false;
+    }
+    static _BindsMaterialValuesOnly(block) {
+      let owner = block;
+      while (owner && !Object.prototype.hasOwnProperty.call(owner, "bind")) {
+        owner = Object.getPrototypeOf(owner);
+      }
+      return !!owner && Object.prototype.hasOwnProperty.call(owner, "_bindsMaterialValuesOnly") && block._bindsMaterialValuesOnly;
     }
     bindForSubMesh(world, mesh, subMesh) {
       const scene = this.getScene();
@@ -208999,12 +211118,12 @@ function NodeMaterialCreateDefault(name, scene) {
   newMaterial.build();
   return newMaterial;
 }
-var _Registered298 = false;
+var _Registered299 = false;
 function RegisterNodeMaterial() {
-  if (_Registered298) {
+  if (_Registered299) {
     return;
   }
-  _Registered298 = true;
+  _Registered299 = true;
   RegisterImageProcessingConfiguration();
   NodeMaterial._BlockIsTextureBlock = NodeMaterialBlockIsTextureBlock;
   NodeMaterial.Parse = NodeMaterialParse;
@@ -209678,12 +211797,12 @@ function WebXRNearInteractionPickMeshWithSphere(mesh, sphere, skipBoundingInfo =
   }
   return pi;
 }
-var _Registered299 = false;
+var _Registered300 = false;
 function RegisterWebXRNearInteraction() {
-  if (_Registered299) {
+  if (_Registered300) {
     return;
   }
-  _Registered299 = true;
+  _Registered300 = true;
   WebXRNearInteraction.PickMeshWithSphere = WebXRNearInteractionPickMeshWithSphere;
   WebXRFeaturesManager.AddWebXRFeature(WebXRNearInteraction.Name, (xrSessionManager, options) => {
     return () => new WebXRNearInteraction(xrSessionManager, options);
@@ -210506,12 +212625,12 @@ class WebXRMotionControllerTeleportation extends WebXRAbstractFeature {
 }
 WebXRMotionControllerTeleportation.Name = WebXRFeatureName.TELEPORTATION;
 WebXRMotionControllerTeleportation.Version = 1;
-var _Registered300 = false;
+var _Registered301 = false;
 function RegisterWebXRControllerTeleportation() {
-  if (_Registered300) {
+  if (_Registered301) {
     return;
   }
-  _Registered300 = true;
+  _Registered301 = true;
   RegisterRay();
   WebXRFeaturesManager.AddWebXRFeature(WebXRMotionControllerTeleportation.Name, (xrSessionManager, options) => {
     return () => new WebXRMotionControllerTeleportation(xrSessionManager, options);
@@ -211729,12 +213848,12 @@ WebXRHandTracking.DEFAULT_HAND_MODEL_SHADER_URL = "https://assets.babylonjs.com/
 WebXRHandTracking._ICOSPHERE_PARAMS = { radius: 0.5, flat: false, subdivisions: 2 };
 WebXRHandTracking._RightHandGLB = null;
 WebXRHandTracking._LeftHandGLB = null;
-var _Registered301 = false;
+var _Registered302 = false;
 function RegisterWebXRHandTracking() {
-  if (_Registered301) {
+  if (_Registered302) {
     return;
   }
-  _Registered301 = true;
+  _Registered302 = true;
   RegisterInstancedMesh();
   WebXRFeaturesManager.AddWebXRFeature(WebXRHandTracking.Name, (xrSessionManager, options) => {
     return () => new WebXRHandTracking(xrSessionManager, options);
@@ -211841,12 +213960,12 @@ class WebXRDefaultExperience {
 }
 
 // ../../node_modules/@babylonjs/core/Helpers/sceneHelpers.pure.js
-var _Registered302 = false;
+var _Registered303 = false;
 function RegisterSceneHelpers() {
-  if (_Registered302) {
+  if (_Registered303) {
     return;
   }
-  _Registered302 = true;
+  _Registered303 = true;
   Scene.prototype.createDefaultLight = function(replace = false) {
     if (replace) {
       if (this.lights) {
@@ -212345,12 +214464,12 @@ var VideoTexture = (() => {
       Object.defineProperty(_a, Symbol.metadata, { enumerable: true, configurable: true, writable: true, value: _metadata });
   })(), _a;
 })();
-var _Registered303 = false;
+var _Registered304 = false;
 function RegisterVideoTexture() {
-  if (_Registered303) {
+  if (_Registered304) {
     return;
   }
-  _Registered303 = true;
+  _Registered304 = true;
   Texture._CreateVideoTexture = (name, src, scene, generateMipMaps = false, invertY = false, samplingMode = Texture.TRILINEAR_SAMPLINGMODE, settings = {}, onError, format = 5) => {
     return new VideoTexture(name, src, scene, generateMipMaps, invertY, samplingMode, settings, onError, format);
   };
@@ -212504,12 +214623,12 @@ class EffectLayerSceneComponent {
     }
   }
 }
-var _Registered304 = false;
+var _Registered305 = false;
 function RegisterEffectLayerSceneComponent(effectLayerClass) {
-  if (_Registered304) {
+  if (_Registered305) {
     return;
   }
-  _Registered304 = true;
+  _Registered305 = true;
   AddParser(SceneComponentConstants.NAME_EFFECTLAYER, (parsedData, scene, container, rootUrl) => {
     if (parsedData.effectLayers) {
       if (!container.effectLayers) {
@@ -213132,12 +215251,12 @@ var GlowLayer = (() => {
       Object.defineProperty(_a, Symbol.metadata, { enumerable: true, configurable: true, writable: true, value: _metadata });
   })(), _a.DefaultBlurKernelSize = 32, _a.DefaultTextureRatio = 0.5, _a;
 })();
-var _Registered305 = false;
+var _Registered306 = false;
 function RegisterGlowLayer() {
-  if (_Registered305) {
+  if (_Registered306) {
     return;
   }
-  _Registered305 = true;
+  _Registered306 = true;
   Scene.prototype.getGlowLayerByName = function(name) {
     for (let index = 0;index < this.effectLayers?.length; index++) {
       if (this.effectLayers[index].name === name && this.effectLayers[index].getEffectName() === GlowLayer.EffectName) {
@@ -213498,12 +215617,12 @@ var HighlightLayer = (() => {
       Object.defineProperty(_a, Symbol.metadata, { enumerable: true, configurable: true, writable: true, value: _metadata });
   })(), _a.EffectName = "HighlightLayer", _a;
 })();
-var _Registered306 = false;
+var _Registered307 = false;
 function RegisterHighlightLayer() {
-  if (_Registered306) {
+  if (_Registered307) {
     return;
   }
-  _Registered306 = true;
+  _Registered307 = true;
   Scene.prototype.getHighlightLayerByName = function(name) {
     for (let index = 0;index < this.effectLayers?.length; index++) {
       if (this.effectLayers[index].name === name && this.effectLayers[index].getEffectName() === HighlightLayer.EffectName) {
@@ -213743,12 +215862,12 @@ var SelectionOutlineLayer = (() => {
       Object.defineProperty(_a, Symbol.metadata, { enumerable: true, configurable: true, writable: true, value: _metadata });
   })(), _a;
 })();
-var _Registered307 = false;
+var _Registered308 = false;
 function RegisterSelectionOutlineLayer() {
-  if (_Registered307) {
+  if (_Registered308) {
     return;
   }
-  _Registered307 = true;
+  _Registered308 = true;
   Scene.prototype.getSelectionOutlineLayerByName = function(name) {
     for (let index = 0;index < this.effectLayers?.length; index++) {
       if (this.effectLayers[index].name === name && this.effectLayers[index].getEffectName() === SelectionOutlineLayer.EffectName) {
@@ -214172,12 +216291,12 @@ class LensFlareSystemSceneComponent {
     }
   }
 }
-var _Registered308 = false;
+var _Registered309 = false;
 function RegisterLensFlareSystemSceneComponent(lensFlareSystemClass) {
-  if (_Registered308) {
+  if (_Registered309) {
     return;
   }
-  _Registered308 = true;
+  _Registered309 = true;
   AddParser(SceneComponentConstants.NAME_LENSFLARESYSTEM, (parsedData, scene, container, rootUrl) => {
     if (parsedData.lensFlareSystems !== undefined && parsedData.lensFlareSystems !== null) {
       if (!container.lensFlareSystems) {
@@ -214619,12 +216738,12 @@ var PointLight = (() => {
       Object.defineProperty(_a, Symbol.metadata, { enumerable: true, configurable: true, writable: true, value: _metadata });
   })(), _a;
 })();
-var _Registered309 = false;
+var _Registered310 = false;
 function RegisterPointLight() {
-  if (_Registered309) {
+  if (_Registered310) {
     return;
   }
-  _Registered309 = true;
+  _Registered310 = true;
   Node2.AddNodeConstructor("Light_Type_0", (name, scene) => {
     return () => new PointLight(name, Vector3.Zero(), scene);
   });
@@ -214907,12 +217026,12 @@ var RectAreaLight = (() => {
       Object.defineProperty(_a, Symbol.metadata, { enumerable: true, configurable: true, writable: true, value: _metadata });
   })(), _a;
 })();
-var _Registered310 = false;
+var _Registered311 = false;
 function RegisterRectAreaLight() {
-  if (_Registered310) {
+  if (_Registered311) {
     return;
   }
-  _Registered310 = true;
+  _Registered311 = true;
   Node2.AddNodeConstructor("Light_Type_4", (name, scene) => {
     return () => new RectAreaLight(name, Vector3.Zero(), 1, 1, scene);
   });
@@ -214970,12 +217089,12 @@ class ClusteredLightingSceneComponent {
     return ready;
   }
 }
-var _Registered311 = false;
+var _Registered312 = false;
 function RegisterClusteredLightingSceneComponent(clusteredLightContainerClass) {
-  if (_Registered311) {
+  if (_Registered312) {
     return;
   }
-  _Registered311 = true;
+  _Registered312 = true;
   clusteredLightContainerClass._SceneComponentInitialization = (scene) => {
     if (!scene._getComponent(SceneComponentConstants.NAME_CLUSTEREDLIGHTING)) {
       scene._addComponent(new ClusteredLightingSceneComponent(scene));
@@ -215118,12 +217237,12 @@ function TryUpdateBakedVertexAnimationThinInstanceBoundingInfo(mesh, vectors, ap
   mesh._updateBoundingInfo();
   return true;
 }
-var _Registered312 = false;
+var _Registered313 = false;
 function RegisterThinInstanceMesh() {
-  if (_Registered312) {
+  if (_Registered313) {
     return;
   }
-  _Registered312 = true;
+  _Registered313 = true;
   Mesh.prototype.thinInstanceAdd = function(matrix, refresh = true) {
     if (!this.getScene().getEngine().getCaps().instancedArrays) {
       Logger.Error("Thin Instances are not supported on this device as Instanced Array extension not supported");
@@ -215269,18 +217388,19 @@ function RegisterThinInstanceMesh() {
     }
   };
   Mesh.prototype.thinInstanceBufferUpdated = function(kind) {
+    const instancesCount = this._thinInstanceDataStorage.instancesCount || undefined;
     if (kind === "matrix") {
       if (this.thinInstanceAllowAutomaticStaticBufferRecreation && this._thinInstanceDataStorage.matrixBuffer && !this._thinInstanceDataStorage.matrixBuffer.isUpdatable()) {
         this._thinInstanceRecreateBuffer(kind);
       }
-      this._thinInstanceDataStorage.matrixBuffer?.updateDirectly(this._thinInstanceDataStorage.matrixData, 0, this._thinInstanceDataStorage.instancesCount);
+      this._thinInstanceDataStorage.matrixBuffer?.updateDirectly(this._thinInstanceDataStorage.matrixData, 0, instancesCount);
     } else if (kind === "previousMatrix") {
       if (this.thinInstanceAllowAutomaticStaticBufferRecreation && this._thinInstanceDataStorage.previousMatrixBuffer && !this._thinInstanceDataStorage.previousMatrixBuffer.isUpdatable()) {
         this._thinInstanceRecreateBuffer(kind);
       }
-      this._thinInstanceDataStorage.previousMatrixBuffer?.updateDirectly(this._thinInstanceDataStorage.previousMatrixData, 0, this._thinInstanceDataStorage.instancesCount);
+      this._thinInstanceDataStorage.previousMatrixBuffer?.updateDirectly(this._thinInstanceDataStorage.previousMatrixData, 0, instancesCount);
     } else if (kind === "splatIndex") {
-      this._thinInstanceDataStorage.matrixBuffer?.updateDirectly(this._userThinInstanceBuffersStorage.data[kind], 0, this._thinInstanceDataStorage.instancesCount);
+      this._thinInstanceDataStorage.matrixBuffer?.updateDirectly(this._userThinInstanceBuffersStorage.data[kind], 0, instancesCount);
     } else {
       if (kind === VertexBuffer.ColorKind) {
         kind = VertexBuffer.ColorInstanceKind;
@@ -215906,12 +218026,12 @@ var ClusteredLightContainer = (() => {
     throw _WarnImport("ClusteredLightingSceneComponent");
   }, _a;
 })();
-var _Registered313 = false;
+var _Registered314 = false;
 function RegisterClusteredLightContainer() {
-  if (_Registered313) {
+  if (_Registered314) {
     return;
   }
-  _Registered313 = true;
+  _Registered314 = true;
   Node2.AddNodeConstructor("Light_Type_5", (name, scene) => {
     return () => new ClusteredLightContainer(name, [], scene);
   });
@@ -216162,12 +218282,12 @@ class DefaultLoadingScreen {
 }
 DefaultLoadingScreen.DefaultLogoUrl = "";
 DefaultLoadingScreen.DefaultSpinnerUrl = "";
-var _Registered314 = false;
+var _Registered315 = false;
 function RegisterLoadingScreen() {
-  if (_Registered314) {
+  if (_Registered315) {
     return;
   }
-  _Registered314 = true;
+  _Registered315 = true;
   RegisterAbstractEngineLoadingScreen();
   AbstractEngine.DefaultLoadingScreenFactory = (canvas) => {
     return new DefaultLoadingScreen(canvas);
@@ -216355,6 +218475,12 @@ class HDRIrradianceFiltering {
     this._engine.updateTextureWrappingMode(rtWrapper.texture, 0, 0, 0);
     return rtWrapper;
   }
+  _rebuildRenderTargetStorage(size) {
+    const rtWrapper = this._createRenderTarget(size);
+    const proxy = rtWrapper.texture;
+    rtWrapper.dispose(true);
+    return { proxy, isReady: true, isAsync: false };
+  }
   _prefilterInternal(texture) {
     const width = texture.getSize().width;
     const mipmapsCount = ILog2(width);
@@ -216391,6 +218517,8 @@ class HDRIrradianceFiltering {
     effect.setTexture("inputTexture", null);
     effect.setTexture("icdfTexture", null);
     const irradianceTexture = new BaseTexture(texture.getScene(), outputTexture.texture);
+    outputTexture.texture.onRebuildCallback = () => this._rebuildRenderTargetStorage(irradianceSize);
+    outputTexture.dispose(true);
     irradianceTexture.name = texture.name + "_irradiance";
     irradianceTexture.displayName = texture.name + "_irradiance";
     irradianceTexture.gammaSpace = false;
@@ -216757,12 +218885,12 @@ class HDRCubeTexture extends EnvCubeTexture {
     return texture;
   }
 }
-var _Registered315 = false;
+var _Registered316 = false;
 function RegisterHdrCubeTexture() {
-  if (_Registered315) {
+  if (_Registered316) {
     return;
   }
-  _Registered315 = true;
+  _Registered316 = true;
   RegisterClass("BABYLON.HDRCubeTexture", HDRCubeTexture);
 }
 
@@ -217692,7 +219820,7 @@ var ReflectionProbe = (() => {
       Object.defineProperty(_a, Symbol.metadata, { enumerable: true, configurable: true, writable: true, value: _metadata });
   })(), _a;
 })();
-var _Registered316 = false;
+var _Registered317 = false;
 function ReflectionProbeParse(parsedReflectionProbe, scene, rootUrl) {
   let reflectionProbe = null;
   if (scene.reflectionProbes) {
@@ -217715,10 +219843,10 @@ function ReflectionProbeParse(parsedReflectionProbe, scene, rootUrl) {
   return reflectionProbe;
 }
 function RegisterReflectionProbe() {
-  if (_Registered316) {
+  if (_Registered317) {
     return;
   }
-  _Registered316 = true;
+  _Registered317 = true;
   ReflectionProbe.Parse = ReflectionProbeParse;
   Scene.prototype.removeReflectionProbe = function(toRemove) {
     if (!this.reflectionProbes) {
@@ -218073,12 +220201,12 @@ class SpriteSceneComponent {
     return pickResult;
   }
 }
-var _Registered317 = false;
+var _Registered318 = false;
 function RegisterSpriteSceneComponent() {
-  if (_Registered317) {
+  if (_Registered318) {
     return;
   }
-  _Registered317 = true;
+  _Registered318 = true;
   Object.defineProperty(Scene.prototype, "onNewSpriteManagerAddedObservable", {
     get: function() {
       if (!this.isDisposed && !this._onNewSpriteManagerAddedObservable) {
@@ -219985,12 +222113,12 @@ class CannonJSPlugin {
     }
   }
 }
-var _Registered318 = false;
+var _Registered319 = false;
 function RegisterCannonJSPlugin() {
-  if (_Registered318) {
+  if (_Registered319) {
     return;
   }
-  _Registered318 = true;
+  _Registered319 = true;
   PhysicsEngine.DefaultPluginFactory = () => {
     return new CannonJSPlugin;
   };
@@ -222024,12 +224152,12 @@ Postprocesses:` : "";
   }
   return container;
 };
-var _Registered319 = false;
+var _Registered320 = false;
 function RegisterBabylonFileLoader() {
-  if (_Registered319) {
+  if (_Registered320) {
     return;
   }
-  _Registered319 = true;
+  _Registered320 = true;
   RegisterCamera();
   RegisterTexture();
   RegisterCubeTexture();
@@ -222554,7 +224682,7 @@ class FresnelParameters {
     };
   }
 }
-var _Registered320 = false;
+var _Registered321 = false;
 function FresnelParametersParse(parsedFresnelParameters) {
   return new FresnelParameters({
     isEnabled: parsedFresnelParameters.isEnabled,
@@ -222565,10 +224693,10 @@ function FresnelParametersParse(parsedFresnelParameters) {
   });
 }
 function RegisterFresnelParameters() {
-  if (_Registered320) {
+  if (_Registered321) {
     return;
   }
-  _Registered320 = true;
+  _Registered321 = true;
   FresnelParameters.Parse = FresnelParametersParse;
   SerializationHelper._FresnelParametersParser = FresnelParametersParse;
 }
@@ -222594,7 +224722,7 @@ init_tslib_es6();
 init_decorators();
 init_math_color_pure();
 var PBRBaseSimpleMaterial = (() => {
-  var _a, _PBRBaseSimpleMaterial_maxSimultaneousLights_accessor_storage, _PBRBaseSimpleMaterial_disableLighting_accessor_storage, _PBRBaseSimpleMaterial_environmentTexture_accessor_storage, _PBRBaseSimpleMaterial_invertNormalMapX_accessor_storage, _PBRBaseSimpleMaterial_invertNormalMapY_accessor_storage, _PBRBaseSimpleMaterial_normalTexture_accessor_storage, _PBRBaseSimpleMaterial_emissiveColor_accessor_storage, _PBRBaseSimpleMaterial_emissiveTexture_accessor_storage, _PBRBaseSimpleMaterial_occlusionStrength_accessor_storage, _PBRBaseSimpleMaterial_occlusionTexture_accessor_storage, _PBRBaseSimpleMaterial_alphaCutOff_accessor_storage, _PBRBaseSimpleMaterial_lightmapTexture_accessor_storage, _PBRBaseSimpleMaterial_useLightmapAsShadowmap_accessor_storage;
+  var _a, _PBRBaseSimpleMaterial_maxSimultaneousLights_accessor_storage, _PBRBaseSimpleMaterial_disableLighting_accessor_storage, _PBRBaseSimpleMaterial_environmentTexture_accessor_storage, _PBRBaseSimpleMaterial_invertNormalMapX_accessor_storage, _PBRBaseSimpleMaterial_invertNormalMapY_accessor_storage, _PBRBaseSimpleMaterial_normalTexture_accessor_storage, _PBRBaseSimpleMaterial_emissiveColor_accessor_storage, _PBRBaseSimpleMaterial_emissiveTexture_accessor_storage, _PBRBaseSimpleMaterial_occlusionStrength_accessor_storage, _PBRBaseSimpleMaterial_occlusionTexture_accessor_storage, _PBRBaseSimpleMaterial_bentNormalTexture_accessor_storage, _PBRBaseSimpleMaterial_alphaCutOff_accessor_storage, _PBRBaseSimpleMaterial_lightmapTexture_accessor_storage, _PBRBaseSimpleMaterial_useLightmapAsShadowmap_accessor_storage;
   let _classSuper = PBRBaseMaterial;
   let _instanceExtraInitializers = [];
   let _maxSimultaneousLights_decorators;
@@ -222627,6 +224755,9 @@ var PBRBaseSimpleMaterial = (() => {
   let _occlusionTexture_decorators;
   let _occlusionTexture_initializers = [];
   let _occlusionTexture_extraInitializers = [];
+  let _bentNormalTexture_decorators;
+  let _bentNormalTexture_initializers = [];
+  let _bentNormalTexture_extraInitializers = [];
   let _alphaCutOff_decorators;
   let _alphaCutOff_initializers = [];
   let _alphaCutOff_extraInitializers = [];
@@ -222698,6 +224829,12 @@ var PBRBaseSimpleMaterial = (() => {
     set occlusionTexture(value) {
       __classPrivateFieldSet(this, _PBRBaseSimpleMaterial_occlusionTexture_accessor_storage, value, "f");
     }
+    get bentNormalTexture() {
+      return __classPrivateFieldGet(this, _PBRBaseSimpleMaterial_bentNormalTexture_accessor_storage, "f");
+    }
+    set bentNormalTexture(value) {
+      __classPrivateFieldSet(this, _PBRBaseSimpleMaterial_bentNormalTexture_accessor_storage, value, "f");
+    }
     get alphaCutOff() {
       return __classPrivateFieldGet(this, _PBRBaseSimpleMaterial_alphaCutOff_accessor_storage, "f");
     }
@@ -222739,7 +224876,8 @@ var PBRBaseSimpleMaterial = (() => {
       _PBRBaseSimpleMaterial_emissiveTexture_accessor_storage.set(this, (__runInitializers(this, _emissiveColor_extraInitializers), __runInitializers(this, _emissiveTexture_initializers, undefined)));
       _PBRBaseSimpleMaterial_occlusionStrength_accessor_storage.set(this, (__runInitializers(this, _emissiveTexture_extraInitializers), __runInitializers(this, _occlusionStrength_initializers, 1)));
       _PBRBaseSimpleMaterial_occlusionTexture_accessor_storage.set(this, (__runInitializers(this, _occlusionStrength_extraInitializers), __runInitializers(this, _occlusionTexture_initializers, undefined)));
-      _PBRBaseSimpleMaterial_alphaCutOff_accessor_storage.set(this, (__runInitializers(this, _occlusionTexture_extraInitializers), __runInitializers(this, _alphaCutOff_initializers, undefined)));
+      _PBRBaseSimpleMaterial_bentNormalTexture_accessor_storage.set(this, (__runInitializers(this, _occlusionTexture_extraInitializers), __runInitializers(this, _bentNormalTexture_initializers, undefined)));
+      _PBRBaseSimpleMaterial_alphaCutOff_accessor_storage.set(this, (__runInitializers(this, _bentNormalTexture_extraInitializers), __runInitializers(this, _alphaCutOff_initializers, undefined)));
       _PBRBaseSimpleMaterial_lightmapTexture_accessor_storage.set(this, (__runInitializers(this, _alphaCutOff_extraInitializers), __runInitializers(this, _lightmapTexture_initializers, undefined)));
       _PBRBaseSimpleMaterial_useLightmapAsShadowmap_accessor_storage.set(this, (__runInitializers(this, _lightmapTexture_extraInitializers), __runInitializers(this, _useLightmapAsShadowmap_initializers, false)));
       __runInitializers(this, _useLightmapAsShadowmap_extraInitializers);
@@ -222749,7 +224887,7 @@ var PBRBaseSimpleMaterial = (() => {
     getClassName() {
       return "PBRBaseSimpleMaterial";
     }
-  }, _PBRBaseSimpleMaterial_maxSimultaneousLights_accessor_storage = new WeakMap, _PBRBaseSimpleMaterial_disableLighting_accessor_storage = new WeakMap, _PBRBaseSimpleMaterial_environmentTexture_accessor_storage = new WeakMap, _PBRBaseSimpleMaterial_invertNormalMapX_accessor_storage = new WeakMap, _PBRBaseSimpleMaterial_invertNormalMapY_accessor_storage = new WeakMap, _PBRBaseSimpleMaterial_normalTexture_accessor_storage = new WeakMap, _PBRBaseSimpleMaterial_emissiveColor_accessor_storage = new WeakMap, _PBRBaseSimpleMaterial_emissiveTexture_accessor_storage = new WeakMap, _PBRBaseSimpleMaterial_occlusionStrength_accessor_storage = new WeakMap, _PBRBaseSimpleMaterial_occlusionTexture_accessor_storage = new WeakMap, _PBRBaseSimpleMaterial_alphaCutOff_accessor_storage = new WeakMap, _PBRBaseSimpleMaterial_lightmapTexture_accessor_storage = new WeakMap, _PBRBaseSimpleMaterial_useLightmapAsShadowmap_accessor_storage = new WeakMap, (() => {
+  }, _PBRBaseSimpleMaterial_maxSimultaneousLights_accessor_storage = new WeakMap, _PBRBaseSimpleMaterial_disableLighting_accessor_storage = new WeakMap, _PBRBaseSimpleMaterial_environmentTexture_accessor_storage = new WeakMap, _PBRBaseSimpleMaterial_invertNormalMapX_accessor_storage = new WeakMap, _PBRBaseSimpleMaterial_invertNormalMapY_accessor_storage = new WeakMap, _PBRBaseSimpleMaterial_normalTexture_accessor_storage = new WeakMap, _PBRBaseSimpleMaterial_emissiveColor_accessor_storage = new WeakMap, _PBRBaseSimpleMaterial_emissiveTexture_accessor_storage = new WeakMap, _PBRBaseSimpleMaterial_occlusionStrength_accessor_storage = new WeakMap, _PBRBaseSimpleMaterial_occlusionTexture_accessor_storage = new WeakMap, _PBRBaseSimpleMaterial_bentNormalTexture_accessor_storage = new WeakMap, _PBRBaseSimpleMaterial_alphaCutOff_accessor_storage = new WeakMap, _PBRBaseSimpleMaterial_lightmapTexture_accessor_storage = new WeakMap, _PBRBaseSimpleMaterial_useLightmapAsShadowmap_accessor_storage = new WeakMap, (() => {
     const _metadata = typeof Symbol === "function" && Symbol.metadata ? Object.create(_classSuper[Symbol.metadata] ?? null) : undefined;
     _maxSimultaneousLights_decorators = [serialize(), expandToProperty("_markAllSubMeshesAsLightsDirty")];
     _disableLighting_decorators = [serialize(), expandToProperty("_markAllSubMeshesAsLightsDirty")];
@@ -222761,6 +224899,7 @@ var PBRBaseSimpleMaterial = (() => {
     _emissiveTexture_decorators = [serializeAsTexture(), expandToProperty("_markAllSubMeshesAsTexturesDirty")];
     _occlusionStrength_decorators = [serialize(), expandToProperty("_markAllSubMeshesAsTexturesDirty", "_ambientTextureStrength")];
     _occlusionTexture_decorators = [serializeAsTexture(), expandToProperty("_markAllSubMeshesAsTexturesDirty", "_ambientTexture")];
+    _bentNormalTexture_decorators = [serializeAsTexture(), expandToProperty("_markAllSubMeshesAsTexturesDirty")];
     _alphaCutOff_decorators = [serialize(), expandToProperty("_markAllSubMeshesAsTexturesDirty", "_alphaCutOff")];
     _get_doubleSided_decorators = [serialize()];
     _lightmapTexture_decorators = [serializeAsTexture(), expandToProperty("_markAllSubMeshesAsTexturesDirty", null)];
@@ -222795,6 +224934,9 @@ var PBRBaseSimpleMaterial = (() => {
     __esDecorate(_a, null, _occlusionTexture_decorators, { kind: "accessor", name: "occlusionTexture", static: false, private: false, access: { has: (obj) => ("occlusionTexture" in obj), get: (obj) => obj.occlusionTexture, set: (obj, value) => {
       obj.occlusionTexture = value;
     } }, metadata: _metadata }, _occlusionTexture_initializers, _occlusionTexture_extraInitializers);
+    __esDecorate(_a, null, _bentNormalTexture_decorators, { kind: "accessor", name: "bentNormalTexture", static: false, private: false, access: { has: (obj) => ("bentNormalTexture" in obj), get: (obj) => obj.bentNormalTexture, set: (obj, value) => {
+      obj.bentNormalTexture = value;
+    } }, metadata: _metadata }, _bentNormalTexture_initializers, _bentNormalTexture_extraInitializers);
     __esDecorate(_a, null, _alphaCutOff_decorators, { kind: "accessor", name: "alphaCutOff", static: false, private: false, access: { has: (obj) => ("alphaCutOff" in obj), get: (obj) => obj.alphaCutOff, set: (obj, value) => {
       obj.alphaCutOff = value;
     } }, metadata: _metadata }, _alphaCutOff_initializers, _alphaCutOff_extraInitializers);
@@ -222965,12 +225107,12 @@ var PBRMetallicRoughnessMaterial = (() => {
       Object.defineProperty(_a, Symbol.metadata, { enumerable: true, configurable: true, writable: true, value: _metadata });
   })(), _a;
 })();
-var _Registered321 = false;
+var _Registered322 = false;
 function RegisterPbrMetallicRoughnessMaterial() {
-  if (_Registered321) {
+  if (_Registered322) {
     return;
   }
-  _Registered321 = true;
+  _Registered322 = true;
   RegisterImageProcessingConfiguration();
   RegisterClass("BABYLON.PBRMetallicRoughnessMaterial", PBRMetallicRoughnessMaterial);
 }
@@ -223129,12 +225271,12 @@ var PBRSpecularGlossinessMaterial = (() => {
       Object.defineProperty(_a, Symbol.metadata, { enumerable: true, configurable: true, writable: true, value: _metadata });
   })(), _a;
 })();
-var _Registered322 = false;
+var _Registered323 = false;
 function RegisterPbrSpecularGlossinessMaterial() {
-  if (_Registered322) {
+  if (_Registered323) {
     return;
   }
-  _Registered322 = true;
+  _Registered323 = true;
   RegisterImageProcessingConfiguration();
   RegisterClass("BABYLON.PBRSpecularGlossinessMaterial", PBRSpecularGlossinessMaterial);
 }
@@ -223327,7 +225469,7 @@ class ColorGradingTexture extends BaseTexture {
   }
 }
 ColorGradingTexture._NoneEmptyLineRegex = /\S+/;
-var _Registered323 = false;
+var _Registered324 = false;
 function ColorGradingTextureParse(parsedTexture, scene) {
   let texture = null;
   if (parsedTexture.name && !parsedTexture.isRenderTarget) {
@@ -223338,10 +225480,10 @@ function ColorGradingTextureParse(parsedTexture, scene) {
   return texture;
 }
 function RegisterColorGradingTexture() {
-  if (_Registered323) {
+  if (_Registered324) {
     return;
   }
-  _Registered323 = true;
+  _Registered324 = true;
   ColorGradingTexture.Parse = ColorGradingTextureParse;
   RegisterClass("BABYLON.ColorGradingTexture", ColorGradingTexture);
 }
@@ -223393,12 +225535,12 @@ class EXRCubeTexture extends EnvCubeTexture {
     return texture;
   }
 }
-var _Registered324 = false;
+var _Registered325 = false;
 function RegisterExrCubeTexture() {
-  if (_Registered324) {
+  if (_Registered325) {
     return;
   }
-  _Registered324 = true;
+  _Registered325 = true;
   RegisterClass("BABYLON.EXRCubeTexture", EXRCubeTexture);
 }
 // ../../node_modules/@babylonjs/core/Materials/Textures/exrCubeTexture.js
@@ -223515,12 +225657,12 @@ class NoiseProceduralTexture extends ProceduralTexture {
     return texture;
   }
 }
-var _Registered325 = false;
+var _Registered326 = false;
 function RegisterNoiseProceduralTexture() {
-  if (_Registered325) {
+  if (_Registered326) {
     return;
   }
-  _Registered325 = true;
+  _Registered326 = true;
   _EnsureNoiseProceduralTextureShaderAsync();
   RegisterClass("BABYLON.NoiseProceduralTexture", NoiseProceduralTexture);
 }
@@ -223729,12 +225871,12 @@ class GaussianSplattingBlock extends NodeMaterialBlock {
     return this;
   }
 }
-var _Registered326 = false;
+var _Registered327 = false;
 function RegisterGaussianSplattingBlock() {
-  if (_Registered326) {
+  if (_Registered327) {
     return;
   }
-  _Registered326 = true;
+  _Registered327 = true;
   RegisterClass("BABYLON.GaussianSplattingBlock", GaussianSplattingBlock);
 }
 
@@ -223818,12 +225960,12 @@ class GaussianBlock extends NodeMaterialBlock {
     return this;
   }
 }
-var _Registered327 = false;
+var _Registered328 = false;
 function RegisterGaussianBlock() {
-  if (_Registered327) {
+  if (_Registered328) {
     return;
   }
-  _Registered327 = true;
+  _Registered328 = true;
   RegisterClass("BABYLON.GaussianBlock", GaussianBlock);
 }
 
@@ -223873,6 +226015,9 @@ class SplatReaderBlock extends NodeMaterialBlock {
     }
     this._codeIsReady = true;
     this.onCodeIsReadyObservable.notifyObservers(this);
+  }
+  get _bindsMaterialValuesOnly() {
+    return false;
   }
   bind(effect, nodeMaterial, mesh) {
     if (!mesh) {
@@ -223926,12 +226071,12 @@ class SplatReaderBlock extends NodeMaterialBlock {
     return this;
   }
 }
-var _Registered328 = false;
+var _Registered329 = false;
 function RegisterSplatReaderBlock() {
-  if (_Registered328) {
+  if (_Registered329) {
     return;
   }
-  _Registered328 = true;
+  _Registered329 = true;
   RegisterClass("BABYLON.SplatReaderBlock", SplatReaderBlock);
 }
 
@@ -223978,6 +226123,9 @@ class ImageSourceBlock extends NodeMaterialBlock {
     this._dimensionsUniformName = "";
     this.registerOutput("source", NodeMaterialBlockConnectionPointTypes.Object, NodeMaterialBlockTargets.VertexAndFragment, new NodeMaterialConnectionPointCustomObject("source", this, 1, ImageSourceBlock, "ImageSourceBlock"));
     this.registerOutput("dimensions", NodeMaterialBlockConnectionPointTypes.Vector2);
+  }
+  get _bindsMaterialValuesOnly() {
+    return true;
   }
   bind(effect, _nodeMaterial) {
     if (!this.texture) {
@@ -224093,12 +226241,12 @@ class ImageSourceBlock extends NodeMaterialBlock {
   }
 }
 ImageSourceBlock._DefaultTextureByEngine = /* @__PURE__ */ new WeakMap;
-var _Registered329 = false;
+var _Registered330 = false;
 function RegisterImageSourceBlock() {
-  if (_Registered329) {
+  if (_Registered330) {
     return;
   }
-  _Registered329 = true;
+  _Registered330 = true;
   RegisterClass("BABYLON.ImageSourceBlock", ImageSourceBlock);
 }
 
@@ -224182,12 +226330,12 @@ class SmartFilterTextureBlock extends CurrentScreenBlock {
     this.isMainInput = serializationObject.isMainInput;
   }
 }
-var _Registered330 = false;
+var _Registered331 = false;
 function RegisterSmartFilterTextureBlock() {
-  if (_Registered330) {
+  if (_Registered331) {
     return;
   }
-  _Registered330 = true;
+  _Registered331 = true;
   RegisterClass("BABYLON.SmartFilterTextureBlock", SmartFilterTextureBlock);
 }
 
@@ -224209,12 +226357,12 @@ class AddBlock extends BaseMathBlock {
     return this;
   }
 }
-var _Registered331 = false;
+var _Registered332 = false;
 function RegisterAddBlock() {
-  if (_Registered331) {
+  if (_Registered332) {
     return;
   }
-  _Registered331 = true;
+  _Registered332 = true;
   RegisterClass("BABYLON.AddBlock", AddBlock);
 }
 // ../../node_modules/@babylonjs/core/Materials/Node/nodeMaterial.js
@@ -224304,6 +226452,9 @@ class BonesBlock extends NodeMaterialBlock {
       fallbacks.addCPUSkinningFallback(0, mesh);
     }
   }
+  get _bindsMaterialValuesOnly() {
+    return true;
+  }
   bind(effect, nodeMaterial, mesh) {
     BindBonesParameters(mesh, effect);
   }
@@ -224356,12 +226507,12 @@ class BonesBlock extends NodeMaterialBlock {
     return this;
   }
 }
-var _Registered332 = false;
+var _Registered333 = false;
 function RegisterBonesBlock() {
-  if (_Registered332) {
+  if (_Registered333) {
     return;
   }
-  _Registered332 = true;
+  _Registered333 = true;
   RegisterClass("BABYLON.BonesBlock", BonesBlock);
 }
 // ../../node_modules/@babylonjs/core/Materials/Node/Blocks/Vertex/bonesBlock.js
@@ -224507,12 +226658,12 @@ class InstancesBlock extends NodeMaterialBlock {
     return this;
   }
 }
-var _Registered333 = false;
+var _Registered334 = false;
 function RegisterInstancesBlock() {
-  if (_Registered333) {
+  if (_Registered334) {
     return;
   }
-  _Registered333 = true;
+  _Registered334 = true;
   RegisterClass("BABYLON.InstancesBlock", InstancesBlock);
 }
 // ../../node_modules/@babylonjs/core/Materials/Node/Blocks/Vertex/instancesBlock.js
@@ -224666,6 +226817,9 @@ class MorphTargetsBlock extends NodeMaterialBlock {
       return;
     }
     PrepareDefinesForMorphTargets(mesh, defines);
+  }
+  get _bindsMaterialValuesOnly() {
+    return true;
   }
   bind(effect, nodeMaterial, mesh) {
     if (mesh && mesh.morphTargetManager && mesh.morphTargetManager.numInfluencers > 0) {
@@ -224972,12 +227126,12 @@ class MorphTargetsBlock extends NodeMaterialBlock {
     return this;
   }
 }
-var _Registered334 = false;
+var _Registered335 = false;
 function RegisterMorphTargetsBlock() {
-  if (_Registered334) {
+  if (_Registered335) {
     return;
   }
-  _Registered334 = true;
+  _Registered335 = true;
   RegisterClass("BABYLON.MorphTargetsBlock", MorphTargetsBlock);
 }
 // ../../node_modules/@babylonjs/core/Materials/Node/Blocks/Vertex/morphTargetsBlock.js
@@ -225023,6 +227177,9 @@ class LightInformationBlock extends NodeMaterialBlock {
   }
   get shadowDepthRange() {
     return this._outputs[6];
+  }
+  get _bindsMaterialValuesOnly() {
+    return true;
   }
   bind(effect, nodeMaterial, mesh) {
     if (!mesh) {
@@ -225138,12 +227295,12 @@ class LightInformationBlock extends NodeMaterialBlock {
     }
   }
 }
-var _Registered335 = false;
+var _Registered336 = false;
 function RegisterLightInformationBlock() {
-  if (_Registered335) {
+  if (_Registered336) {
     return;
   }
-  _Registered335 = true;
+  _Registered336 = true;
   RegisterClass("BABYLON.LightInformationBlock", LightInformationBlock);
 }
 // ../../node_modules/@babylonjs/core/Materials/Node/Blocks/Vertex/lightInformationBlock.js
@@ -225243,6 +227400,9 @@ var ImageProcessingBlock = (() => {
         nodeMaterial.imageProcessingConfiguration.prepareDefines(defines);
       }
     }
+    get _bindsMaterialValuesOnly() {
+      return true;
+    }
     bind(effect, nodeMaterial, mesh) {
       if (!mesh) {
         return;
@@ -225338,12 +227498,12 @@ var ImageProcessingBlock = (() => {
       Object.defineProperty(_a, Symbol.metadata, { enumerable: true, configurable: true, writable: true, value: _metadata });
   })(), _a;
 })();
-var _Registered336 = false;
+var _Registered337 = false;
 function RegisterImageProcessingBlock() {
-  if (_Registered336) {
+  if (_Registered337) {
     return;
   }
-  _Registered336 = true;
+  _Registered337 = true;
   RegisterClass("BABYLON.ImageProcessingBlock", ImageProcessingBlock);
 }
 // ../../node_modules/@babylonjs/core/Materials/Node/Blocks/Fragment/imageProcessingBlock.js
@@ -225480,12 +227640,12 @@ class TBNBlock extends NodeMaterialBlock {
     return this;
   }
 }
-var _Registered337 = false;
+var _Registered338 = false;
 function RegisterTBNBlock() {
-  if (_Registered337) {
+  if (_Registered338) {
     return;
   }
-  _Registered337 = true;
+  _Registered338 = true;
   RegisterClass("BABYLON.TBNBlock", TBNBlock);
 }
 
@@ -225603,6 +227763,9 @@ var PerturbNormalBlock = (() => {
       defines.setValue("PARALLAX_RHS", nodeMaterial.getScene().useRightHandedSystem, true);
       defines.setValue("PARALLAXOCCLUSION", this.useParallaxOcclusion, true);
       defines.setValue("OBJECTSPACE_NORMALMAP", this.useObjectSpaceNormalMap, true);
+    }
+    get _bindsMaterialValuesOnly() {
+      return true;
     }
     bind(effect, nodeMaterial, mesh) {
       if (nodeMaterial.getScene()._mirroredCameraPosition) {
@@ -225833,12 +227996,12 @@ vec2 parallaxOcclusion(vec3 vViewDirCoT, vec3 vNormalCoT, vec2 texCoord, float p
       Object.defineProperty(_a, Symbol.metadata, { enumerable: true, configurable: true, writable: true, value: _metadata });
   })(), _a;
 })();
-var _Registered338 = false;
+var _Registered339 = false;
 function RegisterPerturbNormalBlock() {
-  if (_Registered338) {
+  if (_Registered339) {
     return;
   }
-  _Registered338 = true;
+  _Registered339 = true;
   RegisterClass("BABYLON.PerturbNormalBlock", PerturbNormalBlock);
 }
 // ../../node_modules/@babylonjs/core/Materials/Node/Blocks/Fragment/perturbNormalBlock.js
@@ -225872,12 +228035,12 @@ class DiscardBlock extends NodeMaterialBlock {
     return this;
   }
 }
-var _Registered339 = false;
+var _Registered340 = false;
 function RegisterDiscardBlock() {
-  if (_Registered339) {
+  if (_Registered340) {
     return;
   }
-  _Registered339 = true;
+  _Registered340 = true;
   RegisterClass("BABYLON.DiscardBlock", DiscardBlock);
 }
 // ../../node_modules/@babylonjs/core/Materials/Node/Blocks/Fragment/discardBlock.js
@@ -225908,12 +228071,12 @@ class FrontFacingBlock extends NodeMaterialBlock {
     return this;
   }
 }
-var _Registered340 = false;
+var _Registered341 = false;
 function RegisterFrontFacingBlock() {
-  if (_Registered340) {
+  if (_Registered341) {
     return;
   }
-  _Registered340 = true;
+  _Registered341 = true;
   RegisterClass("BABYLON.FrontFacingBlock", FrontFacingBlock);
 }
 // ../../node_modules/@babylonjs/core/Materials/Node/Blocks/Fragment/frontFacingBlock.js
@@ -225964,12 +228127,12 @@ class DerivativeBlock extends NodeMaterialBlock {
     return this;
   }
 }
-var _Registered341 = false;
+var _Registered342 = false;
 function RegisterDerivativeBlock() {
-  if (_Registered341) {
+  if (_Registered342) {
     return;
   }
-  _Registered341 = true;
+  _Registered342 = true;
   RegisterClass("BABYLON.DerivativeBlock", DerivativeBlock);
 }
 // ../../node_modules/@babylonjs/core/Materials/Node/Blocks/Fragment/derivativeBlock.js
@@ -226033,12 +228196,12 @@ class FragCoordBlock extends NodeMaterialBlock {
     return this;
   }
 }
-var _Registered342 = false;
+var _Registered343 = false;
 function RegisterFragCoordBlock() {
-  if (_Registered342) {
+  if (_Registered343) {
     return;
   }
-  _Registered342 = true;
+  _Registered343 = true;
   RegisterClass("BABYLON.FragCoordBlock", FragCoordBlock);
 }
 // ../../node_modules/@babylonjs/core/Materials/Node/Blocks/Fragment/fragCoordBlock.js
@@ -226122,12 +228285,12 @@ class ScreenSpaceBlock extends NodeMaterialBlock {
     return this;
   }
 }
-var _Registered343 = false;
+var _Registered344 = false;
 function RegisterScreenSpaceBlock() {
-  if (_Registered343) {
+  if (_Registered344) {
     return;
   }
-  _Registered343 = true;
+  _Registered344 = true;
   RegisterClass("BABYLON.ScreenSpaceBlock", ScreenSpaceBlock);
 }
 // ../../node_modules/@babylonjs/core/Materials/Node/Blocks/Fragment/screenSpaceBlock.js
@@ -226217,12 +228380,12 @@ class TwirlBlock extends NodeMaterialBlock {
     return this;
   }
 }
-var _Registered344 = false;
+var _Registered345 = false;
 function RegisterTwirlBlock() {
-  if (_Registered344) {
+  if (_Registered345) {
     return;
   }
-  _Registered344 = true;
+  _Registered345 = true;
   RegisterClass("BABYLON.TwirlBlock", TwirlBlock);
 }
 // ../../node_modules/@babylonjs/core/Materials/Node/Blocks/Fragment/twirlBlock.js
@@ -226367,12 +228530,12 @@ var HeightToNormalBlock = (() => {
       Object.defineProperty(_a, Symbol.metadata, { enumerable: true, configurable: true, writable: true, value: _metadata });
   })(), _a;
 })();
-var _Registered345 = false;
+var _Registered346 = false;
 function RegisterHeightToNormalBlock() {
-  if (_Registered345) {
+  if (_Registered346) {
     return;
   }
-  _Registered345 = true;
+  _Registered346 = true;
   RegisterClass("BABYLON.HeightToNormalBlock", HeightToNormalBlock);
 }
 // ../../node_modules/@babylonjs/core/Materials/Node/Blocks/Fragment/heightToNormalBlock.js
@@ -226422,12 +228585,12 @@ class FragDepthBlock extends NodeMaterialBlock {
     return this;
   }
 }
-var _Registered346 = false;
+var _Registered347 = false;
 function RegisterFragDepthBlock() {
-  if (_Registered346) {
+  if (_Registered347) {
     return;
   }
-  _Registered346 = true;
+  _Registered347 = true;
   RegisterClass("BABYLON.FragDepthBlock", FragDepthBlock);
 }
 // ../../node_modules/@babylonjs/core/Materials/Node/Blocks/Fragment/fragDepthBlock.js
@@ -226553,12 +228716,12 @@ class ShadowMapBlock extends NodeMaterialBlock {
     return this;
   }
 }
-var _Registered347 = false;
+var _Registered348 = false;
 function RegisterShadowMapBlock() {
-  if (_Registered347) {
+  if (_Registered348) {
     return;
   }
-  _Registered347 = true;
+  _Registered348 = true;
   RegisterClass("BABYLON.ShadowMapBlock", ShadowMapBlock);
 }
 // ../../node_modules/@babylonjs/core/Materials/Node/Blocks/Fragment/shadowMapBlock.js
@@ -226784,12 +228947,12 @@ class PrePassOutputBlock extends NodeMaterialBlock {
     return this;
   }
 }
-var _Registered348 = false;
+var _Registered349 = false;
 function RegisterPrePassOutputBlock() {
-  if (_Registered348) {
+  if (_Registered349) {
     return;
   }
-  _Registered348 = true;
+  _Registered349 = true;
   RegisterClass("BABYLON.PrePassOutputBlock", PrePassOutputBlock);
 }
 // ../../node_modules/@babylonjs/core/Materials/Node/Blocks/Fragment/prePassOutputBlock.js
@@ -226832,6 +228995,9 @@ var AmbientOcclusionBlock = (() => {
     }
     get occlusion() {
       return this._outputs[0];
+    }
+    get _bindsMaterialValuesOnly() {
+      return true;
     }
     bind(effect) {
       if (!this._randomTexture) {
@@ -227038,12 +229204,12 @@ var AmbientOcclusionBlock = (() => {
       Object.defineProperty(_a, Symbol.metadata, { enumerable: true, configurable: true, writable: true, value: _metadata });
   })(), _a;
 })();
-var _Registered349 = false;
+var _Registered350 = false;
 function RegisterAmbientOcclusionBlock() {
-  if (_Registered349) {
+  if (_Registered350) {
     return;
   }
-  _Registered349 = true;
+  _Registered350 = true;
   RegisterClass("BABYLON.AmbientOcclusionBlock", AmbientOcclusionBlock);
 }
 // ../../node_modules/@babylonjs/core/Materials/Node/Blocks/Fragment/ambientOcclusionBlock.js
@@ -227139,6 +229305,9 @@ class FogBlock extends NodeMaterialBlock {
     const scene = mesh.getScene();
     defines.setValue("FOG", nodeMaterial.fogEnabled && GetFogState(mesh, scene));
   }
+  get _bindsMaterialValuesOnly() {
+    return true;
+  }
   bind(effect, nodeMaterial, mesh) {
     if (!mesh) {
       return;
@@ -227200,12 +229369,12 @@ ${state._declareOutput(output)} =  ${color.associatedVariableName}.rgb;
     return this;
   }
 }
-var _Registered350 = false;
+var _Registered351 = false;
 function RegisterFogBlock() {
-  if (_Registered350) {
+  if (_Registered351) {
     return;
   }
-  _Registered350 = true;
+  _Registered351 = true;
   RegisterClass("BABYLON.FogBlock", FogBlock);
 }
 // ../../node_modules/@babylonjs/core/Materials/Node/Blocks/Dual/fogBlock.js
@@ -227369,6 +229538,9 @@ var LightBlock = (() => {
         const onlyUpdateBuffersList = state.uniforms.indexOf("vLightData" + lightIndex) >= 0;
         PrepareUniformsAndSamplersForLight(lightIndex, state.uniforms, state.samplers, defines["PROJECTEDLIGHTTEXTURE" + lightIndex], uniformBuffers, onlyUpdateBuffersList, defines["IESLIGHTTEXTURE" + lightIndex], defines["CLUSTLIGHT" + lightIndex], defines["RECTAREALIGHTEMISSIONTEXTURE" + lightIndex], state.shaderLanguage === 1, !!defines["SHADOWCSMUBO" + lightIndex]);
       }
+    }
+    get _bindsMaterialValuesOnly() {
+      return !this.light;
     }
     bind(effect, nodeMaterial, mesh) {
       if (!mesh) {
@@ -227580,12 +229752,12 @@ var LightBlock = (() => {
       Object.defineProperty(_a, Symbol.metadata, { enumerable: true, configurable: true, writable: true, value: _metadata });
   })(), _a;
 })();
-var _Registered351 = false;
+var _Registered352 = false;
 function RegisterLightBlock() {
-  if (_Registered351) {
+  if (_Registered352) {
     return;
   }
-  _Registered351 = true;
+  _Registered352 = true;
   RegisterClass("BABYLON.LightBlock", LightBlock);
 }
 // ../../node_modules/@babylonjs/core/Materials/Node/Blocks/Dual/lightBlock.js
@@ -227686,6 +229858,7 @@ class TextureBlock extends NodeMaterialBlock {
   }
   constructor(name, fragmentOnly = false) {
     super(name, fragmentOnly ? NodeMaterialBlockTargets.Fragment : NodeMaterialBlockTargets.VertexAndFragment);
+    this._conversionDefinesData = null;
     this._convertToGammaSpace = false;
     this._convertToLinearSpace = false;
     this.disableLevelMultiplication = false;
@@ -227857,6 +230030,9 @@ class TextureBlock extends NodeMaterialBlock {
     }
     return true;
   }
+  get _bindsMaterialValuesOnly() {
+    return true;
+  }
   bind(effect) {
     if (this._isSourcePrePass) {
       effect.setFloat(this._textureInfoName, 1);
@@ -227913,6 +230089,7 @@ class TextureBlock extends NodeMaterialBlock {
     if (!this._outputs.some((o) => o.isConnectedInVertexShader)) {
       return;
     }
+    state._emitFunctionFromInclude("helperFunctions", `//${this.name}`);
     this._writeTextureRead(state, true);
     for (const output of this._outputs) {
       if (output.hasEndpoints && output.name !== "level") {
@@ -227979,12 +230156,10 @@ class TextureBlock extends NodeMaterialBlock {
   }
   _generateConversionCode(state, output, swizzle) {
     if (swizzle !== "a") {
-      if (!this.texture || !this.texture.gammaSpace) {
-        state.compilationString += `#ifdef ${this._linearDefineName}
-                    ${output.associatedVariableName} = toGammaSpace(${output.associatedVariableName});
-                    #endif
-                `;
-      }
+      state.compilationString += `#ifdef ${this._linearDefineName}
+                ${output.associatedVariableName} = ${state._toGammaSpace(output)};
+                #endif
+            `;
       state.compilationString += `#ifdef ${this._gammaDefineName}
                 ${output.associatedVariableName} = ${state._toLinearSpace(output)};
                 #endif
@@ -228024,8 +230199,11 @@ class TextureBlock extends NodeMaterialBlock {
     }
     if (state.target === NodeMaterialBlockTargets.Vertex || this._fragmentOnly || state.target === NodeMaterialBlockTargets.Fragment) {
       this._tempTextureRead = state._getFreeVariableName("tempTextureRead");
-      this._linearDefineName = state._getFreeDefineName("ISLINEAR");
-      this._gammaDefineName = state._getFreeDefineName("ISGAMMA");
+      if (this._conversionDefinesData !== state.sharedData) {
+        this._conversionDefinesData = state.sharedData;
+        this._linearDefineName = state._getFreeDefineName("ISLINEAR");
+        this._gammaDefineName = state._getFreeDefineName("ISGAMMA");
+      }
     }
     if (!this._isMixed && state.target === NodeMaterialBlockTargets.Fragment || this._isMixed && state.target === NodeMaterialBlockTargets.Vertex) {
       if (!this._imageSource) {
@@ -228137,12 +230315,12 @@ class TextureBlock extends NodeMaterialBlock {
   }
 }
 TextureBlock._DefaultTextureByEngine = /* @__PURE__ */ new WeakMap;
-var _Registered352 = false;
+var _Registered353 = false;
 function RegisterTextureBlock() {
-  if (_Registered352) {
+  if (_Registered353) {
     return;
   }
-  _Registered352 = true;
+  _Registered353 = true;
   RegisterClass("BABYLON.TextureBlock", TextureBlock);
 }
 // ../../node_modules/@babylonjs/core/Materials/Node/Blocks/Dual/textureBlock.js
@@ -228266,6 +230444,9 @@ var ReflectionTextureBaseBlock = (() => {
       if (texture && !texture.isReadyOrNotBlocking()) {
         return false;
       }
+      return true;
+    }
+    get _bindsMaterialValuesOnly() {
       return true;
     }
     bind(effect, nodeMaterial, mesh, _subMesh) {
@@ -228548,12 +230729,12 @@ var ReflectionTextureBaseBlock = (() => {
       Object.defineProperty(_a, Symbol.metadata, { enumerable: true, configurable: true, writable: true, value: _metadata });
   })(), _a;
 })();
-var _Registered353 = false;
+var _Registered354 = false;
 function RegisterReflectionTextureBaseBlock() {
-  if (_Registered353) {
+  if (_Registered354) {
     return;
   }
-  _Registered353 = true;
+  _Registered354 = true;
   RegisterClass("BABYLON.ReflectionTextureBaseBlock", ReflectionTextureBaseBlock);
 }
 // ../../node_modules/@babylonjs/core/Materials/Node/Blocks/Dual/reflectionTextureBaseBlock.js
@@ -228671,12 +230852,12 @@ class ReflectionTextureBlock extends ReflectionTextureBaseBlock {
     return this;
   }
 }
-var _Registered354 = false;
+var _Registered355 = false;
 function RegisterReflectionTextureBlock() {
-  if (_Registered354) {
+  if (_Registered355) {
     return;
   }
-  _Registered354 = true;
+  _Registered355 = true;
   RegisterClass("BABYLON.ReflectionTextureBlock", ReflectionTextureBlock);
 }
 // ../../node_modules/@babylonjs/core/Materials/Node/Blocks/Dual/reflectionTextureBlock.js
@@ -228735,6 +230916,9 @@ var SceneDepthBlock = (() => {
     _getTexture(scene) {
       const depthRenderer = scene.enableDepthRenderer(undefined, this.useNonLinearDepth, this.force32itsFloat, undefined, this.storeCameraSpaceZ);
       return depthRenderer.getDepthMap();
+    }
+    get _bindsMaterialValuesOnly() {
+      return true;
     }
     bind(effect, nodeMaterial) {
       const texture = this._getTexture(nodeMaterial.getScene());
@@ -228890,12 +231074,12 @@ var SceneDepthBlock = (() => {
       Object.defineProperty(_a, Symbol.metadata, { enumerable: true, configurable: true, writable: true, value: _metadata });
   })(), _a;
 })();
-var _Registered355 = false;
+var _Registered356 = false;
 function RegisterSceneDepthBlock() {
-  if (_Registered355) {
+  if (_Registered356) {
     return;
   }
-  _Registered355 = true;
+  _Registered356 = true;
   RegisterClass("BABYLON.SceneDepthBlock", SceneDepthBlock);
 }
 // ../../node_modules/@babylonjs/core/Materials/Node/Blocks/Dual/sceneDepthBlock.js
@@ -228913,6 +231097,9 @@ class DepthSourceBlock extends ImageSourceBlock {
     return this._texture;
   }
   set texture(texture) {}
+  get _bindsMaterialValuesOnly() {
+    return true;
+  }
   bind(effect, nodeMaterial) {
     const scene = nodeMaterial.getScene();
     const renderer = scene.enableDepthRenderer();
@@ -228932,12 +231119,12 @@ class DepthSourceBlock extends ImageSourceBlock {
     return super.serialize(true);
   }
 }
-var _Registered356 = false;
+var _Registered357 = false;
 function RegisterDepthSourceBlock() {
-  if (_Registered356) {
+  if (_Registered357) {
     return;
   }
-  _Registered356 = true;
+  _Registered357 = true;
   RegisterClass("BABYLON.DepthSourceBlock", DepthSourceBlock);
 }
 // ../../node_modules/@babylonjs/core/Materials/Node/Blocks/Dual/depthSourceBlock.js
@@ -229014,6 +231201,9 @@ class ClipPlanesBlock extends NodeMaterialBlock {
     defines.setValue("CLIPPLANE5", useClipPlane5, true);
     defines.setValue("CLIPPLANE6", useClipPlane6, true);
   }
+  get _bindsMaterialValuesOnly() {
+    return true;
+  }
   bind(effect, nodeMaterial, mesh) {
     if (!mesh) {
       return;
@@ -229047,12 +231237,12 @@ class ClipPlanesBlock extends NodeMaterialBlock {
     return this;
   }
 }
-var _Registered357 = false;
+var _Registered358 = false;
 function RegisterClipPlanesBlock() {
-  if (_Registered357) {
+  if (_Registered358) {
     return;
   }
-  _Registered357 = true;
+  _Registered358 = true;
   RegisterClass("BABYLON.ClipPlanesBlock", ClipPlanesBlock);
 }
 // ../../node_modules/@babylonjs/core/Materials/Node/Blocks/Dual/clipPlanesBlock.js
@@ -229209,6 +231399,9 @@ class PrePassTextureBlock extends NodeMaterialBlock {
     }
     return this;
   }
+  get _bindsMaterialValuesOnly() {
+    return true;
+  }
   bind(effect, nodeMaterial) {
     const scene = nodeMaterial.getScene();
     const prePassRenderer = scene.enablePrePassRenderer();
@@ -229239,12 +231432,12 @@ class PrePassTextureBlock extends NodeMaterialBlock {
     }
   }
 }
-var _Registered358 = false;
+var _Registered359 = false;
 function RegisterPrePassTextureBlock() {
-  if (_Registered358) {
+  if (_Registered359) {
     return;
   }
-  _Registered358 = true;
+  _Registered359 = true;
   RegisterClass("BABYLON.PrePassTextureBlock", PrePassTextureBlock);
 }
 // ../../node_modules/@babylonjs/core/Materials/Node/Blocks/Input/prePassTextureBlock.js
@@ -229338,12 +231531,12 @@ class NodeMaterialTeleportInBlock extends NodeMaterialBlock {
     this._endpoints = [];
   }
 }
-var _Registered359 = false;
+var _Registered360 = false;
 function RegisterMaterialsNodeBlocksTeleportTeleportInBlock() {
-  if (_Registered359) {
+  if (_Registered360) {
     return;
   }
-  _Registered359 = true;
+  _Registered360 = true;
   RegisterClass("BABYLON.NodeMaterialTeleportInBlock", NodeMaterialTeleportInBlock);
 }
 // ../../node_modules/@babylonjs/core/Materials/Node/Blocks/Teleport/teleportInBlock.js
@@ -229454,12 +231647,12 @@ class NodeMaterialTeleportOutBlock extends NodeMaterialBlock {
     this._tempEntryPointUniqueId = serializationObject.entryPoint;
   }
 }
-var _Registered360 = false;
+var _Registered361 = false;
 function RegisterMaterialsNodeBlocksTeleportTeleportOutBlock() {
-  if (_Registered360) {
+  if (_Registered361) {
     return;
   }
-  _Registered360 = true;
+  _Registered361 = true;
   RegisterClass("BABYLON.NodeMaterialTeleportOutBlock", NodeMaterialTeleportOutBlock);
 }
 // ../../node_modules/@babylonjs/core/Materials/Node/Blocks/Teleport/teleportOutBlock.js
@@ -229499,12 +231692,12 @@ class ScaleBlock extends NodeMaterialBlock {
     return this;
   }
 }
-var _Registered361 = false;
+var _Registered362 = false;
 function RegisterScaleBlock() {
-  if (_Registered361) {
+  if (_Registered362) {
     return;
   }
-  _Registered361 = true;
+  _Registered362 = true;
   RegisterClass("BABYLON.ScaleBlock", ScaleBlock);
 }
 // ../../node_modules/@babylonjs/core/Materials/Node/Blocks/scaleBlock.js
@@ -229580,12 +231773,12 @@ var ClampBlock = (() => {
       Object.defineProperty(_a, Symbol.metadata, { enumerable: true, configurable: true, writable: true, value: _metadata });
   })(), _a;
 })();
-var _Registered362 = false;
+var _Registered363 = false;
 function RegisterClampBlock() {
-  if (_Registered362) {
+  if (_Registered363) {
     return;
   }
-  _Registered362 = true;
+  _Registered363 = true;
   RegisterClass("BABYLON.ClampBlock", ClampBlock);
 }
 // ../../node_modules/@babylonjs/core/Materials/Node/Blocks/clampBlock.js
@@ -229627,12 +231820,12 @@ class CrossBlock extends NodeMaterialBlock {
     return this;
   }
 }
-var _Registered363 = false;
+var _Registered364 = false;
 function RegisterCrossBlock() {
-  if (_Registered363) {
+  if (_Registered364) {
     return;
   }
-  _Registered363 = true;
+  _Registered364 = true;
   RegisterClass("BABYLON.CrossBlock", CrossBlock);
 }
 // ../../node_modules/@babylonjs/core/Materials/Node/Blocks/crossBlock.js
@@ -229775,12 +231968,12 @@ class CustomBlock extends NodeMaterialBlock {
     return null;
   }
 }
-var _Registered364 = false;
+var _Registered365 = false;
 function RegisterCustomBlock() {
-  if (_Registered364) {
+  if (_Registered365) {
     return;
   }
-  _Registered364 = true;
+  _Registered365 = true;
   RegisterClass("BABYLON.CustomBlock", CustomBlock);
 }
 // ../../node_modules/@babylonjs/core/Materials/Node/Blocks/customBlock.js
@@ -229820,12 +232013,12 @@ class DotBlock extends NodeMaterialBlock {
     return this;
   }
 }
-var _Registered365 = false;
+var _Registered366 = false;
 function RegisterDotBlock() {
-  if (_Registered365) {
+  if (_Registered366) {
     return;
   }
-  _Registered365 = true;
+  _Registered366 = true;
   RegisterClass("BABYLON.DotBlock", DotBlock);
 }
 // ../../node_modules/@babylonjs/core/Materials/Node/Blocks/dotBlock.js
@@ -229864,12 +232057,12 @@ class NormalizeBlock extends NodeMaterialBlock {
     return this;
   }
 }
-var _Registered366 = false;
+var _Registered367 = false;
 function RegisterNormalizeBlock() {
-  if (_Registered366) {
+  if (_Registered367) {
     return;
   }
-  _Registered366 = true;
+  _Registered367 = true;
   RegisterClass("BABYLON.NormalizeBlock", NormalizeBlock);
 }
 // ../../node_modules/@babylonjs/core/Materials/Node/Blocks/normalizeBlock.js
@@ -229997,12 +232190,12 @@ class ColorMergerBlock extends NodeMaterialBlock {
     return codeString;
   }
 }
-var _Registered367 = false;
+var _Registered368 = false;
 function RegisterColorMergerBlock() {
-  if (_Registered367) {
+  if (_Registered368) {
     return;
   }
-  _Registered367 = true;
+  _Registered368 = true;
   RegisterClass("BABYLON.ColorMergerBlock", ColorMergerBlock);
 }
 // ../../node_modules/@babylonjs/core/Materials/Node/Blocks/colorMergerBlock.js
@@ -230129,12 +232322,12 @@ class VectorSplitterBlock extends NodeMaterialBlock {
     return this;
   }
 }
-var _Registered368 = false;
+var _Registered369 = false;
 function RegisterVectorSplitterBlock() {
-  if (_Registered368) {
+  if (_Registered369) {
     return;
   }
-  _Registered368 = true;
+  _Registered369 = true;
   RegisterClass("BABYLON.VectorSplitterBlock", VectorSplitterBlock);
 }
 // ../../node_modules/@babylonjs/core/Materials/Node/Blocks/vectorSplitterBlock.js
@@ -230177,12 +232370,12 @@ class LerpBlock extends NodeMaterialBlock {
     return this;
   }
 }
-var _Registered369 = false;
+var _Registered370 = false;
 function RegisterLerpBlock() {
-  if (_Registered369) {
+  if (_Registered370) {
     return;
   }
-  _Registered369 = true;
+  _Registered370 = true;
   RegisterClass("BABYLON.LerpBlock", LerpBlock);
 }
 // ../../node_modules/@babylonjs/core/Materials/Node/Blocks/lerpBlock.js
@@ -230205,12 +232398,12 @@ class DivideBlock extends BaseMathBlock {
     return this;
   }
 }
-var _Registered370 = false;
+var _Registered371 = false;
 function RegisterDivideBlock() {
-  if (_Registered370) {
+  if (_Registered371) {
     return;
   }
-  _Registered370 = true;
+  _Registered371 = true;
   RegisterClass("BABYLON.DivideBlock", DivideBlock);
 }
 // ../../node_modules/@babylonjs/core/Materials/Node/Blocks/divideBlock.js
@@ -230233,12 +232426,12 @@ class SubtractBlock extends BaseMathBlock {
     return this;
   }
 }
-var _Registered371 = false;
+var _Registered372 = false;
 function RegisterSubtractBlock() {
-  if (_Registered371) {
+  if (_Registered372) {
     return;
   }
-  _Registered371 = true;
+  _Registered372 = true;
   RegisterClass("BABYLON.SubtractBlock", SubtractBlock);
 }
 // ../../node_modules/@babylonjs/core/Materials/Node/Blocks/subtractBlock.js
@@ -230273,12 +232466,12 @@ class StepBlock extends NodeMaterialBlock {
     return this;
   }
 }
-var _Registered372 = false;
+var _Registered373 = false;
 function RegisterStepBlock() {
-  if (_Registered372) {
+  if (_Registered373) {
     return;
   }
-  _Registered372 = true;
+  _Registered373 = true;
   RegisterClass("BABYLON.StepBlock", StepBlock);
 }
 // ../../node_modules/@babylonjs/core/Materials/Node/Blocks/stepBlock.js
@@ -230311,12 +232504,12 @@ class OneMinusBlock extends NodeMaterialBlock {
     return this;
   }
 }
-var _Registered373 = false;
+var _Registered374 = false;
 function RegisterOneMinusBlock() {
-  if (_Registered373) {
+  if (_Registered374) {
     return;
   }
-  _Registered373 = true;
+  _Registered374 = true;
   RegisterClass("BABYLON.OneMinusBlock", OneMinusBlock);
   RegisterClass("BABYLON.OppositeBlock", OneMinusBlock);
 }
@@ -230362,12 +232555,12 @@ class ViewDirectionBlock extends NodeMaterialBlock {
     return this;
   }
 }
-var _Registered374 = false;
+var _Registered375 = false;
 function RegisterViewDirectionBlock() {
-  if (_Registered374) {
+  if (_Registered375) {
     return;
   }
-  _Registered374 = true;
+  _Registered375 = true;
   RegisterClass("BABYLON.ViewDirectionBlock", ViewDirectionBlock);
 }
 // ../../node_modules/@babylonjs/core/Materials/Node/Blocks/viewDirectionBlock.js
@@ -230441,12 +232634,12 @@ class FresnelBlock extends NodeMaterialBlock {
     return this;
   }
 }
-var _Registered375 = false;
+var _Registered376 = false;
 function RegisterFresnelBlock() {
-  if (_Registered375) {
+  if (_Registered376) {
     return;
   }
-  _Registered375 = true;
+  _Registered376 = true;
   RegisterClass("BABYLON.FresnelBlock", FresnelBlock);
 }
 // ../../node_modules/@babylonjs/core/Materials/Node/Blocks/fresnelBlock.js
@@ -230483,12 +232676,12 @@ class MaxBlock extends NodeMaterialBlock {
     return this;
   }
 }
-var _Registered376 = false;
+var _Registered377 = false;
 function RegisterMaxBlock() {
-  if (_Registered376) {
+  if (_Registered377) {
     return;
   }
-  _Registered376 = true;
+  _Registered377 = true;
   RegisterClass("BABYLON.MaxBlock", MaxBlock);
 }
 // ../../node_modules/@babylonjs/core/Materials/Node/Blocks/maxBlock.js
@@ -230525,12 +232718,12 @@ class MinBlock extends NodeMaterialBlock {
     return this;
   }
 }
-var _Registered377 = false;
+var _Registered378 = false;
 function RegisterMinBlock() {
-  if (_Registered377) {
+  if (_Registered378) {
     return;
   }
-  _Registered377 = true;
+  _Registered378 = true;
   RegisterClass("BABYLON.MinBlock", MinBlock);
 }
 // ../../node_modules/@babylonjs/core/Materials/Node/Blocks/minBlock.js
@@ -230570,12 +232763,12 @@ class DistanceBlock extends NodeMaterialBlock {
     return this;
   }
 }
-var _Registered378 = false;
+var _Registered379 = false;
 function RegisterDistanceBlock() {
-  if (_Registered378) {
+  if (_Registered379) {
     return;
   }
-  _Registered378 = true;
+  _Registered379 = true;
   RegisterClass("BABYLON.DistanceBlock", DistanceBlock);
 }
 // ../../node_modules/@babylonjs/core/Materials/Node/Blocks/distanceBlock.js
@@ -230608,12 +232801,12 @@ class LengthBlock extends NodeMaterialBlock {
     return this;
   }
 }
-var _Registered379 = false;
+var _Registered380 = false;
 function RegisterLengthBlock() {
-  if (_Registered379) {
+  if (_Registered380) {
     return;
   }
-  _Registered379 = true;
+  _Registered380 = true;
   RegisterClass("BABYLON.LengthBlock", LengthBlock);
 }
 // ../../node_modules/@babylonjs/core/Materials/Node/Blocks/lengthBlock.js
@@ -230645,12 +232838,12 @@ class NegateBlock extends NodeMaterialBlock {
     return this;
   }
 }
-var _Registered380 = false;
+var _Registered381 = false;
 function RegisterNegateBlock() {
-  if (_Registered380) {
+  if (_Registered381) {
     return;
   }
-  _Registered380 = true;
+  _Registered381 = true;
   RegisterClass("BABYLON.NegateBlock", NegateBlock);
 }
 // ../../node_modules/@babylonjs/core/Materials/Node/Blocks/negateBlock.js
@@ -230688,12 +232881,12 @@ class PowBlock extends NodeMaterialBlock {
     return this;
   }
 }
-var _Registered381 = false;
+var _Registered382 = false;
 function RegisterPowBlock() {
-  if (_Registered381) {
+  if (_Registered382) {
     return;
   }
-  _Registered381 = true;
+  _Registered382 = true;
   RegisterClass("BABYLON.PowBlock", PowBlock);
 }
 // ../../node_modules/@babylonjs/core/Materials/Node/Blocks/powBlock.js
@@ -230740,12 +232933,12 @@ class RandomNumberBlock extends NodeMaterialBlock {
     return this;
   }
 }
-var _Registered382 = false;
+var _Registered383 = false;
 function RegisterRandomNumberBlock() {
-  if (_Registered382) {
+  if (_Registered383) {
     return;
   }
-  _Registered382 = true;
+  _Registered383 = true;
   RegisterClass("BABYLON.RandomNumberBlock", RandomNumberBlock);
 }
 // ../../node_modules/@babylonjs/core/Materials/Node/Blocks/randomNumberBlock.js
@@ -230781,12 +232974,12 @@ class ArcTan2Block extends NodeMaterialBlock {
     return this;
   }
 }
-var _Registered383 = false;
+var _Registered384 = false;
 function RegisterArcTan2Block() {
-  if (_Registered383) {
+  if (_Registered384) {
     return;
   }
-  _Registered383 = true;
+  _Registered384 = true;
   RegisterClass("BABYLON.ArcTan2Block", ArcTan2Block);
 }
 // ../../node_modules/@babylonjs/core/Materials/Node/Blocks/arcTan2Block.js
@@ -230827,12 +233020,12 @@ class SmoothStepBlock extends NodeMaterialBlock {
     return this;
   }
 }
-var _Registered384 = false;
+var _Registered385 = false;
 function RegisterSmoothStepBlock() {
-  if (_Registered384) {
+  if (_Registered385) {
     return;
   }
-  _Registered384 = true;
+  _Registered385 = true;
   RegisterClass("BABYLON.SmoothStepBlock", SmoothStepBlock);
 }
 // ../../node_modules/@babylonjs/core/Materials/Node/Blocks/smoothStepBlock.js
@@ -230869,12 +233062,12 @@ class ReciprocalBlock extends NodeMaterialBlock {
     return this;
   }
 }
-var _Registered385 = false;
+var _Registered386 = false;
 function RegisterReciprocalBlock() {
-  if (_Registered385) {
+  if (_Registered386) {
     return;
   }
-  _Registered385 = true;
+  _Registered386 = true;
   RegisterClass("BABYLON.ReciprocalBlock", ReciprocalBlock);
 }
 // ../../node_modules/@babylonjs/core/Materials/Node/Blocks/reciprocalBlock.js
@@ -230936,12 +233129,12 @@ class ReplaceColorBlock extends NodeMaterialBlock {
     return this;
   }
 }
-var _Registered386 = false;
+var _Registered387 = false;
 function RegisterReplaceColorBlock() {
-  if (_Registered386) {
+  if (_Registered387) {
     return;
   }
-  _Registered386 = true;
+  _Registered387 = true;
   RegisterClass("BABYLON.ReplaceColorBlock", ReplaceColorBlock);
 }
 // ../../node_modules/@babylonjs/core/Materials/Node/Blocks/replaceColorBlock.js
@@ -230981,12 +233174,12 @@ class PosterizeBlock extends NodeMaterialBlock {
     return this;
   }
 }
-var _Registered387 = false;
+var _Registered388 = false;
 function RegisterPosterizeBlock() {
-  if (_Registered387) {
+  if (_Registered388) {
     return;
   }
-  _Registered387 = true;
+  _Registered388 = true;
   RegisterClass("BABYLON.PosterizeBlock", PosterizeBlock);
 }
 // ../../node_modules/@babylonjs/core/Materials/Node/Blocks/posterizeBlock.js
@@ -231074,12 +233267,12 @@ var WaveBlock = (() => {
       Object.defineProperty(_a, Symbol.metadata, { enumerable: true, configurable: true, writable: true, value: _metadata });
   })(), _a;
 })();
-var _Registered388 = false;
+var _Registered389 = false;
 function RegisterWaveBlock() {
-  if (_Registered388) {
+  if (_Registered389) {
     return;
   }
-  _Registered388 = true;
+  _Registered389 = true;
   RegisterClass("BABYLON.WaveBlock", WaveBlock);
 }
 // ../../node_modules/@babylonjs/core/Materials/Node/Blocks/waveBlock.js
@@ -231197,12 +233390,12 @@ class GradientBlock extends NodeMaterialBlock {
     return codeString;
   }
 }
-var _Registered389 = false;
+var _Registered390 = false;
 function RegisterGradientBlock() {
-  if (_Registered389) {
+  if (_Registered390) {
     return;
   }
-  _Registered389 = true;
+  _Registered390 = true;
   RegisterClass("BABYLON.GradientBlock", GradientBlock);
 }
 // ../../node_modules/@babylonjs/core/Materials/Node/Blocks/gradientBlock.js
@@ -231245,12 +233438,12 @@ class NLerpBlock extends NodeMaterialBlock {
     return this;
   }
 }
-var _Registered390 = false;
+var _Registered391 = false;
 function RegisterNLerpBlock() {
-  if (_Registered390) {
+  if (_Registered391) {
     return;
   }
-  _Registered390 = true;
+  _Registered391 = true;
   RegisterClass("BABYLON.NLerpBlock", NLerpBlock);
 }
 // ../../node_modules/@babylonjs/core/Materials/Node/Blocks/nLerpBlock.js
@@ -231653,12 +233846,12 @@ var WorleyNoise3DBlock = (() => {
       Object.defineProperty(_a, Symbol.metadata, { enumerable: true, configurable: true, writable: true, value: _metadata });
   })(), _a;
 })();
-var _Registered391 = false;
+var _Registered392 = false;
 function RegisterWorleyNoise3DBlock() {
-  if (_Registered391) {
+  if (_Registered392) {
     return;
   }
-  _Registered391 = true;
+  _Registered392 = true;
   RegisterClass("BABYLON.WorleyNoise3DBlock", WorleyNoise3DBlock);
 }
 // ../../node_modules/@babylonjs/core/Materials/Node/Blocks/worleyNoise3DBlock.js
@@ -231783,12 +233976,12 @@ class SimplexPerlin3DBlock extends NodeMaterialBlock {
     return this;
   }
 }
-var _Registered392 = false;
+var _Registered393 = false;
 function RegisterSimplexPerlin3DBlock() {
-  if (_Registered392) {
+  if (_Registered393) {
     return;
   }
-  _Registered392 = true;
+  _Registered393 = true;
   RegisterClass("BABYLON.SimplexPerlin3DBlock", SimplexPerlin3DBlock);
 }
 // ../../node_modules/@babylonjs/core/Materials/Node/Blocks/simplexPerlin3DBlock.js
@@ -231839,12 +234032,12 @@ class NormalBlendBlock extends NodeMaterialBlock {
     return this;
   }
 }
-var _Registered393 = false;
+var _Registered394 = false;
 function RegisterNormalBlendBlock() {
-  if (_Registered393) {
+  if (_Registered394) {
     return;
   }
-  _Registered393 = true;
+  _Registered394 = true;
   RegisterClass("BABYLON.NormalBlendBlock", NormalBlendBlock);
 }
 // ../../node_modules/@babylonjs/core/Materials/Node/Blocks/normalBlendBlock.js
@@ -231888,12 +234081,12 @@ class Rotate2dBlock extends NodeMaterialBlock {
     return this;
   }
 }
-var _Registered394 = false;
+var _Registered395 = false;
 function RegisterRotate2dBlock() {
-  if (_Registered394) {
+  if (_Registered395) {
     return;
   }
-  _Registered394 = true;
+  _Registered395 = true;
   RegisterClass("BABYLON.Rotate2dBlock", Rotate2dBlock);
 }
 // ../../node_modules/@babylonjs/core/Materials/Node/Blocks/rotate2dBlock.js
@@ -231930,12 +234123,12 @@ class ReflectBlock extends NodeMaterialBlock {
     return this;
   }
 }
-var _Registered395 = false;
+var _Registered396 = false;
 function RegisterReflectBlock() {
-  if (_Registered395) {
+  if (_Registered396) {
     return;
   }
-  _Registered395 = true;
+  _Registered396 = true;
   RegisterClass("BABYLON.ReflectBlock", ReflectBlock);
 }
 // ../../node_modules/@babylonjs/core/Materials/Node/Blocks/reflectBlock.js
@@ -231976,12 +234169,12 @@ class RefractBlock extends NodeMaterialBlock {
     return this;
   }
 }
-var _Registered396 = false;
+var _Registered397 = false;
 function RegisterRefractBlock() {
-  if (_Registered396) {
+  if (_Registered397) {
     return;
   }
-  _Registered396 = true;
+  _Registered397 = true;
   RegisterClass("BABYLON.RefractBlock", RefractBlock);
 }
 // ../../node_modules/@babylonjs/core/Materials/Node/Blocks/refractBlock.js
@@ -232027,12 +234220,12 @@ class DesaturateBlock extends NodeMaterialBlock {
     return this;
   }
 }
-var _Registered397 = false;
+var _Registered398 = false;
 function RegisterDesaturateBlock() {
-  if (_Registered397) {
+  if (_Registered398) {
     return;
   }
-  _Registered397 = true;
+  _Registered398 = true;
   RegisterClass("BABYLON.DesaturateBlock", DesaturateBlock);
 }
 // ../../node_modules/@babylonjs/core/Materials/Node/Blocks/desaturateBlock.js
@@ -232206,12 +234399,12 @@ var SheenBlock = (() => {
       Object.defineProperty(_a, Symbol.metadata, { enumerable: true, configurable: true, writable: true, value: _metadata });
   })(), _a;
 })();
-var _Registered398 = false;
+var _Registered399 = false;
 function RegisterSheenBlock() {
-  if (_Registered398) {
+  if (_Registered399) {
     return;
   }
-  _Registered398 = true;
+  _Registered399 = true;
   RegisterClass("BABYLON.SheenBlock", SheenBlock);
 }
 
@@ -232343,6 +234536,9 @@ class AnisotropyBlock extends NodeMaterialBlock {
     defines.setValue("ANISOTROPIC_TEXTURE", false, true);
     defines.setValue("ANISOTROPIC_LEGACY", !this.roughness.isConnected);
   }
+  get _bindsMaterialValuesOnly() {
+    return true;
+  }
   bind(effect, nodeMaterial, mesh) {
     super.bind(effect, nodeMaterial, mesh);
     if (mesh) {
@@ -232359,12 +234555,12 @@ class AnisotropyBlock extends NodeMaterialBlock {
     return this;
   }
 }
-var _Registered399 = false;
+var _Registered400 = false;
 function RegisterAnisotropyBlock() {
-  if (_Registered399) {
+  if (_Registered400) {
     return;
   }
-  _Registered399 = true;
+  _Registered400 = true;
   RegisterClass("BABYLON.AnisotropyBlock", AnisotropyBlock);
 }
 
@@ -232496,6 +234692,9 @@ var ReflectionBlock = (() => {
           }
         }
       }
+    }
+    get _bindsMaterialValuesOnly() {
+      return true;
     }
     bind(effect, nodeMaterial, mesh, subMesh) {
       super.bind(effect, nodeMaterial, mesh);
@@ -232742,12 +234941,12 @@ var ReflectionBlock = (() => {
       Object.defineProperty(_a, Symbol.metadata, { enumerable: true, configurable: true, writable: true, value: _metadata });
   })(), _a;
 })();
-var _Registered400 = false;
+var _Registered401 = false;
 function RegisterReflectionBlock() {
-  if (_Registered400) {
+  if (_Registered401) {
     return;
   }
-  _Registered400 = true;
+  _Registered401 = true;
   RegisterClass("BABYLON.ReflectionBlock", ReflectionBlock);
 }
 
@@ -232854,6 +235053,9 @@ var ClearCoatBlock = (() => {
       defines.setValue("CLEARCOAT_BUMP", this.normalMapColor.isConnected, true);
       defines.setValue("CLEARCOAT_DEFAULTIOR", this.indexOfRefraction.isConnected ? this.indexOfRefraction.connectInputBlock.value === PBRClearCoatConfiguration._DefaultIndexOfRefraction : true, true);
       defines.setValue("CLEARCOAT_REMAP_F0", this.remapF0OnInterfaceChange, true);
+    }
+    get _bindsMaterialValuesOnly() {
+      return true;
     }
     bind(effect, nodeMaterial, mesh) {
       super.bind(effect, nodeMaterial, mesh);
@@ -233047,12 +235249,12 @@ var ClearCoatBlock = (() => {
       Object.defineProperty(_a, Symbol.metadata, { enumerable: true, configurable: true, writable: true, value: _metadata });
   })(), _a;
 })();
-var _Registered401 = false;
+var _Registered402 = false;
 function RegisterClearCoatBlock() {
-  if (_Registered401) {
+  if (_Registered402) {
     return;
   }
-  _Registered401 = true;
+  _Registered402 = true;
   RegisterClass("BABYLON.ClearCoatBlock", ClearCoatBlock);
 }
 
@@ -233145,12 +235347,12 @@ class IridescenceBlock extends NodeMaterialBlock {
     super._deserialize(serializationObject, scene, rootUrl);
   }
 }
-var _Registered402 = false;
+var _Registered403 = false;
 function RegisterIridescenceBlock() {
-  if (_Registered402) {
+  if (_Registered403) {
     return;
   }
-  _Registered402 = true;
+  _Registered403 = true;
   RegisterClass("BABYLON.IridescenceBlock", IridescenceBlock);
 }
 
@@ -233254,6 +235456,9 @@ var RefractionBlock = (() => {
       if (texture && !texture.isReadyOrNotBlocking()) {
         return false;
       }
+      return true;
+    }
+    get _bindsMaterialValuesOnly() {
       return true;
     }
     bind(effect, nodeMaterial, mesh) {
@@ -233405,12 +235610,12 @@ var RefractionBlock = (() => {
       Object.defineProperty(_a, Symbol.metadata, { enumerable: true, configurable: true, writable: true, value: _metadata });
   })(), _a;
 })();
-var _Registered403 = false;
+var _Registered404 = false;
 function RegisterRefractionBlock() {
-  if (_Registered403) {
+  if (_Registered404) {
     return;
   }
-  _Registered403 = true;
+  _Registered404 = true;
   RegisterClass("BABYLON.RefractionBlock", RefractionBlock);
 }
 
@@ -233631,12 +235836,12 @@ var SubSurfaceBlock = (() => {
       Object.defineProperty(_a, Symbol.metadata, { enumerable: true, configurable: true, writable: true, value: _metadata });
   })(), _a;
 })();
-var _Registered404 = false;
+var _Registered405 = false;
 function RegisterSubSurfaceBlock() {
-  if (_Registered404) {
+  if (_Registered405) {
     return;
   }
-  _Registered404 = true;
+  _Registered405 = true;
   RegisterClass("BABYLON.SubSurfaceBlock", SubSurfaceBlock);
 }
 
@@ -233792,6 +235997,7 @@ var PBRMetallicRoughnessBlock = (() => {
       this.registerInput("subsurface", NodeMaterialBlockConnectionPointTypes.Object, true, NodeMaterialBlockTargets.Fragment, new NodeMaterialConnectionPointCustomObject("subsurface", this, 0, SubSurfaceBlock, "SubSurfaceBlock"));
       this.registerInput("anisotropy", NodeMaterialBlockConnectionPointTypes.Object, true, NodeMaterialBlockTargets.Fragment, new NodeMaterialConnectionPointCustomObject("anisotropy", this, 0, AnisotropyBlock, "AnisotropyBlock"));
       this.registerInput("iridescence", NodeMaterialBlockConnectionPointTypes.Object, true, NodeMaterialBlockTargets.Fragment, new NodeMaterialConnectionPointCustomObject("iridescence", this, 0, IridescenceBlock, "IridescenceBlock"));
+      this.registerInput("bentNormal", NodeMaterialBlockConnectionPointTypes.Vector3, true, NodeMaterialBlockTargets.Fragment);
       this.registerOutput("ambientClr", NodeMaterialBlockConnectionPointTypes.Color3, NodeMaterialBlockTargets.Fragment);
       this.registerOutput("diffuseDir", NodeMaterialBlockConnectionPointTypes.Color3, NodeMaterialBlockTargets.Fragment);
       this.registerOutput("specularDir", NodeMaterialBlockConnectionPointTypes.Color3, NodeMaterialBlockTargets.Fragment);
@@ -233815,6 +236021,10 @@ var PBRMetallicRoughnessBlock = (() => {
       state._excludeVariableName("surfaceAlbedo");
       state._excludeVariableName("alpha");
       state._excludeVariableName("aoOut");
+      state._excludeVariableName("bentNormalW");
+      state._excludeVariableName("bentNormalStrength");
+      state._excludeVariableName("bentAO");
+      state._excludeVariableName("reflectedDirection");
       state._excludeVariableName("baseColor");
       state._excludeVariableName("reflectivityOut");
       state._excludeVariableName("microSurface");
@@ -233884,6 +236094,9 @@ var PBRMetallicRoughnessBlock = (() => {
     }
     get ambientOcc() {
       return this._inputs[8];
+    }
+    get bentNormal() {
+      return this._inputs[18];
     }
     get opacity() {
       return this._inputs[9];
@@ -234021,6 +236234,7 @@ var PBRMetallicRoughnessBlock = (() => {
       defines.setValue("LEGACY_SPECULAR_ENERGY_CONSERVATION", true);
       defines.setValue("MS_BRDF_ENERGY_CONSERVATION", this.useEnergyConservation, true);
       defines.setValue("RADIANCEOCCLUSION", this.useRadianceOcclusion, true);
+      defines.setValue("BENTNORMAL", this.bentNormal.isConnected && this.ambientOcc.isConnected && !this.unlit, true);
       defines.setValue("HORIZONOCCLUSION", this.useHorizonOcclusion, true);
       defines.setValue("UNLIT", this.unlit, true);
       defines.setValue("FORCENORMALFORWARD", this.forceNormalForward, true);
@@ -234077,6 +236291,9 @@ var PBRMetallicRoughnessBlock = (() => {
         return false;
       }
       return true;
+    }
+    get _bindsMaterialValuesOnly() {
+      return !this.light;
     }
     bind(effect, nodeMaterial, mesh) {
       if (!mesh) {
@@ -234389,10 +236606,17 @@ var PBRMetallicRoughnessBlock = (() => {
 `;
       this._invertNormalName = state._getFreeVariableName("invertNormal");
       state._emitUniformFromString(this._invertNormalName, NodeMaterialBlockConnectionPointTypes.Float);
+      if (this.bentNormal.isConnected) {
+        state.compilationString += `#ifdef BENTNORMAL
+${state._declareLocalVar("bentNormalW", NodeMaterialBlockConnectionPointTypes.Vector3)} = normalize(${this.bentNormal.associatedVariableName});
+${state._declareLocalVar("bentNormalStrength", NodeMaterialBlockConnectionPointTypes.Float)} = 1.0;
+#endif
+`;
+      }
       state.compilationString += state._emitCodeFromInclude("pbrBlockNormalFinal", comments, {
         replaceStrings: [
-          { search: /vPositionW/g, replace: worldPosVarName + ".xyz" },
-          { search: /vEyePosition.w/g, replace: this._invertNormalName }
+          { search: /(?:fragmentInputs\.)?vPositionW/g, replace: worldPosVarName + ".xyz" },
+          { search: /(?:scene\.)?vEyePosition\.w/g, replace: (isWebGPU ? "uniforms." : "") + this._invertNormalName }
         ]
       });
       state.compilationString += this._getAlbedoOpacityCode(state);
@@ -234849,12 +237073,12 @@ ${colorOutput}.rgb = toGammaSpace(${colorOutput}.rgb);
       Object.defineProperty(_a, Symbol.metadata, { enumerable: true, configurable: true, writable: true, value: _metadata });
   })(), _a;
 })();
-var _Registered405 = false;
+var _Registered406 = false;
 function RegisterPbrMetallicRoughnessBlock() {
-  if (_Registered405) {
+  if (_Registered406) {
     return;
   }
-  _Registered405 = true;
+  _Registered406 = true;
   RegisterClass("BABYLON.PBRMetallicRoughnessBlock", PBRMetallicRoughnessBlock);
 }
 // ../../node_modules/@babylonjs/core/Materials/Node/Blocks/PBR/pbrMetallicRoughnessBlock.js
@@ -234917,12 +237141,12 @@ class ModBlock extends NodeMaterialBlock {
     return this;
   }
 }
-var _Registered406 = false;
+var _Registered407 = false;
 function RegisterModBlock() {
-  if (_Registered406) {
+  if (_Registered407) {
     return;
   }
-  _Registered406 = true;
+  _Registered407 = true;
   RegisterClass("BABYLON.ModBlock", ModBlock);
 }
 // ../../node_modules/@babylonjs/core/Materials/Node/Blocks/modBlock.js
@@ -234993,12 +237217,12 @@ class MatrixBuilderBlock extends NodeMaterialBlock {
     return this;
   }
 }
-var _Registered407 = false;
+var _Registered408 = false;
 function RegisterMatrixBuilderBlock() {
-  if (_Registered407) {
+  if (_Registered408) {
     return;
   }
-  _Registered407 = true;
+  _Registered408 = true;
   RegisterClass("BABYLON.MatrixBuilder", MatrixBuilderBlock);
 }
 // ../../node_modules/@babylonjs/core/Materials/Node/Blocks/matrixBuilderBlock.js
@@ -235160,12 +237384,12 @@ var ConditionalBlock = (() => {
       Object.defineProperty(_a, Symbol.metadata, { enumerable: true, configurable: true, writable: true, value: _metadata });
   })(), _a;
 })();
-var _Registered408 = false;
+var _Registered409 = false;
 function RegisterConditionalBlock() {
-  if (_Registered408) {
+  if (_Registered409) {
     return;
   }
-  _Registered408 = true;
+  _Registered409 = true;
   RegisterClass("BABYLON.ConditionalBlock", ConditionalBlock);
 }
 // ../../node_modules/@babylonjs/core/Materials/Node/Blocks/conditionalBlock.js
@@ -235351,12 +237575,12 @@ var CloudBlock = (() => {
       Object.defineProperty(_a, Symbol.metadata, { enumerable: true, configurable: true, writable: true, value: _metadata });
   })(), _a;
 })();
-var _Registered409 = false;
+var _Registered410 = false;
 function RegisterCloudBlock() {
-  if (_Registered409) {
+  if (_Registered410) {
     return;
   }
-  _Registered409 = true;
+  _Registered410 = true;
   RegisterClass("BABYLON.CloudBlock", CloudBlock);
 }
 // ../../node_modules/@babylonjs/core/Materials/Node/Blocks/cloudBlock.js
@@ -235450,12 +237674,12 @@ class VoronoiNoiseBlock extends NodeMaterialBlock {
     return this;
   }
 }
-var _Registered410 = false;
+var _Registered411 = false;
 function RegisterVoronoiNoiseBlock() {
-  if (_Registered410) {
+  if (_Registered411) {
     return;
   }
-  _Registered410 = true;
+  _Registered411 = true;
   RegisterClass("BABYLON.VoronoiNoiseBlock", VoronoiNoiseBlock);
 }
 // ../../node_modules/@babylonjs/core/Materials/Node/Blocks/voronoiNoiseBlock.js
@@ -235507,12 +237731,12 @@ class ElbowBlock extends NodeMaterialBlock {
     return this;
   }
 }
-var _Registered411 = false;
+var _Registered412 = false;
 function RegisterMaterialsNodeBlocksElbowBlock() {
-  if (_Registered411) {
+  if (_Registered412) {
     return;
   }
-  _Registered411 = true;
+  _Registered412 = true;
   RegisterClass("BABYLON.ElbowBlock", ElbowBlock);
 }
 // ../../node_modules/@babylonjs/core/Materials/Node/Blocks/elbowBlock.js
@@ -235708,6 +237932,9 @@ var TriPlanarBlock = (() => {
       }
       return true;
     }
+    get _bindsMaterialValuesOnly() {
+      return true;
+    }
     bind(effect) {
       if (!this.texture) {
         return;
@@ -235812,12 +238039,10 @@ var TriPlanarBlock = (() => {
         vecSpecifier = "Vec3";
       }
       if (swizzle !== "a") {
-        if (!this.texture || !this.texture.gammaSpace) {
-          state.compilationString += `#ifdef ${this._linearDefineName}
-                    ${output.associatedVariableName} = toGammaSpace${vecSpecifier}(${output.associatedVariableName});
-                    #endif
-                `;
-        }
+        state.compilationString += `#ifdef ${this._linearDefineName}
+                ${output.associatedVariableName} = ${state._toGammaSpace(output)};
+                #endif
+            `;
         state.compilationString += `#ifdef ${this._gammaDefineName}
                 ${output.associatedVariableName} = toLinearSpace${vecSpecifier}(${output.associatedVariableName});
                 #endif
@@ -235935,12 +238160,12 @@ var TriPlanarBlock = (() => {
       Object.defineProperty(_a, Symbol.metadata, { enumerable: true, configurable: true, writable: true, value: _metadata });
   })(), _a;
 })();
-var _Registered412 = false;
+var _Registered413 = false;
 function RegisterTriPlanarBlock() {
-  if (_Registered412) {
+  if (_Registered413) {
     return;
   }
-  _Registered412 = true;
+  _Registered413 = true;
   RegisterClass("BABYLON.TriPlanarBlock", TriPlanarBlock);
 }
 // ../../node_modules/@babylonjs/core/Materials/Node/Blocks/triPlanarBlock.js
@@ -236024,12 +238249,12 @@ class BiPlanarBlock extends TriPlanarBlock {
         `;
   }
 }
-var _Registered413 = false;
+var _Registered414 = false;
 function RegisterBiPlanarBlock() {
-  if (_Registered413) {
+  if (_Registered414) {
     return;
   }
-  _Registered413 = true;
+  _Registered414 = true;
   RegisterClass("BABYLON.BiPlanarBlock", BiPlanarBlock);
 }
 // ../../node_modules/@babylonjs/core/Materials/Node/Blocks/biPlanarBlock.js
@@ -236061,12 +238286,12 @@ class MatrixDeterminantBlock extends NodeMaterialBlock {
     return this;
   }
 }
-var _Registered414 = false;
+var _Registered415 = false;
 function RegisterMatrixDeterminantBlock() {
-  if (_Registered414) {
+  if (_Registered415) {
     return;
   }
-  _Registered414 = true;
+  _Registered415 = true;
   RegisterClass("BABYLON.MatrixDeterminantBlock", MatrixDeterminantBlock);
 }
 // ../../node_modules/@babylonjs/core/Materials/Node/Blocks/matrixDeterminantBlock.js
@@ -236098,12 +238323,12 @@ class MatrixTransposeBlock extends NodeMaterialBlock {
     return this;
   }
 }
-var _Registered415 = false;
+var _Registered416 = false;
 function RegisterMatrixTransposeBlock() {
-  if (_Registered415) {
+  if (_Registered416) {
     return;
   }
-  _Registered415 = true;
+  _Registered416 = true;
   RegisterClass("BABYLON.MatrixTransposeBlock", MatrixTransposeBlock);
 }
 // ../../node_modules/@babylonjs/core/Materials/Node/Blocks/matrixTransposeBlock.js
@@ -236294,12 +238519,12 @@ var MeshAttributeExistsBlock = (() => {
       Object.defineProperty(_a, Symbol.metadata, { enumerable: true, configurable: true, writable: true, value: _metadata });
   })(), _a;
 })();
-var _Registered416 = false;
+var _Registered417 = false;
 function RegisterMeshAttributeExistsBlock() {
-  if (_Registered416) {
+  if (_Registered417) {
     return;
   }
-  _Registered416 = true;
+  _Registered417 = true;
   RegisterClass("BABYLON.MeshAttributeExistsBlock", MeshAttributeExistsBlock);
 }
 // ../../node_modules/@babylonjs/core/Materials/Node/Blocks/meshAttributeExistsBlock.js
@@ -236582,12 +238807,12 @@ var CurveBlock = (() => {
       Object.defineProperty(_a, Symbol.metadata, { enumerable: true, configurable: true, writable: true, value: _metadata });
   })(), _a;
 })();
-var _Registered417 = false;
+var _Registered418 = false;
 function RegisterCurveBlock() {
-  if (_Registered417) {
+  if (_Registered418) {
     return;
   }
-  _Registered417 = true;
+  _Registered418 = true;
   RegisterClass("BABYLON.CurveBlock", CurveBlock);
 }
 // ../../node_modules/@babylonjs/core/Materials/Node/Blocks/curveBlock.js
@@ -236771,12 +238996,12 @@ class ColorConverterBlock extends NodeMaterialBlock {
     return this;
   }
 }
-var _Registered418 = false;
+var _Registered419 = false;
 function RegisterColorConverterBlock() {
-  if (_Registered418) {
+  if (_Registered419) {
     return;
   }
-  _Registered418 = true;
+  _Registered419 = true;
   RegisterClass("BABYLON.ColorConverterBlock", ColorConverterBlock);
 }
 // ../../node_modules/@babylonjs/core/Materials/Node/Blocks/colorConverterBlock.js
@@ -236870,12 +239095,12 @@ var LoopBlock = (() => {
       Object.defineProperty(_a, Symbol.metadata, { enumerable: true, configurable: true, writable: true, value: _metadata });
   })(), _a;
 })();
-var _Registered419 = false;
+var _Registered420 = false;
 function RegisterLoopBlock() {
-  if (_Registered419) {
+  if (_Registered420) {
     return;
   }
-  _Registered419 = true;
+  _Registered420 = true;
   RegisterClass("BABYLON.LoopBlock", LoopBlock);
 }
 // ../../node_modules/@babylonjs/core/Materials/Node/Blocks/loopBlock.js
@@ -236911,12 +239136,12 @@ class StorageReadBlock extends NodeMaterialBlock {
     return this;
   }
 }
-var _Registered420 = false;
+var _Registered421 = false;
 function RegisterStorageReadBlock() {
-  if (_Registered420) {
+  if (_Registered421) {
     return;
   }
-  _Registered420 = true;
+  _Registered421 = true;
   RegisterClass("BABYLON.StorageReadBlock", StorageReadBlock);
 }
 // ../../node_modules/@babylonjs/core/Materials/Node/Blocks/storageReadBlock.js
@@ -236959,12 +239184,12 @@ class StorageWriteBlock extends NodeMaterialBlock {
     return this;
   }
 }
-var _Registered421 = false;
+var _Registered422 = false;
 function RegisterStorageWriteBlock() {
-  if (_Registered421) {
+  if (_Registered422) {
     return;
   }
-  _Registered421 = true;
+  _Registered422 = true;
   RegisterClass("BABYLON.StorageWriteBlock", StorageWriteBlock);
 }
 // ../../node_modules/@babylonjs/core/Materials/Node/Blocks/storageWriteBlock.js
@@ -237062,12 +239287,12 @@ class MatrixSplitterBlock extends NodeMaterialBlock {
     return this;
   }
 }
-var _Registered422 = false;
+var _Registered423 = false;
 function RegisterMatrixSplitterBlock() {
-  if (_Registered422) {
+  if (_Registered423) {
     return;
   }
-  _Registered422 = true;
+  _Registered423 = true;
   RegisterClass("BABYLON.MatrixSplitterBlock", MatrixSplitterBlock);
 }
 // ../../node_modules/@babylonjs/core/Materials/Node/Blocks/matrixSplitterBlock.js
@@ -237188,12 +239413,12 @@ var NodeMaterialDebugBlock = (() => {
       Object.defineProperty(_a, Symbol.metadata, { enumerable: true, configurable: true, writable: true, value: _metadata });
   })(), _a;
 })();
-var _Registered423 = false;
+var _Registered424 = false;
 function RegisterMaterialsNodeBlocksDebugBlock() {
-  if (_Registered423) {
+  if (_Registered424) {
     return;
   }
-  _Registered423 = true;
+  _Registered424 = true;
   RegisterClass("BABYLON.NodeMaterialDebugBlock", NodeMaterialDebugBlock);
 }
 // ../../node_modules/@babylonjs/core/Materials/Node/Blocks/debugBlock.js
@@ -237254,12 +239479,12 @@ class PannerBlock extends NodeMaterialBlock {
     return this;
   }
 }
-var _Registered424 = false;
+var _Registered425 = false;
 function RegisterPannerBlock() {
-  if (_Registered424) {
+  if (_Registered425) {
     return;
   }
-  _Registered424 = true;
+  _Registered425 = true;
   RegisterClass("BABYLON.PannerBlock", PannerBlock);
 }
 // ../../node_modules/@babylonjs/core/Materials/Node/Blocks/pannerBlock.js
@@ -237397,12 +239622,12 @@ var DecalMapConfiguration = (() => {
       Object.defineProperty(_a, Symbol.metadata, { enumerable: true, configurable: true, writable: true, value: _metadata });
   })(), _a;
 })();
-var _Registered425 = false;
+var _Registered426 = false;
 function RegisterMaterialDecalMapConfiguration() {
-  if (_Registered425) {
+  if (_Registered426) {
     return;
   }
-  _Registered425 = true;
+  _Registered426 = true;
   RegisterClass("BABYLON.DecalMapConfiguration", DecalMapConfiguration);
 }
 // ../../node_modules/@babylonjs/core/Materials/material.decalMapConfiguration.js
@@ -238441,12 +240666,12 @@ class GreasedLinePluginMaterial extends MaterialPluginBase {
 }
 GreasedLinePluginMaterial.GREASED_LINE_MATERIAL_NAME = "GreasedLinePluginMaterial";
 GreasedLinePluginMaterial.ForceGLSL = false;
-var _Registered426 = false;
+var _Registered427 = false;
 function RegisterGreasedLinePluginMaterial() {
-  if (_Registered426) {
+  if (_Registered427) {
     return;
   }
-  _Registered426 = true;
+  _Registered427 = true;
   RegisterClass(`BABYLON.${GreasedLinePluginMaterial.GREASED_LINE_MATERIAL_NAME}`, GreasedLinePluginMaterial);
 }
 // ../../node_modules/@babylonjs/core/Materials/GreasedLine/greasedLinePluginMaterial.js
@@ -239379,12 +241604,12 @@ var MeshDebugPluginMaterial = (() => {
       Object.defineProperty(_a, Symbol.metadata, { enumerable: true, configurable: true, writable: true, value: _metadata });
   })(), _a._PluginCount = 0, _a.MaterialColors = defaultMaterialColors, _a;
 })();
-var _Registered427 = false;
+var _Registered428 = false;
 function RegisterMeshDebugPluginMaterial() {
-  if (_Registered427) {
+  if (_Registered428) {
     return;
   }
-  _Registered427 = true;
+  _Registered428 = true;
   RegisterClass("BABYLON.MeshDebugPluginMaterial", MeshDebugPluginMaterial);
 }
 // ../../node_modules/@babylonjs/core/Materials/meshDebugPluginMaterial.js
@@ -239456,8 +241681,8 @@ vDepthMetric=((gl_Position.z+depthValues.x)/(depthValues.y));
 if (!ShaderStore.ShadersStore[name535]) {
   ShaderStore.ShadersStore[name535] = shader535;
 }
-var includes104 = [gaussianSplattingVertexDeclaration, sceneUboDeclaration, meshUboDeclaration, gaussianSplattingUboDeclaration, gaussianSplatting];
-for (const inc of includes104) {
+var includes110 = [gaussianSplattingVertexDeclaration, sceneUboDeclaration, meshUboDeclaration, gaussianSplattingUboDeclaration, gaussianSplatting];
+for (const inc of includes110) {
   if (!ShaderStore.IncludesShadersStore[inc.name]) {
     ShaderStore.IncludesShadersStore[inc.name] = inc.shader;
   }
@@ -239501,8 +241726,8 @@ var alpha : f32=fragmentOutputs.color.a;
 if (!ShaderStore.ShadersStoreWGSL[name536]) {
   ShaderStore.ShadersStoreWGSL[name536] = shader536;
 }
-var includes105 = [logDepthFragmentWGSL, fogFragmentWGSL, gaussianSplattingFragmentDeclarationWGSL];
-for (const inc of includes105) {
+var includes111 = [logDepthFragmentWGSL, fogFragmentWGSL, gaussianSplattingFragmentDeclarationWGSL];
+for (const inc of includes111) {
   if (!ShaderStore.IncludesShadersStoreWGSL[inc.name]) {
     ShaderStore.IncludesShadersStoreWGSL[inc.name] = inc.shader;
   }
@@ -239549,8 +241774,8 @@ vertexOutputs.vDepthMetric=((vertexOutputs.position.z+uniforms.depthValues.x)/(u
 if (!ShaderStore.ShadersStoreWGSL[name537]) {
   ShaderStore.ShadersStoreWGSL[name537] = shader537;
 }
-var includes106 = [sceneUboDeclarationWGSL, meshUboDeclarationWGSL, gaussianSplattingSharedWGSL, gaussianSplattingWGSL];
-for (const inc of includes106) {
+var includes112 = [sceneUboDeclarationWGSL, meshUboDeclarationWGSL, gaussianSplattingSharedWGSL, gaussianSplattingWGSL];
+for (const inc of includes112) {
   if (!ShaderStore.IncludesShadersStoreWGSL[inc.name]) {
     ShaderStore.IncludesShadersStoreWGSL[inc.name] = inc.shader;
   }
@@ -239794,12 +242019,12 @@ if (uniforms.solidColorEnabled > 0.5) {
       Object.defineProperty(_a, Symbol.metadata, { enumerable: true, configurable: true, writable: true, value: _metadata });
   })(), _a;
 })();
-var _Registered428 = false;
+var _Registered429 = false;
 function RegisterGaussianSplattingSolidColorMaterialPlugin() {
-  if (_Registered428) {
+  if (_Registered429) {
     return;
   }
-  _Registered428 = true;
+  _Registered429 = true;
   RegisterClass("BABYLON.GaussianSplattingSolidColorMaterialPlugin", GaussianSplattingSolidColorMaterialPlugin);
 }
 // ../../node_modules/@babylonjs/core/Materials/GaussianSplatting/gaussianSplattingSolidColorMaterialPlugin.js
@@ -239880,10 +242105,10 @@ uniform float splatSizeEnabled;`,
       Object.defineProperty(_a, Symbol.metadata, { enumerable: true, configurable: true, writable: true, value: _metadata });
   })(), _a;
 })();
-var _Registered429 = false;
+var _Registered430 = false;
 function RegisterGaussianSplattingSizeMaterialPlugin() {
-  if (!_Registered429) {
-    _Registered429 = true;
+  if (!_Registered430) {
+    _Registered430 = true;
     RegisterClass("BABYLON.GaussianSplattingSizeMaterialPlugin", GaussianSplattingSizeMaterialPlugin);
   }
 }
@@ -240018,10 +242243,10 @@ uniform float splatOverdrawIntensity;`,
       Object.defineProperty(_a, Symbol.metadata, { enumerable: true, configurable: true, writable: true, value: _metadata });
   })(), _a;
 })();
-var _Registered430 = false;
+var _Registered431 = false;
 function RegisterGaussianSplattingOverdrawMaterialPlugin() {
-  if (!_Registered430) {
-    _Registered430 = true;
+  if (!_Registered431) {
+    _Registered431 = true;
     RegisterClass("BABYLON.GaussianSplattingOverdrawMaterialPlugin", GaussianSplattingOverdrawMaterialPlugin);
   }
 }
@@ -240671,12 +242896,12 @@ ${GetPartIndexVaryingDeclaration(1)}
     this._dbgPartDataTexture = null;
   }
 }
-var _Registered431 = false;
+var _Registered432 = false;
 function RegisterGaussianSplattingDebugMaterialPlugin() {
-  if (_Registered431) {
+  if (_Registered432) {
     return;
   }
-  _Registered431 = true;
+  _Registered432 = true;
   RegisterClass("BABYLON.GaussianSplattingDebugMaterialPlugin", GaussianSplattingDebugMaterialPlugin);
 }
 // ../../node_modules/@babylonjs/core/Materials/GaussianSplatting/gaussianSplattingDebugMaterialPlugin.js
@@ -240723,12 +242948,12 @@ init_logDepthVertex2();
 init_sceneUboDeclaration2();
 init_vertexColorMixing();
 // ../../node_modules/@babylonjs/core/Materials/standardMaterial.decalMap.pure.js
-var _Registered432 = false;
+var _Registered433 = false;
 function RegisterStandardMaterialDecalMap() {
-  if (_Registered432) {
+  if (_Registered433) {
     return;
   }
-  _Registered432 = true;
+  _Registered433 = true;
   Object.defineProperty(StandardMaterial.prototype, "decalMap", {
     get: function() {
       if (!this._decalMap) {
@@ -240743,12 +242968,12 @@ function RegisterStandardMaterialDecalMap() {
 // ../../node_modules/@babylonjs/core/Materials/standardMaterial.decalMap.js
 RegisterStandardMaterialDecalMap();
 // ../../node_modules/@babylonjs/core/Materials/PBR/pbrMaterial.decalMap.pure.js
-var _Registered433 = false;
+var _Registered434 = false;
 function RegisterPbrMaterialDecalMap() {
-  if (_Registered433) {
+  if (_Registered434) {
     return;
   }
-  _Registered433 = true;
+  _Registered434 = true;
   Object.defineProperty(PBRBaseMaterial.prototype, "decalMap", {
     get: function() {
       if (!this._decalMap) {
@@ -240763,12 +242988,12 @@ function RegisterPbrMaterialDecalMap() {
 // ../../node_modules/@babylonjs/core/Materials/PBR/pbrMaterial.decalMap.js
 RegisterPbrMaterialDecalMap();
 // ../../node_modules/@babylonjs/core/Meshes/abstractMesh.decalMap.pure.js
-var _Registered434 = false;
+var _Registered435 = false;
 function RegisterAbstractMeshDecalMap() {
-  if (_Registered434) {
+  if (_Registered435) {
     return;
   }
-  _Registered434 = true;
+  _Registered435 = true;
   Object.defineProperty(AbstractMesh.prototype, "decalMap", {
     get: function() {
       return this._decalMap;
@@ -241554,12 +243779,12 @@ class TrailMesh extends Mesh {
     return new TrailMesh(parsedMesh.name, generator, scene, options);
   }
 }
-var _Registered435 = false;
+var _Registered436 = false;
 function RegisterTrailMesh() {
-  if (_Registered435) {
+  if (_Registered436) {
     return;
   }
-  _Registered435 = true;
+  _Registered436 = true;
   Mesh._TrailMeshParser = (parsedMesh, scene) => {
     return TrailMesh.Parse(parsedMesh, scene);
   };
@@ -241635,12 +243860,12 @@ class SimplicationQueueSceneComponent {
     }
   }
 }
-var _Registered436 = false;
+var _Registered437 = false;
 function RegisterMeshSimplificationSceneComponent(simplificationQueueClass) {
-  if (_Registered436) {
+  if (_Registered437) {
     return;
   }
-  _Registered436 = true;
+  _Registered437 = true;
   Object.defineProperty(Scene.prototype, "simplificationQueue", {
     get: function() {
       if (!this._simplificationQueue) {
@@ -242272,12 +244497,12 @@ class QuadraticErrorSimplification {
 RegisterMeshSimplificationSceneComponent(SimplificationQueue);
 // ../../node_modules/@babylonjs/core/Meshes/subMesh.project.pure.js
 init_math_vector_pure();
-var _Registered437 = false;
+var _Registered438 = false;
 function RegisterSubMeshProject() {
-  if (_Registered437) {
+  if (_Registered438) {
     return;
   }
-  _Registered437 = true;
+  _Registered438 = true;
   SubMesh.prototype._projectOnTrianglesToRef = function(vector, positions, indices, step, checkStopper, ref) {
     const proj = TmpVectors.Vector3[0];
     const tmp = TmpVectors.Vector3[1];
@@ -242946,12 +245171,12 @@ GreasedLineMesh._V_START = /* @__PURE__ */ new Vector3;
 GreasedLineMesh._V_END = /* @__PURE__ */ new Vector3;
 GreasedLineMesh._V_OFFSET_START = /* @__PURE__ */ new Vector3;
 GreasedLineMesh._V_OFFSET_END = /* @__PURE__ */ new Vector3;
-var _Registered438 = false;
+var _Registered439 = false;
 function RegisterGreasedLineMesh() {
-  if (_Registered438) {
+  if (_Registered439) {
     return;
   }
-  _Registered438 = true;
+  _Registered439 = true;
   Mesh._GreasedLineMeshParser = (parsedMesh, scene) => {
     return GreasedLineMesh.Parse(parsedMesh, scene);
   };
@@ -243350,12 +245575,12 @@ GreasedLineRibbonMesh._LeftReadOnlyQuaternion = /* @__PURE__ */ Quaternion.Rotat
 GreasedLineRibbonMesh.DIRECTION_XY = Vector3.LeftHandedForwardReadOnly;
 GreasedLineRibbonMesh.DIRECTION_XZ = Vector3.UpReadOnly;
 GreasedLineRibbonMesh.DIRECTION_YZ = Vector3.LeftReadOnly;
-var _Registered439 = false;
+var _Registered440 = false;
 function RegisterGreasedLineRibbonMesh() {
-  if (_Registered439) {
+  if (_Registered440) {
     return;
   }
-  _Registered439 = true;
+  _Registered440 = true;
   Mesh._GreasedLineRibbonMeshParser = (parsedMesh, scene) => {
     return GreasedLineRibbonMesh.Parse(parsedMesh, scene);
   };
@@ -244676,12 +246901,12 @@ class GeometryOutputBlock extends NodeGeometryBlock {
     this._vertexData = state.vertexData;
   }
 }
-var _Registered440 = false;
+var _Registered441 = false;
 function RegisterGeometryOutputBlock() {
-  if (_Registered440) {
+  if (_Registered441) {
     return;
   }
-  _Registered440 = true;
+  _Registered441 = true;
   RegisterClass("BABYLON.GeometryOutputBlock", GeometryOutputBlock);
 }
 
@@ -244931,12 +247156,12 @@ class GeometryInputBlock extends NodeGeometryBlock {
     }
   }
 }
-var _Registered441 = false;
+var _Registered442 = false;
 function RegisterGeometryInputBlock() {
-  if (_Registered441) {
+  if (_Registered442) {
     return;
   }
-  _Registered441 = true;
+  _Registered442 = true;
   RegisterClass("BABYLON.GeometryInputBlock", GeometryInputBlock);
 }
 
@@ -245078,12 +247303,12 @@ var BoxBlock = (() => {
       Object.defineProperty(_a, Symbol.metadata, { enumerable: true, configurable: true, writable: true, value: _metadata });
   })(), _a;
 })();
-var _Registered442 = false;
+var _Registered443 = false;
 function RegisterBoxBlock() {
-  if (_Registered442) {
+  if (_Registered443) {
     return;
   }
-  _Registered442 = true;
+  _Registered443 = true;
   RegisterClass("BABYLON.BoxBlock", BoxBlock);
 }
 // ../../node_modules/@babylonjs/core/Meshes/Node/Blocks/geometryOptimizeBlock.pure.js
@@ -245262,12 +247487,12 @@ var GeometryOptimizeBlock = (() => {
       Object.defineProperty(_a, Symbol.metadata, { enumerable: true, configurable: true, writable: true, value: _metadata });
   })(), _a;
 })();
-var _Registered443 = false;
+var _Registered444 = false;
 function RegisterGeometryOptimizeBlock() {
-  if (_Registered443) {
+  if (_Registered444) {
     return;
   }
-  _Registered443 = true;
+  _Registered444 = true;
   RegisterClass("BABYLON.GeometryOptimizeBlock", GeometryOptimizeBlock);
 }
 // ../../node_modules/@babylonjs/core/Meshes/Node/Blocks/geometryOptimizeBlock.js
@@ -245402,12 +247627,12 @@ var PlaneBlock = (() => {
       Object.defineProperty(_a, Symbol.metadata, { enumerable: true, configurable: true, writable: true, value: _metadata });
   })(), _a;
 })();
-var _Registered444 = false;
+var _Registered445 = false;
 function RegisterPlaneBlock() {
-  if (_Registered444) {
+  if (_Registered445) {
     return;
   }
-  _Registered444 = true;
+  _Registered445 = true;
   RegisterClass("BABYLON.PlaneBlock", PlaneBlock);
 }
 // ../../node_modules/@babylonjs/core/Meshes/Node/Blocks/Sources/planeBlock.js
@@ -245504,12 +247729,12 @@ var MeshBlock = (() => {
       Object.defineProperty(_a, Symbol.metadata, { enumerable: true, configurable: true, writable: true, value: _metadata });
   })(), _a;
 })();
-var _Registered445 = false;
+var _Registered446 = false;
 function RegisterMeshBlock() {
-  if (_Registered445) {
+  if (_Registered446) {
     return;
   }
-  _Registered445 = true;
+  _Registered446 = true;
   RegisterClass("BABYLON.MeshBlock", MeshBlock);
 }
 // ../../node_modules/@babylonjs/core/Meshes/Node/Blocks/Sources/meshBlock.js
@@ -245607,12 +247832,12 @@ var IcoSphereBlock = (() => {
       Object.defineProperty(_a, Symbol.metadata, { enumerable: true, configurable: true, writable: true, value: _metadata });
   })(), _a;
 })();
-var _Registered446 = false;
+var _Registered447 = false;
 function RegisterIcoSphereBlock() {
-  if (_Registered446) {
+  if (_Registered447) {
     return;
   }
-  _Registered446 = true;
+  _Registered447 = true;
   RegisterClass("BABYLON.IcoSphereBlock", IcoSphereBlock);
 }
 // ../../node_modules/@babylonjs/core/Meshes/Node/Blocks/Sources/icoSphereBlock.js
@@ -245720,12 +247945,12 @@ var SphereBlock = (() => {
       Object.defineProperty(_a, Symbol.metadata, { enumerable: true, configurable: true, writable: true, value: _metadata });
   })(), _a;
 })();
-var _Registered447 = false;
+var _Registered448 = false;
 function RegisterSphereBlock() {
-  if (_Registered447) {
+  if (_Registered448) {
     return;
   }
-  _Registered447 = true;
+  _Registered448 = true;
   RegisterClass("BABYLON.SphereBlock", SphereBlock);
 }
 // ../../node_modules/@babylonjs/core/Meshes/Node/Blocks/Sources/sphereBlock.js
@@ -245828,12 +248053,12 @@ var GridBlock = (() => {
       Object.defineProperty(_a, Symbol.metadata, { enumerable: true, configurable: true, writable: true, value: _metadata });
   })(), _a;
 })();
-var _Registered448 = false;
+var _Registered449 = false;
 function RegisterGridBlock() {
-  if (_Registered448) {
+  if (_Registered449) {
     return;
   }
-  _Registered448 = true;
+  _Registered449 = true;
   RegisterClass("BABYLON.GridBlock", GridBlock);
 }
 // ../../node_modules/@babylonjs/core/Meshes/Node/Blocks/Sources/gridBlock.js
@@ -245921,12 +248146,12 @@ var TorusBlock = (() => {
       Object.defineProperty(_a, Symbol.metadata, { enumerable: true, configurable: true, writable: true, value: _metadata });
   })(), _a;
 })();
-var _Registered449 = false;
+var _Registered450 = false;
 function RegisterTorusBlock() {
-  if (_Registered449) {
+  if (_Registered450) {
     return;
   }
-  _Registered449 = true;
+  _Registered450 = true;
   RegisterClass("BABYLON.TorusBlock", TorusBlock);
 }
 // ../../node_modules/@babylonjs/core/Meshes/Node/Blocks/Sources/torusBlock.js
@@ -246045,12 +248270,12 @@ var CylinderBlock = (() => {
       Object.defineProperty(_a, Symbol.metadata, { enumerable: true, configurable: true, writable: true, value: _metadata });
   })(), _a;
 })();
-var _Registered450 = false;
+var _Registered451 = false;
 function RegisterCylinderBlock() {
-  if (_Registered450) {
+  if (_Registered451) {
     return;
   }
-  _Registered450 = true;
+  _Registered451 = true;
   RegisterClass("BABYLON.CylinderBlock", CylinderBlock);
 }
 // ../../node_modules/@babylonjs/core/Meshes/Node/Blocks/Sources/cylinderBlock.js
@@ -246148,12 +248373,12 @@ var CapsuleBlock = (() => {
       Object.defineProperty(_a, Symbol.metadata, { enumerable: true, configurable: true, writable: true, value: _metadata });
   })(), _a;
 })();
-var _Registered451 = false;
+var _Registered452 = false;
 function RegisterCapsuleBlock() {
-  if (_Registered451) {
+  if (_Registered452) {
     return;
   }
-  _Registered451 = true;
+  _Registered452 = true;
   RegisterClass("BABYLON.CapsuleBlock", CapsuleBlock);
 }
 // ../../node_modules/@babylonjs/core/Meshes/Node/Blocks/Sources/capsuleBlock.js
@@ -246241,12 +248466,12 @@ var DiscBlock = (() => {
       Object.defineProperty(_a, Symbol.metadata, { enumerable: true, configurable: true, writable: true, value: _metadata });
   })(), _a;
 })();
-var _Registered452 = false;
+var _Registered453 = false;
 function RegisterDiscBlock() {
-  if (_Registered452) {
+  if (_Registered453) {
     return;
   }
-  _Registered452 = true;
+  _Registered453 = true;
   RegisterClass("BABYLON.DiscBlock", DiscBlock);
 }
 // ../../node_modules/@babylonjs/core/Meshes/Node/Blocks/Sources/discBlock.js
@@ -246274,12 +248499,12 @@ class NullBlock extends NodeGeometryBlock {
     this.vector._storedValue = null;
   }
 }
-var _Registered453 = false;
+var _Registered454 = false;
 function RegisterNullBlock() {
-  if (_Registered453) {
+  if (_Registered454) {
     return;
   }
-  _Registered453 = true;
+  _Registered454 = true;
   RegisterClass("BABYLON.NullBlock", NullBlock);
 }
 // ../../node_modules/@babylonjs/core/Meshes/Node/Blocks/Sources/nullBlock.js
@@ -246338,12 +248563,12 @@ class PointListBlock extends NodeGeometryBlock {
     });
   }
 }
-var _Registered454 = false;
+var _Registered455 = false;
 function RegisterPointListBlock() {
-  if (_Registered454) {
+  if (_Registered455) {
     return;
   }
-  _Registered454 = true;
+  _Registered455 = true;
   RegisterClass("BABYLON.PointListBlock", PointListBlock);
 }
 // ../../node_modules/@babylonjs/core/Meshes/Node/Blocks/Sources/pointListBlock.js
@@ -246530,12 +248755,12 @@ var SetPositionsBlock = (() => {
       Object.defineProperty(_a, Symbol.metadata, { enumerable: true, configurable: true, writable: true, value: _metadata });
   })(), _a;
 })();
-var _Registered455 = false;
+var _Registered456 = false;
 function RegisterSetPositionsBlock() {
-  if (_Registered455) {
+  if (_Registered456) {
     return;
   }
-  _Registered455 = true;
+  _Registered456 = true;
   RegisterClass("BABYLON.SetPositionsBlock", SetPositionsBlock);
 }
 // ../../node_modules/@babylonjs/core/Meshes/Node/Blocks/Set/setPositionsBlock.js
@@ -246646,12 +248871,12 @@ var SetNormalsBlock = (() => {
       Object.defineProperty(_a, Symbol.metadata, { enumerable: true, configurable: true, writable: true, value: _metadata });
   })(), _a;
 })();
-var _Registered456 = false;
+var _Registered457 = false;
 function RegisterSetNormalsBlock() {
-  if (_Registered456) {
+  if (_Registered457) {
     return;
   }
-  _Registered456 = true;
+  _Registered457 = true;
   RegisterClass("BABYLON.SetNormalsBlock", SetNormalsBlock);
 }
 // ../../node_modules/@babylonjs/core/Meshes/Node/Blocks/Set/setNormalsBlock.js
@@ -246803,12 +249028,12 @@ var SetUVsBlock = (() => {
       Object.defineProperty(_a, Symbol.metadata, { enumerable: true, configurable: true, writable: true, value: _metadata });
   })(), _a;
 })();
-var _Registered457 = false;
+var _Registered458 = false;
 function RegisterSetUVsBlock() {
-  if (_Registered457) {
+  if (_Registered458) {
     return;
   }
-  _Registered457 = true;
+  _Registered458 = true;
   RegisterClass("BABYLON.SetUVsBlock", SetUVsBlock);
 }
 // ../../node_modules/@babylonjs/core/Meshes/Node/Blocks/Set/setUVsBlock.js
@@ -246934,12 +249159,12 @@ var SetColorsBlock = (() => {
       Object.defineProperty(_a, Symbol.metadata, { enumerable: true, configurable: true, writable: true, value: _metadata });
   })(), _a;
 })();
-var _Registered458 = false;
+var _Registered459 = false;
 function RegisterSetColorsBlock() {
-  if (_Registered458) {
+  if (_Registered459) {
     return;
   }
-  _Registered458 = true;
+  _Registered459 = true;
   RegisterClass("BABYLON.SetColorsBlock", SetColorsBlock);
 }
 // ../../node_modules/@babylonjs/core/Meshes/Node/Blocks/Set/setColorsBlock.js
@@ -247050,12 +249275,12 @@ var SetTangentsBlock = (() => {
       Object.defineProperty(_a, Symbol.metadata, { enumerable: true, configurable: true, writable: true, value: _metadata });
   })(), _a;
 })();
-var _Registered459 = false;
+var _Registered460 = false;
 function RegisterSetTangentsBlock() {
-  if (_Registered459) {
+  if (_Registered460) {
     return;
   }
-  _Registered459 = true;
+  _Registered460 = true;
   RegisterClass("BABYLON.SetTangentsBlock", SetTangentsBlock);
 }
 // ../../node_modules/@babylonjs/core/Meshes/Node/Blocks/Set/setTangentsBlock.js
@@ -247326,12 +249551,12 @@ var MathBlock = (() => {
       Object.defineProperty(_a, Symbol.metadata, { enumerable: true, configurable: true, writable: true, value: _metadata });
   })(), _a;
 })();
-var _Registered460 = false;
+var _Registered461 = false;
 function RegisterMathBlock() {
-  if (_Registered460) {
+  if (_Registered461) {
     return;
   }
-  _Registered460 = true;
+  _Registered461 = true;
   RegisterClass("BABYLON.MathBlock", MathBlock);
 }
 // ../../node_modules/@babylonjs/core/Meshes/Node/Blocks/mathBlock.js
@@ -247397,12 +249622,12 @@ class MapRangeBlock extends NodeGeometryBlock {
     };
   }
 }
-var _Registered461 = false;
+var _Registered462 = false;
 function RegisterMapRangeBlock() {
-  if (_Registered461) {
+  if (_Registered462) {
     return;
   }
-  _Registered461 = true;
+  _Registered462 = true;
   RegisterClass("BABYLON.MapRangeBlock", MapRangeBlock);
 }
 // ../../node_modules/@babylonjs/core/Meshes/Node/Blocks/mapRangeBlock.js
@@ -247574,12 +249799,12 @@ var ConditionBlock = (() => {
       Object.defineProperty(_a, Symbol.metadata, { enumerable: true, configurable: true, writable: true, value: _metadata });
   })(), _a;
 })();
-var _Registered462 = false;
+var _Registered463 = false;
 function RegisterConditionBlock() {
-  if (_Registered462) {
+  if (_Registered463) {
     return;
   }
-  _Registered462 = true;
+  _Registered463 = true;
   RegisterClass("BABYLON.ConditionBlock", ConditionBlock);
 }
 // ../../node_modules/@babylonjs/core/Meshes/Node/Blocks/conditionBlock.js
@@ -247738,12 +249963,12 @@ var RandomBlock = (() => {
       Object.defineProperty(_a, Symbol.metadata, { enumerable: true, configurable: true, writable: true, value: _metadata });
   })(), _a;
 })();
-var _Registered463 = false;
+var _Registered464 = false;
 function RegisterRandomBlock() {
-  if (_Registered463) {
+  if (_Registered464) {
     return;
   }
-  _Registered463 = true;
+  _Registered464 = true;
   RegisterClass("BABYLON.RandomBlock", RandomBlock);
 }
 // ../../node_modules/@babylonjs/core/Meshes/Node/Blocks/randomBlock.js
@@ -247877,12 +250102,12 @@ class NoiseBlock extends NodeGeometryBlock {
     };
   }
 }
-var _Registered464 = false;
+var _Registered465 = false;
 function RegisterNoiseBlock() {
-  if (_Registered464) {
+  if (_Registered465) {
     return;
   }
-  _Registered464 = true;
+  _Registered465 = true;
   RegisterClass("BABYLON.NoiseBlock", NoiseBlock);
 }
 // ../../node_modules/@babylonjs/core/Meshes/Node/Blocks/noiseBlock.js
@@ -248003,12 +250228,12 @@ var MergeGeometryBlock = (() => {
       Object.defineProperty(_a, Symbol.metadata, { enumerable: true, configurable: true, writable: true, value: _metadata });
   })(), _a;
 })();
-var _Registered465 = false;
+var _Registered466 = false;
 function RegisterMergeGeometryBlock() {
-  if (_Registered465) {
+  if (_Registered466) {
     return;
   }
-  _Registered465 = true;
+  _Registered466 = true;
   RegisterClass("BABYLON.MergeGeometryBlock", MergeGeometryBlock);
 }
 // ../../node_modules/@babylonjs/core/Meshes/Node/Blocks/mergeGeometryBlock.js
@@ -248137,12 +250362,12 @@ var GeometryCollectionBlock = (() => {
       Object.defineProperty(_a, Symbol.metadata, { enumerable: true, configurable: true, writable: true, value: _metadata });
   })(), _a;
 })();
-var _Registered466 = false;
+var _Registered467 = false;
 function RegisterGeometryCollectionBlock() {
-  if (_Registered466) {
+  if (_Registered467) {
     return;
   }
-  _Registered466 = true;
+  _Registered467 = true;
   RegisterClass("BABYLON.GeometryCollectionBlock", GeometryCollectionBlock);
 }
 // ../../node_modules/@babylonjs/core/Meshes/Node/Blocks/geometryCollectionBlock.js
@@ -248218,12 +250443,12 @@ var CleanGeometryBlock = (() => {
       Object.defineProperty(_a, Symbol.metadata, { enumerable: true, configurable: true, writable: true, value: _metadata });
   })(), _a;
 })();
-var _Registered467 = false;
+var _Registered468 = false;
 function RegisterCleanGeometryBlock() {
-  if (_Registered467) {
+  if (_Registered468) {
     return;
   }
-  _Registered467 = true;
+  _Registered468 = true;
   RegisterClass("BABYLON.CleanGeometryBlock", CleanGeometryBlock);
 }
 // ../../node_modules/@babylonjs/core/Meshes/Node/Blocks/cleanGeometryBlock.js
@@ -248259,12 +250484,12 @@ class GeometryElbowBlock extends NodeGeometryBlock {
     };
   }
 }
-var _Registered468 = false;
+var _Registered469 = false;
 function RegisterGeometryElbowBlock() {
-  if (_Registered468) {
+  if (_Registered469) {
     return;
   }
-  _Registered468 = true;
+  _Registered469 = true;
   RegisterClass("BABYLON.GeometryElbowBlock", GeometryElbowBlock);
 }
 // ../../node_modules/@babylonjs/core/Meshes/Node/Blocks/geometryElbowBlock.js
@@ -248304,12 +250529,12 @@ class ComputeNormalsBlock extends NodeGeometryBlock {
     };
   }
 }
-var _Registered469 = false;
+var _Registered470 = false;
 function RegisterComputeNormalsBlock() {
-  if (_Registered469) {
+  if (_Registered470) {
     return;
   }
-  _Registered469 = true;
+  _Registered470 = true;
   RegisterClass("BABYLON.ComputeNormalsBlock", ComputeNormalsBlock);
 }
 // ../../node_modules/@babylonjs/core/Meshes/Node/Blocks/computeNormalsBlock.js
@@ -248519,12 +250744,12 @@ class VectorConverterBlock extends NodeGeometryBlock {
     wOutput._storedFunction = (state) => getData(state).w;
   }
 }
-var _Registered470 = false;
+var _Registered471 = false;
 function RegisterVectorConverterBlock() {
-  if (_Registered470) {
+  if (_Registered471) {
     return;
   }
-  _Registered470 = true;
+  _Registered471 = true;
   RegisterClass("BABYLON.VectorConverterBlock", VectorConverterBlock);
 }
 // ../../node_modules/@babylonjs/core/Meshes/Node/Blocks/vectorConverterBlock.js
@@ -248562,12 +250787,12 @@ class NormalizeVectorBlock extends NodeGeometryBlock {
     this.output._storedFunction = (state) => this.input.getConnectedValue(state).normalize();
   }
 }
-var _Registered471 = false;
+var _Registered472 = false;
 function RegisterNormalizeVectorBlock() {
-  if (_Registered471) {
+  if (_Registered472) {
     return;
   }
-  _Registered471 = true;
+  _Registered472 = true;
   RegisterClass("BABYLON.NormalizeVectorBlock", NormalizeVectorBlock);
 }
 // ../../node_modules/@babylonjs/core/Meshes/Node/Blocks/normalizeVectorBlock.js
@@ -248656,12 +250881,12 @@ var SetMaterialIDBlock = (() => {
       Object.defineProperty(_a, Symbol.metadata, { enumerable: true, configurable: true, writable: true, value: _metadata });
   })(), _a;
 })();
-var _Registered472 = false;
+var _Registered473 = false;
 function RegisterSetMaterialIDBlock() {
-  if (_Registered472) {
+  if (_Registered473) {
     return;
   }
-  _Registered472 = true;
+  _Registered473 = true;
   RegisterClass("BABYLON.SetMaterialIDBlock", SetMaterialIDBlock);
 }
 // ../../node_modules/@babylonjs/core/Meshes/Node/Blocks/Set/setMaterialIDBlock.js
@@ -248823,12 +251048,12 @@ var LatticeBlock = (() => {
       Object.defineProperty(_a, Symbol.metadata, { enumerable: true, configurable: true, writable: true, value: _metadata });
   })(), _a;
 })();
-var _Registered473 = false;
+var _Registered474 = false;
 function RegisterLatticeBlock() {
-  if (_Registered473) {
+  if (_Registered474) {
     return;
   }
-  _Registered473 = true;
+  _Registered474 = true;
   RegisterClass("BABYLON.LatticeBlock", LatticeBlock);
 }
 // ../../node_modules/@babylonjs/core/Meshes/Node/Blocks/Set/latticeBlock.js
@@ -249071,12 +251296,12 @@ var GeometryTrigonometryBlock = (() => {
       Object.defineProperty(_a, Symbol.metadata, { enumerable: true, configurable: true, writable: true, value: _metadata });
   })(), _a;
 })();
-var _Registered474 = false;
+var _Registered475 = false;
 function RegisterGeometryTrigonometryBlock() {
-  if (_Registered474) {
+  if (_Registered475) {
     return;
   }
-  _Registered474 = true;
+  _Registered475 = true;
   RegisterClass("BABYLON.GeometryTrigonometryBlock", GeometryTrigonometryBlock);
 }
 // ../../node_modules/@babylonjs/core/Meshes/Node/Blocks/geometryTrigonometryBlock.js
@@ -249215,12 +251440,12 @@ var GeometryTransformBlock = (() => {
       Object.defineProperty(_a, Symbol.metadata, { enumerable: true, configurable: true, writable: true, value: _metadata });
   })(), _a;
 })();
-var _Registered475 = false;
+var _Registered476 = false;
 function RegisterGeometryTransformBlock() {
-  if (_Registered475) {
+  if (_Registered476) {
     return;
   }
-  _Registered475 = true;
+  _Registered476 = true;
   RegisterClass("BABYLON.GeometryTransformBlock", GeometryTransformBlock);
 }
 // ../../node_modules/@babylonjs/core/Meshes/Node/Blocks/geometryTransformBlock.js
@@ -249251,12 +251476,12 @@ class RotationXBlock extends NodeGeometryBlock {
     };
   }
 }
-var _Registered476 = false;
+var _Registered477 = false;
 function RegisterRotationXBlock() {
-  if (_Registered476) {
+  if (_Registered477) {
     return;
   }
-  _Registered476 = true;
+  _Registered477 = true;
   RegisterClass("BABYLON.RotationXBlock", RotationXBlock);
 }
 // ../../node_modules/@babylonjs/core/Meshes/Node/Blocks/Matrices/rotationXBlock.js
@@ -249287,12 +251512,12 @@ class RotationYBlock extends NodeGeometryBlock {
     };
   }
 }
-var _Registered477 = false;
+var _Registered478 = false;
 function RegisterRotationYBlock() {
-  if (_Registered477) {
+  if (_Registered478) {
     return;
   }
-  _Registered477 = true;
+  _Registered478 = true;
   RegisterClass("BABYLON.RotationYBlock", RotationYBlock);
 }
 // ../../node_modules/@babylonjs/core/Meshes/Node/Blocks/Matrices/rotationYBlock.js
@@ -249323,12 +251548,12 @@ class RotationZBlock extends NodeGeometryBlock {
     };
   }
 }
-var _Registered478 = false;
+var _Registered479 = false;
 function RegisterRotationZBlock() {
-  if (_Registered478) {
+  if (_Registered479) {
     return;
   }
-  _Registered478 = true;
+  _Registered479 = true;
   RegisterClass("BABYLON.RotationZBlock", RotationZBlock);
 }
 // ../../node_modules/@babylonjs/core/Meshes/Node/Blocks/Matrices/rotationZBlock.js
@@ -249367,12 +251592,12 @@ class ScalingBlock extends NodeGeometryBlock {
     };
   }
 }
-var _Registered479 = false;
+var _Registered480 = false;
 function RegisterScalingBlock() {
-  if (_Registered479) {
+  if (_Registered480) {
     return;
   }
-  _Registered479 = true;
+  _Registered480 = true;
   RegisterClass("BABYLON.ScalingBlock", ScalingBlock);
 }
 // ../../node_modules/@babylonjs/core/Meshes/Node/Blocks/Matrices/scalingBlock.js
@@ -249413,12 +251638,12 @@ class AlignBlock extends NodeGeometryBlock {
     };
   }
 }
-var _Registered480 = false;
+var _Registered481 = false;
 function RegisterAlignBlock() {
-  if (_Registered480) {
+  if (_Registered481) {
     return;
   }
-  _Registered480 = true;
+  _Registered481 = true;
   RegisterClass("BABYLON.AlignBlock", AlignBlock);
 }
 // ../../node_modules/@babylonjs/core/Meshes/Node/Blocks/Matrices/alignBlock.js
@@ -249457,12 +251682,12 @@ class TranslationBlock extends NodeGeometryBlock {
     };
   }
 }
-var _Registered481 = false;
+var _Registered482 = false;
 function RegisterTranslationBlock() {
-  if (_Registered481) {
+  if (_Registered482) {
     return;
   }
-  _Registered481 = true;
+  _Registered482 = true;
   RegisterClass("BABYLON.TranslationBlock", TranslationBlock);
 }
 // ../../node_modules/@babylonjs/core/Meshes/Node/Blocks/Matrices/translationBlock.js
@@ -249661,12 +251886,12 @@ var InstantiateOnVerticesBlock = (() => {
       Object.defineProperty(_a, Symbol.metadata, { enumerable: true, configurable: true, writable: true, value: _metadata });
   })(), _a;
 })();
-var _Registered482 = false;
+var _Registered483 = false;
 function RegisterInstantiateOnVerticesBlock() {
-  if (_Registered482) {
+  if (_Registered483) {
     return;
   }
-  _Registered482 = true;
+  _Registered483 = true;
   RegisterClass("BABYLON.InstantiateOnVerticesBlock", InstantiateOnVerticesBlock);
 }
 // ../../node_modules/@babylonjs/core/Meshes/Node/Blocks/Instances/instantiateOnVerticesBlock.js
@@ -249880,12 +252105,12 @@ var InstantiateOnFacesBlock = (() => {
       Object.defineProperty(_a, Symbol.metadata, { enumerable: true, configurable: true, writable: true, value: _metadata });
   })(), _a;
 })();
-var _Registered483 = false;
+var _Registered484 = false;
 function RegisterInstantiateOnFacesBlock() {
-  if (_Registered483) {
+  if (_Registered484) {
     return;
   }
-  _Registered483 = true;
+  _Registered484 = true;
   RegisterClass("BABYLON.InstantiateOnFacesBlock", InstantiateOnFacesBlock);
 }
 // ../../node_modules/@babylonjs/core/Meshes/Node/Blocks/Instances/instantiateOnFacesBlock.js
@@ -250127,12 +252352,12 @@ var InstantiateOnVolumeBlock = (() => {
       Object.defineProperty(_a, Symbol.metadata, { enumerable: true, configurable: true, writable: true, value: _metadata });
   })(), _a;
 })();
-var _Registered484 = false;
+var _Registered485 = false;
 function RegisterInstantiateOnVolumeBlock() {
-  if (_Registered484) {
+  if (_Registered485) {
     return;
   }
-  _Registered484 = true;
+  _Registered485 = true;
   RegisterClass("BABYLON.InstantiateOnVolumeBlock", InstantiateOnVolumeBlock);
 }
 // ../../node_modules/@babylonjs/core/Meshes/Node/Blocks/Instances/instantiateOnVolumeBlock.js
@@ -250289,12 +252514,12 @@ class InstantiateBlock extends InstantiateBaseBlock {
     }
   }
 }
-var _Registered485 = false;
+var _Registered486 = false;
 function RegisterInstantiateBlock() {
-  if (_Registered485) {
+  if (_Registered486) {
     return;
   }
-  _Registered485 = true;
+  _Registered486 = true;
   RegisterClass("BABYLON.InstantiateBlock", InstantiateBlock);
 }
 // ../../node_modules/@babylonjs/core/Meshes/Node/Blocks/Instances/instantiateBlock.js
@@ -250369,12 +252594,12 @@ class InstantiateLinearBlock extends InstantiateBaseBlock {
     }
   }
 }
-var _Registered486 = false;
+var _Registered487 = false;
 function RegisterInstantiateLinearBlock() {
-  if (_Registered486) {
+  if (_Registered487) {
     return;
   }
-  _Registered486 = true;
+  _Registered487 = true;
   RegisterClass("BABYLON.InstantiateLinearBlock", InstantiateLinearBlock);
 }
 // ../../node_modules/@babylonjs/core/Meshes/Node/Blocks/Instances/instantiateLinearBlock.js
@@ -250474,12 +252699,12 @@ class InstantiateRadialBlock extends InstantiateBaseBlock {
     }
   }
 }
-var _Registered487 = false;
+var _Registered488 = false;
 function RegisterInstantiateRadialBlock() {
-  if (_Registered487) {
+  if (_Registered488) {
     return;
   }
-  _Registered487 = true;
+  _Registered488 = true;
   RegisterClass("BABYLON.InstantiateRadialBlock", InstantiateRadialBlock);
 }
 // ../../node_modules/@babylonjs/core/Meshes/Node/Blocks/Instances/instantiateRadialBlock.js
@@ -250540,12 +252765,12 @@ class IntFloatConverterBlock extends NodeGeometryBlock {
     };
   }
 }
-var _Registered488 = false;
+var _Registered489 = false;
 function RegisterIntFloatConverterBlock() {
-  if (_Registered488) {
+  if (_Registered489) {
     return;
   }
-  _Registered488 = true;
+  _Registered489 = true;
   RegisterClass("BABYLON.IntFloatConverterBlock", IntFloatConverterBlock);
 }
 // ../../node_modules/@babylonjs/core/Meshes/Node/Blocks/intFloatConverterBlock.js
@@ -250612,12 +252837,12 @@ class DebugBlock extends NodeGeometryBlock {
     }
   }
 }
-var _Registered489 = false;
+var _Registered490 = false;
 function RegisterMeshesNodeBlocksDebugBlock() {
-  if (_Registered489) {
+  if (_Registered490) {
     return;
   }
-  _Registered489 = true;
+  _Registered490 = true;
   RegisterClass("BABYLON.DebugBlock", DebugBlock);
 }
 // ../../node_modules/@babylonjs/core/Meshes/Node/Blocks/debugBlock.js
@@ -250692,12 +252917,12 @@ class GeometryInfoBlock extends NodeGeometryBlock {
     };
   }
 }
-var _Registered490 = false;
+var _Registered491 = false;
 function RegisterGeometryInfoBlock() {
-  if (_Registered490) {
+  if (_Registered491) {
     return;
   }
-  _Registered490 = true;
+  _Registered491 = true;
   RegisterClass("BABYLON.GeometryInfoBlock", GeometryInfoBlock);
 }
 // ../../node_modules/@babylonjs/core/Meshes/Node/Blocks/geometryInfoBlock.js
@@ -250834,12 +253059,12 @@ var MappingBlock = (() => {
       Object.defineProperty(_a, Symbol.metadata, { enumerable: true, configurable: true, writable: true, value: _metadata });
   })(), _a;
 })();
-var _Registered491 = false;
+var _Registered492 = false;
 function RegisterMappingBlock() {
-  if (_Registered491) {
+  if (_Registered492) {
     return;
   }
-  _Registered491 = true;
+  _Registered492 = true;
   RegisterClass("BABYLON.MappingBlock", MappingBlock);
 }
 // ../../node_modules/@babylonjs/core/Meshes/Node/Blocks/mappingBlock.js
@@ -250880,12 +253105,12 @@ class MatrixComposeBlock extends NodeGeometryBlock {
     };
   }
 }
-var _Registered492 = false;
+var _Registered493 = false;
 function RegisterMatrixComposeBlock() {
-  if (_Registered492) {
+  if (_Registered493) {
     return;
   }
-  _Registered492 = true;
+  _Registered493 = true;
   RegisterClass("BABYLON.MatrixComposeBlock", MatrixComposeBlock);
 }
 // ../../node_modules/@babylonjs/core/Meshes/Node/Blocks/matrixComposeBlock.js
@@ -250976,12 +253201,12 @@ class TeleportInBlock extends NodeGeometryBlock {
     }
   }
 }
-var _Registered493 = false;
+var _Registered494 = false;
 function RegisterMeshesNodeBlocksTeleportTeleportInBlock() {
-  if (_Registered493) {
+  if (_Registered494) {
     return;
   }
-  _Registered493 = true;
+  _Registered494 = true;
   RegisterClass("BABYLON.TeleportInBlock", TeleportInBlock);
 }
 // ../../node_modules/@babylonjs/core/Meshes/Node/Blocks/Teleport/teleportInBlock.js
@@ -251059,12 +253284,12 @@ class TeleportOutBlock extends NodeGeometryBlock {
     this._tempEntryPointUniqueId = serializationObject.entryPoint;
   }
 }
-var _Registered494 = false;
+var _Registered495 = false;
 function RegisterMeshesNodeBlocksTeleportTeleportOutBlock() {
-  if (_Registered494) {
+  if (_Registered495) {
     return;
   }
-  _Registered494 = true;
+  _Registered495 = true;
   RegisterClass("BABYLON.TeleportOutBlock", TeleportOutBlock);
 }
 // ../../node_modules/@babylonjs/core/Meshes/Node/Blocks/Teleport/teleportOutBlock.js
@@ -251196,12 +253421,12 @@ class GeometryTextureBlock extends NodeGeometryBlock {
     }
   }
 }
-var _Registered495 = false;
+var _Registered496 = false;
 function RegisterGeometryTextureBlock() {
-  if (_Registered495) {
+  if (_Registered496) {
     return;
   }
-  _Registered495 = true;
+  _Registered496 = true;
   RegisterClass("BABYLON.GeometryTextureBlock", GeometryTextureBlock);
 }
 // ../../node_modules/@babylonjs/core/Meshes/Node/Blocks/Textures/geometryTextureBlock.js
@@ -251365,12 +253590,12 @@ var GeometryTextureFetchBlock = (() => {
       Object.defineProperty(_a, Symbol.metadata, { enumerable: true, configurable: true, writable: true, value: _metadata });
   })(), _a;
 })();
-var _Registered496 = false;
+var _Registered497 = false;
 function RegisterGeometryTextureFetchBlock() {
-  if (_Registered496) {
+  if (_Registered497) {
     return;
   }
-  _Registered496 = true;
+  _Registered497 = true;
   RegisterClass("BABYLON.GeometryTextureFetchBlock", GeometryTextureFetchBlock);
 }
 // ../../node_modules/@babylonjs/core/Meshes/Node/Blocks/Textures/geometryTextureFetchBlock.js
@@ -251417,12 +253642,12 @@ class BoundingBlock extends NodeGeometryBlock {
     };
   }
 }
-var _Registered497 = false;
+var _Registered498 = false;
 function RegisterBoundingBlock() {
-  if (_Registered497) {
+  if (_Registered498) {
     return;
   }
-  _Registered497 = true;
+  _Registered498 = true;
   RegisterClass("BABYLON.BoundingBlock", BoundingBlock);
 }
 // ../../node_modules/@babylonjs/core/Meshes/Node/Blocks/boundingBlock.js
@@ -251605,12 +253830,12 @@ var BooleanGeometryBlock = (() => {
       Object.defineProperty(_a, Symbol.metadata, { enumerable: true, configurable: true, writable: true, value: _metadata });
   })(), _a;
 })();
-var _Registered498 = false;
+var _Registered499 = false;
 function RegisterBooleanGeometryBlock() {
-  if (_Registered498) {
+  if (_Registered499) {
     return;
   }
-  _Registered498 = true;
+  _Registered499 = true;
   RegisterClass("BABYLON.BooleanGeometryBlock", BooleanGeometryBlock);
 }
 // ../../node_modules/@babylonjs/core/Meshes/Node/Blocks/booleanGeometryBlock.js
@@ -251674,12 +253899,12 @@ class GeometryArcTan2Block extends NodeGeometryBlock {
     };
   }
 }
-var _Registered499 = false;
+var _Registered500 = false;
 function RegisterGeometryArcTan2Block() {
-  if (_Registered499) {
+  if (_Registered500) {
     return;
   }
-  _Registered499 = true;
+  _Registered500 = true;
   RegisterClass("BABYLON.GeometryArcTan2Block", GeometryArcTan2Block);
 }
 // ../../node_modules/@babylonjs/core/Meshes/Node/Blocks/geometryArcTan2Block.js
@@ -251749,12 +253974,12 @@ class GeometryLerpBlock extends NodeGeometryBlock {
     return this;
   }
 }
-var _Registered500 = false;
+var _Registered501 = false;
 function RegisterGeometryLerpBlock() {
-  if (_Registered500) {
+  if (_Registered501) {
     return;
   }
-  _Registered500 = true;
+  _Registered501 = true;
   RegisterClass("BABYLON.GeometryLerpBlock", GeometryLerpBlock);
 }
 // ../../node_modules/@babylonjs/core/Meshes/Node/Blocks/geometryLerpBlock.js
@@ -251830,12 +254055,12 @@ class GeometryNLerpBlock extends NodeGeometryBlock {
     return this;
   }
 }
-var _Registered501 = false;
+var _Registered502 = false;
 function RegisterGeometryNLerpBlock() {
-  if (_Registered501) {
+  if (_Registered502) {
     return;
   }
-  _Registered501 = true;
+  _Registered502 = true;
   RegisterClass("BABYLON.GeometryNLerpBlock", GeometryNLerpBlock);
 }
 // ../../node_modules/@babylonjs/core/Meshes/Node/Blocks/geometryNLerpBlock.js
@@ -251902,12 +254127,12 @@ class GeometryStepBlock extends NodeGeometryBlock {
     return this;
   }
 }
-var _Registered502 = false;
+var _Registered503 = false;
 function RegisterGeometryStepBlock() {
-  if (_Registered502) {
+  if (_Registered503) {
     return;
   }
-  _Registered502 = true;
+  _Registered503 = true;
   RegisterClass("BABYLON.GeometryStepBlock", GeometryStepBlock);
 }
 // ../../node_modules/@babylonjs/core/Meshes/Node/Blocks/geometryStepBlock.js
@@ -251977,12 +254202,12 @@ class GeometrySmoothStepBlock extends NodeGeometryBlock {
     return this;
   }
 }
-var _Registered503 = false;
+var _Registered504 = false;
 function RegisterGeometrySmoothStepBlock() {
-  if (_Registered503) {
+  if (_Registered504) {
     return;
   }
-  _Registered503 = true;
+  _Registered504 = true;
   RegisterClass("BABYLON.GeometrySmoothStepBlock", GeometrySmoothStepBlock);
 }
 // ../../node_modules/@babylonjs/core/Meshes/Node/Blocks/geometrySmoothStepBlock.js
@@ -252047,12 +254272,12 @@ class GeometryModBlock extends NodeGeometryBlock {
     return this;
   }
 }
-var _Registered504 = false;
+var _Registered505 = false;
 function RegisterGeometryModBlock() {
-  if (_Registered504) {
+  if (_Registered505) {
     return;
   }
-  _Registered504 = true;
+  _Registered505 = true;
   RegisterClass("BABYLON.GeometryModBlock", GeometryModBlock);
 }
 // ../../node_modules/@babylonjs/core/Meshes/Node/Blocks/geometryModBlock.js
@@ -252117,12 +254342,12 @@ class GeometryPowBlock extends NodeGeometryBlock {
     return this;
   }
 }
-var _Registered505 = false;
+var _Registered506 = false;
 function RegisterGeometryPowBlock() {
-  if (_Registered505) {
+  if (_Registered506) {
     return;
   }
-  _Registered505 = true;
+  _Registered506 = true;
   RegisterClass("BABYLON.GeometryPowBlock", GeometryPowBlock);
 }
 // ../../node_modules/@babylonjs/core/Meshes/Node/Blocks/geometryPowBlock.js
@@ -252208,12 +254433,12 @@ class GeometryClampBlock extends NodeGeometryBlock {
     this.maximum = serializationObject.maximum;
   }
 }
-var _Registered506 = false;
+var _Registered507 = false;
 function RegisterGeometryClampBlock() {
-  if (_Registered506) {
+  if (_Registered507) {
     return;
   }
-  _Registered506 = true;
+  _Registered507 = true;
   RegisterClass("BABYLON.GeometryClampBlock", GeometryClampBlock);
 }
 // ../../node_modules/@babylonjs/core/Meshes/Node/Blocks/geometryClampBlock.js
@@ -252272,12 +254497,12 @@ class GeometryCrossBlock extends NodeGeometryBlock {
     return this;
   }
 }
-var _Registered507 = false;
+var _Registered508 = false;
 function RegisterGeometryCrossBlock() {
-  if (_Registered507) {
+  if (_Registered508) {
     return;
   }
-  _Registered507 = true;
+  _Registered508 = true;
   RegisterClass("BABYLON.GeometryCrossBlock", GeometryCrossBlock);
 }
 // ../../node_modules/@babylonjs/core/Meshes/Node/Blocks/geometryCrossBlock.js
@@ -252527,12 +254752,12 @@ var GeometryCurveBlock = (() => {
       Object.defineProperty(_a, Symbol.metadata, { enumerable: true, configurable: true, writable: true, value: _metadata });
   })(), _a;
 })();
-var _Registered508 = false;
+var _Registered509 = false;
 function RegisterGeometryCurveBlock() {
-  if (_Registered508) {
+  if (_Registered509) {
     return;
   }
-  _Registered508 = true;
+  _Registered509 = true;
   RegisterClass("BABYLON.GeometryCurveBlock", GeometryCurveBlock);
 }
 // ../../node_modules/@babylonjs/core/Meshes/Node/Blocks/geometryCurveBlock.js
@@ -252577,12 +254802,12 @@ class GeometryDesaturateBlock extends NodeGeometryBlock {
     return this;
   }
 }
-var _Registered509 = false;
+var _Registered510 = false;
 function RegisterGeometryDesaturateBlock() {
-  if (_Registered509) {
+  if (_Registered510) {
     return;
   }
-  _Registered509 = true;
+  _Registered510 = true;
   RegisterClass("BABYLON.GeometryDesaturateBlock", GeometryDesaturateBlock);
 }
 // ../../node_modules/@babylonjs/core/Meshes/Node/Blocks/geometryDesaturateBlock.js
@@ -252652,12 +254877,12 @@ class GeometryPosterizeBlock extends NodeGeometryBlock {
     return this;
   }
 }
-var _Registered510 = false;
+var _Registered511 = false;
 function RegisterGeometryPosterizeBlock() {
-  if (_Registered510) {
+  if (_Registered511) {
     return;
   }
-  _Registered510 = true;
+  _Registered511 = true;
   RegisterClass("BABYLON.GeometryPosterizeBlock", GeometryPosterizeBlock);
 }
 // ../../node_modules/@babylonjs/core/Meshes/Node/Blocks/geometryPosterizeBlock.js
@@ -252721,12 +254946,12 @@ class GeometryReplaceColorBlock extends NodeGeometryBlock {
     return this;
   }
 }
-var _Registered511 = false;
+var _Registered512 = false;
 function RegisterGeometryReplaceColorBlock() {
-  if (_Registered511) {
+  if (_Registered512) {
     return;
   }
-  _Registered511 = true;
+  _Registered512 = true;
   RegisterClass("BABYLON.GeometryReplaceColorBlock", GeometryReplaceColorBlock);
 }
 // ../../node_modules/@babylonjs/core/Meshes/Node/Blocks/geometryReplaceColorBlock.js
@@ -252773,12 +254998,12 @@ class GeometryDistanceBlock extends NodeGeometryBlock {
     return this;
   }
 }
-var _Registered512 = false;
+var _Registered513 = false;
 function RegisterGeometryDistanceBlock() {
-  if (_Registered512) {
+  if (_Registered513) {
     return;
   }
-  _Registered512 = true;
+  _Registered513 = true;
   RegisterClass("BABYLON.GeometryDistanceBlock", GeometryDistanceBlock);
 }
 // ../../node_modules/@babylonjs/core/Meshes/Node/Blocks/geometryDistanceBlock.js
@@ -252825,12 +255050,12 @@ class GeometryDotBlock extends NodeGeometryBlock {
     return this;
   }
 }
-var _Registered513 = false;
+var _Registered514 = false;
 function RegisterGeometryDotBlock() {
-  if (_Registered513) {
+  if (_Registered514) {
     return;
   }
-  _Registered513 = true;
+  _Registered514 = true;
   RegisterClass("BABYLON.GeometryDotBlock", GeometryDotBlock);
 }
 // ../../node_modules/@babylonjs/core/Meshes/Node/Blocks/geometryDotBlock.js
@@ -252869,12 +255094,12 @@ class GeometryLengthBlock extends NodeGeometryBlock {
     return this;
   }
 }
-var _Registered514 = false;
+var _Registered515 = false;
 function RegisterGeometryLengthBlock() {
-  if (_Registered514) {
+  if (_Registered515) {
     return;
   }
-  _Registered514 = true;
+  _Registered515 = true;
   RegisterClass("BABYLON.GeometryLengthBlock", GeometryLengthBlock);
 }
 // ../../node_modules/@babylonjs/core/Meshes/Node/Blocks/geometryLengthBlock.js
@@ -252916,12 +255141,12 @@ class GeometryRotate2dBlock extends NodeGeometryBlock {
     return this;
   }
 }
-var _Registered515 = false;
+var _Registered516 = false;
 function RegisterGeometryRotate2dBlock() {
-  if (_Registered515) {
+  if (_Registered516) {
     return;
   }
-  _Registered515 = true;
+  _Registered516 = true;
   RegisterClass("BABYLON.GeometryRotate2dBlock", GeometryRotate2dBlock);
 }
 // ../../node_modules/@babylonjs/core/Meshes/Node/Blocks/geometryRotate2dBlock.js
@@ -252964,12 +255189,12 @@ class GeometryInterceptorBlock extends NodeGeometryBlock {
     };
   }
 }
-var _Registered516 = false;
+var _Registered517 = false;
 function RegisterGeometryInterceptorBlock() {
-  if (_Registered516) {
+  if (_Registered517) {
     return;
   }
-  _Registered516 = true;
+  _Registered517 = true;
   RegisterClass("BABYLON.GeometryInterceptorBlock", GeometryInterceptorBlock);
 }
 // ../../node_modules/@babylonjs/core/Meshes/Node/Blocks/geometryInterceptorBlock.js
@@ -253248,12 +255473,12 @@ var GeometryEaseBlock = (() => {
       Object.defineProperty(_a, Symbol.metadata, { enumerable: true, configurable: true, writable: true, value: _metadata });
   })(), _a;
 })();
-var _Registered517 = false;
+var _Registered518 = false;
 function RegisterGeometryEaseBlock() {
-  if (_Registered517) {
+  if (_Registered518) {
     return;
   }
-  _Registered517 = true;
+  _Registered518 = true;
   RegisterClass("BABYLON.GeometryEaseBlock", GeometryEaseBlock);
 }
 // ../../node_modules/@babylonjs/core/Meshes/Node/Blocks/geometryEaseBlock.js
@@ -253431,12 +255656,12 @@ var AggregatorBlock = (() => {
       Object.defineProperty(_a, Symbol.metadata, { enumerable: true, configurable: true, writable: true, value: _metadata });
   })(), _a;
 })();
-var _Registered518 = false;
+var _Registered519 = false;
 function RegisterAggregatorBlock() {
-  if (_Registered518) {
+  if (_Registered519) {
     return;
   }
-  _Registered518 = true;
+  _Registered519 = true;
   RegisterClass("BABYLON.AggregatorBlock", AggregatorBlock);
 }
 // ../../node_modules/@babylonjs/core/Meshes/Node/Blocks/Set/aggregatorBlock.js
@@ -253523,12 +255748,12 @@ var SubdivideBlock = (() => {
       Object.defineProperty(_a, Symbol.metadata, { enumerable: true, configurable: true, writable: true, value: _metadata });
   })(), _a;
 })();
-var _Registered519 = false;
+var _Registered520 = false;
 function RegisterSubdivideBlock() {
-  if (_Registered519) {
+  if (_Registered520) {
     return;
   }
-  _Registered519 = true;
+  _Registered520 = true;
   RegisterClass("BABYLON.SubdivideBlock", SubdivideBlock);
 }
 // ../../node_modules/@babylonjs/core/Meshes/Node/Blocks/subdivideBlock.js
@@ -253780,12 +256005,12 @@ var ExtrudeGeometryBlock = (() => {
       Object.defineProperty(_a, Symbol.metadata, { enumerable: true, configurable: true, writable: true, value: _metadata });
   })(), _a;
 })();
-var _Registered520 = false;
+var _Registered521 = false;
 function RegisterExtrudeGeometryBlock() {
-  if (_Registered520) {
+  if (_Registered521) {
     return;
   }
-  _Registered520 = true;
+  _Registered521 = true;
   RegisterClass("BABYLON.ExtrudeGeometryBlock", ExtrudeGeometryBlock);
 }
 // ../../node_modules/@babylonjs/core/Meshes/Node/Blocks/extrudeGeometryBlock.js
@@ -255076,12 +257301,12 @@ var BevelBlock = (() => {
       Object.defineProperty(_a, Symbol.metadata, { enumerable: true, configurable: true, writable: true, value: _metadata });
   })(), _a;
 })();
-var _Registered521 = false;
+var _Registered522 = false;
 function RegisterBevelBlock() {
-  if (_Registered521) {
+  if (_Registered522) {
     return;
   }
-  _Registered521 = true;
+  _Registered522 = true;
   RegisterClass("BABYLON.BevelBlock", BevelBlock);
 }
 // ../../node_modules/@babylonjs/core/Meshes/Node/Blocks/bevelBlock.js
@@ -256598,6 +258823,7 @@ class GaussianSplattingMeshBase extends Mesh {
     this._vertexCount = 0;
     this._worker = null;
     this._modelViewProjectionMatrix = Matrix.Identity();
+    this._nativeSortViewProjectionMatrix = Matrix.Identity();
     this._canPostToWorker = true;
     this._readyToDisplay = false;
     this._sortRequestId = 0;
@@ -256678,6 +258904,7 @@ class GaussianSplattingMeshBase extends Mesh {
     this.viewUpdateThreshold = GaussianSplattingMeshBase._DefaultViewUpdateThreshold;
     this._disableDepthSort = false;
     this._loadingPromise = null;
+    this._nativeSortWorldMatrices = [];
     this._collectRecentViewInfo = (info) => {
       if (this._gpuCollectFrameId - info.frameIdLastUpdate <= 1 && this._gpuViewInfos.indexOf(info) < 0) {
         this._gpuViewInfos.push(info);
@@ -256813,7 +259040,7 @@ class GaussianSplattingMeshBase extends Mesh {
   _getCameraDirection(camera) {
     const cameraViewMatrix = camera.getViewMatrix();
     const cameraProjectionMatrix = camera.getProjectionMatrix();
-    const cameraViewProjectionMatrix = TmpVectors.Matrix[0];
+    const cameraViewProjectionMatrix = this._nativeSortViewProjectionMatrix;
     cameraViewMatrix.multiplyToRef(cameraProjectionMatrix, cameraViewProjectionMatrix);
     const modelMatrix = this.computeWorldMatrix(true);
     const modelViewMatrix = TmpVectors.Matrix[1];
@@ -256868,7 +259095,7 @@ class GaussianSplattingMeshBase extends Mesh {
       }
       return a.frameIdLastUpdate - b.frameIdLastUpdate;
     });
-    const hasNativeSort = !!Native2?.sortSplats && !!this._splatPositions && !!this._splatIndex;
+    const hasNativeSort = !!(Native2?.sortSplatIndices || Native2?.sortSplats) && !!this._splatPositions && !!this._splatIndex;
     const sortRequired = this._isSortRequired();
     const hasSortFunction = sortRequired && !this._disableDepthSort && (this._worker || hasNativeSort);
     if (forced && !sortRequired && !this._disableDepthSort) {
@@ -256905,8 +259132,10 @@ class GaussianSplattingMeshBase extends Mesh {
               rightHanded: this._scene.useRightHandedSystem,
               logSortPerformance: GaussianSplattingMeshBase.LogSortPerformance
             }, [this._depthMix.buffer]);
-          } else if (Native2?.sortSplats) {
-            if (this._activeSplatRanges) {
+          } else if (Native2?.sortSplatIndices || Native2?.sortSplats) {
+            if (Native2.sortSplatIndices) {
+              this._sortSplatIndicesNative(worldMatrix);
+            } else if (this._activeSplatRanges) {
               this._updateSplatIndexBuffer(this._vertexCount);
             } else {
               Native2.sortSplats(this._modelViewProjectionMatrix, this._splatPositions, this._splatIndex, this._scene.useRightHandedSystem);
@@ -257021,6 +259250,26 @@ class GaussianSplattingMeshBase extends Mesh {
   }
   _getGpuSortPartMatrices() {
     return null;
+  }
+  _getSortPartIndices() {
+    return null;
+  }
+  _getNativeSortWorldMatrices(worldMatrix) {
+    this._nativeSortWorldMatrices[0] = worldMatrix;
+    return this._nativeSortWorldMatrices;
+  }
+  _sortSplatIndicesNative(worldMatrix) {
+    const renderedPadded = Math.max(this.renderedSplatCount + 15 & ~15, 16);
+    if (this._splatIndex.length !== renderedPadded) {
+      this._updateSplatIndexBuffer(this._vertexCount);
+    }
+    const partIndices = this._getSortPartIndices();
+    const partMatrices = partIndices ? this._getGpuSortPartMatrices() : null;
+    const compound = !!partMatrices && partMatrices.length > 0;
+    const sorted = Native2.sortSplatIndices(this._nativeSortViewProjectionMatrix, compound ? partMatrices : this._getNativeSortWorldMatrices(worldMatrix), this._splatPositions, this._splatIndex, this._vertexCount, this._activeSplatRanges, compound ? partIndices : null);
+    if (!sorted) {
+      this._forcedSortPending = true;
+    }
   }
   _syncPartProxyWorldMatrices() {}
   _isGpuSortEligible(vertexCount) {
@@ -258310,8 +260559,7 @@ class GaussianSplattingMeshBase extends Mesh {
   _createMrtAtlas(textureSize) {
     this._useRGBACovariants = true;
     const engine = this.getEngine();
-    const updateEngine = this._getTextureDataUpdateEngine();
-    if (!updateEngine._gl && !updateEngine.isWebGPU) {
+    if (!this._supportsRenderTargetAtlas()) {
       return;
     }
     const covType = engine.getCaps().textureHalfFloatRender ? 2 : 1;
@@ -258339,8 +260587,7 @@ class GaussianSplattingMeshBase extends Mesh {
     this._colorsTexture = mrt.textures[3];
   }
   _createShMrtAtlas(textureSize) {
-    const updateEngine = this._getTextureDataUpdateEngine();
-    if (!updateEngine._gl && !updateEngine.isWebGPU) {
+    if (!this._supportsRenderTargetAtlas()) {
       return;
     }
     const count = this._shMrtAtlasTextureCount;
@@ -258373,8 +260620,7 @@ class GaussianSplattingMeshBase extends Mesh {
     this._shTextures = shTextures;
   }
   _createRotMrtAtlas(textureSize) {
-    const updateEngine = this._getTextureDataUpdateEngine();
-    if (!updateEngine._gl && !updateEngine.isWebGPU) {
+    if (!this._supportsRenderTargetAtlas()) {
       return;
     }
     const rotType = this.getEngine().getCaps().textureHalfFloatRender ? 2 : 1;
@@ -258853,13 +261099,17 @@ class GaussianSplattingMeshBase extends Mesh {
     }
     this.forcedInstanceCount = Math.max(paddedVertexCount >> 4, 1);
   }
+  _supportsRenderTargetAtlas() {
+    const engine = this._getTextureDataUpdateEngine();
+    return !!engine._gl || !!engine.isWebGPU || IsNative && this.getEngine().getCaps().drawBuffersExtension;
+  }
   _getTextureDataUpdateEngine() {
     return this.getEngine();
   }
   _updateShTextureData(texture, shData, textureWidth, lineStart, lineCount) {
     const engine = this._getTextureDataUpdateEngine();
-    if (!engine._gl && !engine.isWebGPU) {
-      const internalTexture = texture.getInternalTexture();
+    const internalTexture = texture.getInternalTexture();
+    if (!engine._gl && !engine.isWebGPU && lineStart === 0 && lineCount === internalTexture.height) {
       const expectedByteLength = textureWidth * internalTexture.height * 16;
       let uploadData;
       if (shData.byteLength === expectedByteLength && shData.byteOffset % Uint32Array.BYTES_PER_ELEMENT === 0) {
@@ -258884,7 +261134,13 @@ class GaussianSplattingMeshBase extends Mesh {
       return;
     }
     const createView = (byteOffset, viewTexelCount) => {
-      return new Uint32Array(shData.buffer, shData.byteOffset + byteOffset, viewTexelCount * componentsPerTexel);
+      const absoluteByteOffset = shData.byteOffset + byteOffset;
+      if (absoluteByteOffset % Uint32Array.BYTES_PER_ELEMENT === 0) {
+        return new Uint32Array(shData.buffer, absoluteByteOffset, viewTexelCount * componentsPerTexel);
+      }
+      const aligned = new Uint32Array(viewTexelCount * componentsPerTexel);
+      new Uint8Array(aligned.buffer).set(shData.subarray(byteOffset, byteOffset + aligned.byteLength));
+      return aligned;
     };
     const fullRowCount = Math.floor(texelCount / textureWidth);
     if (fullRowCount > 0) {
@@ -259260,12 +261516,12 @@ class GaussianSplattingPartProxyMesh extends Mesh {
     return new GaussianSplattingPartProxyMesh(parsedMesh.name, scene, compoundSplatMesh, partIndex, boundingInfo, vertexCount, splatsDataOffset, shDataOffset);
   }
 }
-var _Registered522 = false;
+var _Registered523 = false;
 function RegisterGaussianSplattingPartProxyMesh() {
-  if (_Registered522) {
+  if (_Registered523) {
     return;
   }
-  _Registered522 = true;
+  _Registered523 = true;
   Mesh._GaussianSplattingPartProxyMeshParser = GaussianSplattingPartProxyMesh.Parse;
 }
 
@@ -259566,6 +261822,9 @@ class GaussianSplattingMesh extends GaussianSplattingMeshBase {
   }
   _getGpuSortPartMatrices() {
     return this._partMatrices;
+  }
+  _getSortPartIndices() {
+    return this._partMatrices.length > 0 ? this._partIndices : null;
   }
   _onIncrementalUpdateStart(textureSize) {
     this._ensurePartIndicesTexture(textureSize, this._partIndices ?? undefined);
@@ -260773,12 +263032,12 @@ class GaussianSplattingMesh extends GaussianSplattingMeshBase {
     return GaussianSplattingMesh._ParseInternal(parsedMesh, scene, GaussianSplattingMesh);
   }
 }
-var _Registered523 = false;
+var _Registered524 = false;
 function RegisterGaussianSplattingMesh() {
-  if (_Registered523) {
+  if (_Registered524) {
     return;
   }
-  _Registered523 = true;
+  _Registered524 = true;
   Mesh._GaussianSplattingMeshParser = GaussianSplattingMesh.Parse;
 }
 // ../../node_modules/@babylonjs/core/Meshes/GaussianSplatting/gaussianSplattingPartProxyMesh.js
@@ -262375,12 +264634,12 @@ class GaussianPointSplattingController {
     return true;
   }
 }
-var _Registered524 = false;
+var _Registered525 = false;
 function RegisterGaussianPointSplattingController() {
-  if (_Registered524) {
+  if (_Registered525) {
     return;
   }
-  _Registered524 = true;
+  _Registered525 = true;
   _SetGaussianPointSplattingControllerFactory((mesh) => new GaussianPointSplattingController(mesh));
 }
 // ../../node_modules/@babylonjs/core/Meshes/GaussianSplatting/gaussianPointSplattingRenderer.js
@@ -262425,12 +264684,12 @@ class GaussianSplattingCompoundMesh extends GaussianSplattingMesh {
     return GaussianSplattingMesh._ParseInternal(parsedMesh, scene, GaussianSplattingCompoundMesh);
   }
 }
-var _Registered525 = false;
+var _Registered526 = false;
 function RegisterGaussianSplattingCompoundMesh() {
-  if (_Registered525) {
+  if (_Registered526) {
     return;
   }
-  _Registered525 = true;
+  _Registered526 = true;
   Mesh._GaussianSplattingCompoundMeshParser = GaussianSplattingCompoundMesh.Parse;
 }
 // ../../node_modules/@babylonjs/core/Meshes/GaussianSplatting/gaussianSplattingCompoundMesh.js
@@ -262473,12 +264732,12 @@ init_khronosTextureContainer();
 init_observable();
 // ../../node_modules/@babylonjs/core/Misc/observable.extensions.pure.js
 init_observable_pure();
-var _Registered526 = false;
+var _Registered527 = false;
 function RegisterObservableExtensions() {
-  if (_Registered526) {
+  if (_Registered527) {
     return;
   }
-  _Registered526 = true;
+  _Registered527 = true;
   Observable.prototype.notifyObserversWithPromise = async function(eventData, mask = -1, target, currentTarget, userInfo) {
     let p = Promise.resolve(eventData);
     if (!this.observers.length) {
@@ -262584,12 +264843,12 @@ class FxaaPostProcess extends PostProcess {
     }, parsedPostProcess, scene, rootUrl);
   }
 }
-var _Registered527 = false;
+var _Registered528 = false;
 function RegisterFxaaPostProcess() {
-  if (_Registered527) {
+  if (_Registered528) {
     return;
   }
-  _Registered527 = true;
+  _Registered528 = true;
   RegisterClass("BABYLON.FxaaPostProcess", FxaaPostProcess);
 }
 
@@ -262954,12 +265213,12 @@ function GetScreenshotSize(engine, camera, size) {
   }
   return { height: height | 0, width: width | 0, finalWidth: finalWidth | 0, finalHeight: finalHeight | 0 };
 }
-var _Registered528 = false;
+var _Registered529 = false;
 function RegisterScreenshotTools() {
-  if (_Registered528) {
+  if (_Registered529) {
     return;
   }
-  _Registered528 = true;
+  _Registered529 = true;
   const initSideEffects = () => {
     Tools.CreateScreenshot = CreateScreenshot;
     Tools.CreateScreenshotAsync = CreateScreenshotAsync;
@@ -266130,12 +268389,12 @@ ParticleSystem.BILLBOARDMODE_Y = 2;
 ParticleSystem.BILLBOARDMODE_ALL = 7;
 ParticleSystem.BILLBOARDMODE_STRETCHED = 8;
 ParticleSystem.BILLBOARDMODE_STRETCHED_LOCAL = 9;
-var _Registered529 = false;
+var _Registered530 = false;
 function RegisterParticleSystem() {
-  if (_Registered529) {
+  if (_Registered530) {
     return;
   }
-  _Registered529 = true;
+  _Registered530 = true;
   SubEmitter._ParseParticleSystem = ParticleSystem.Parse;
 }
 
@@ -266505,12 +268764,12 @@ class PerformanceViewerCollector {
 }
 // ../../node_modules/@babylonjs/core/Misc/PerformanceViewer/performanceViewerSceneExtension.pure.js
 init_scene_pure();
-var _Registered530 = false;
+var _Registered531 = false;
 function RegisterPerformanceViewerSceneExtension() {
-  if (_Registered530) {
+  if (_Registered531) {
     return;
   }
-  _Registered530 = true;
+  _Registered531 = true;
   Scene.prototype.getPerfCollector = function() {
     if (!this._perfCollector) {
       this._perfCollector = new PerformanceViewerCollector(this);
@@ -266525,12 +268784,12 @@ init_guid();
 init_error();
 // ../../node_modules/@babylonjs/core/Misc/observableCoroutine.pure.js
 init_observable_pure();
-var _Registered531 = false;
+var _Registered532 = false;
 function RegisterObservableCoroutine() {
-  if (_Registered531) {
+  if (_Registered532) {
     return;
   }
-  _Registered531 = true;
+  _Registered532 = true;
   function CreateObservableScheduler(observable) {
     const coroutines = new Array;
     const onSteps = new Array;
@@ -267130,12 +269389,12 @@ Database._ReturnFullUrlLocation = (url) => {
     return url;
   }
 };
-var _Registered532 = false;
+var _Registered533 = false;
 function RegisterDatabase() {
-  if (_Registered532) {
+  if (_Registered533) {
     return;
   }
-  _Registered532 = true;
+  _Registered533 = true;
   AbstractEngine.OfflineProviderFactory = (urlToScene, callbackManifestChecked, disableManifestCheck = false) => {
     return new Database(urlToScene, callbackManifestChecked, disableManifestCheck);
   };
@@ -267469,12 +269728,12 @@ class WebGL2ParticleSystem {
     return vao;
   }
 }
-var _Registered533 = false;
+var _Registered534 = false;
 function RegisterWebgl2ParticleSystem() {
-  if (_Registered533) {
+  if (_Registered534) {
     return;
   }
-  _Registered533 = true;
+  _Registered534 = true;
   RegisterClass("BABYLON.WebGL2ParticleSystem", WebGL2ParticleSystem);
 }
 // ../../node_modules/@babylonjs/core/Shaders/gpuUpdateParticles.fragment.js
@@ -267989,12 +270248,12 @@ class ComputeShaderParticleSystem {
     this._renderVertexBuffers.length = 0;
   }
 }
-var _Registered534 = false;
+var _Registered535 = false;
 function RegisterComputeShaderParticleSystem() {
-  if (_Registered534) {
+  if (_Registered535) {
     return;
   }
-  _Registered534 = true;
+  _Registered535 = true;
   RegisterClass("BABYLON.ComputeShaderParticleSystem", ComputeShaderParticleSystem);
 }
 // ../../node_modules/@babylonjs/core/ShadersWGSL/gpuUpdateParticles.compute.js
@@ -270419,8 +272678,8 @@ vec3 geometryNormalW=normalize(vGeometryNormalW);
 if (!ShaderStore.ShadersStore[name582]) {
   ShaderStore.ShadersStore[name582] = shader582;
 }
-var includes122 = [objectIdFunctions, prePassDeclaration, clipPlaneFragmentDeclaration22, imageProcessingDeclaration, logDepthDeclaration, helperFunctions, imageProcessingFunctions, fogFragmentDeclaration, clipPlaneFragment, logDepthFragment, fogFragment, geometryRenderingFragment];
-for (const inc of includes122) {
+var includes128 = [objectIdFunctions, prePassDeclaration, clipPlaneFragmentDeclaration22, imageProcessingDeclaration, logDepthDeclaration, helperFunctions, imageProcessingFunctions, fogFragmentDeclaration, clipPlaneFragment, logDepthFragment, fogFragment, geometryRenderingFragment];
+for (const inc of includes128) {
   if (!ShaderStore.IncludesShadersStore[inc.name]) {
     ShaderStore.IncludesShadersStore[inc.name] = inc.shader;
   }
@@ -270657,8 +272916,8 @@ vNormViewDepth=(geometryViewPosition.z-cameraInfo.x)/(cameraInfo.y-cameraInfo.x)
 if (!ShaderStore.ShadersStore[name584]) {
   ShaderStore.ShadersStore[name584] = shader584;
 }
-var includes123 = [clipPlaneVertexDeclaration22, fogVertexDeclaration, logDepthDeclaration, clipPlaneVertex, fogVertex, logDepthVertex];
-for (const inc of includes123) {
+var includes129 = [clipPlaneVertexDeclaration22, fogVertexDeclaration, logDepthDeclaration, clipPlaneVertex, fogVertex, logDepthVertex];
+for (const inc of includes129) {
   if (!ShaderStore.IncludesShadersStore[inc.name]) {
     ShaderStore.IncludesShadersStore[inc.name] = inc.shader;
   }
@@ -270668,12 +272927,12 @@ RegisterParticleSystem();
 // ../../node_modules/@babylonjs/core/Particles/particleSystemComponent.pure.js
 init_sceneComponent();
 init_abstractEngine_pure();
-var _Registered535 = false;
+var _Registered536 = false;
 function RegisterParticleSystemComponent() {
-  if (_Registered535) {
+  if (_Registered536) {
     return;
   }
-  _Registered535 = true;
+  _Registered536 = true;
   AddParser(SceneComponentConstants.NAME_PARTICLESYSTEM, (parsedData, scene, container, rootUrl) => {
     const individualParser = GetIndividualParser(SceneComponentConstants.NAME_PARTICLESYSTEM);
     if (!individualParser) {
@@ -271822,12 +274081,12 @@ var SystemBlock = (() => {
       Object.defineProperty(_a, Symbol.metadata, { enumerable: true, configurable: true, writable: true, value: _metadata });
   })(), _a._IdCounter = 0, _a;
 })();
-var _Registered536 = false;
+var _Registered537 = false;
 function RegisterSystemBlock() {
-  if (_Registered536) {
+  if (_Registered537) {
     return;
   }
-  _Registered536 = true;
+  _Registered537 = true;
   RegisterClass("BABYLON.SystemBlock", SystemBlock);
 }
 
@@ -272063,12 +274322,12 @@ class ParticleInputBlock extends NodeParticleBlock {
     }
   }
 }
-var _Registered537 = false;
+var _Registered538 = false;
 function RegisterParticleInputBlock() {
-  if (_Registered537) {
+  if (_Registered538) {
     return;
   }
-  _Registered537 = true;
+  _Registered538 = true;
   RegisterClass("BABYLON.ParticleInputBlock", ParticleInputBlock);
 }
 
@@ -272371,12 +274630,12 @@ class ParticleTextureSourceBlock extends NodeParticleBlock {
     }
   }
 }
-var _Registered538 = false;
+var _Registered539 = false;
 function RegisterParticleSourceTextureBlock() {
-  if (_Registered538) {
+  if (_Registered539) {
     return;
   }
-  _Registered538 = true;
+  _Registered539 = true;
   RegisterClass("BABYLON.ParticleTextureSourceBlock", ParticleTextureSourceBlock);
 }
 
@@ -272425,12 +274684,12 @@ class UpdatePositionBlock extends NodeParticleBlock {
     }
   }
 }
-var _Registered539 = false;
+var _Registered540 = false;
 function RegisterUpdatePositionBlock() {
-  if (_Registered539) {
+  if (_Registered540) {
     return;
   }
-  _Registered539 = true;
+  _Registered540 = true;
   RegisterClass("BABYLON.UpdatePositionBlock", UpdatePositionBlock);
 }
 
@@ -272705,12 +274964,12 @@ var ParticleMathBlock = (() => {
       Object.defineProperty(_a, Symbol.metadata, { enumerable: true, configurable: true, writable: true, value: _metadata });
   })(), _a;
 })();
-var _Registered540 = false;
+var _Registered541 = false;
 function RegisterParticleMathBlock() {
-  if (_Registered540) {
+  if (_Registered541) {
     return;
   }
-  _Registered540 = true;
+  _Registered541 = true;
   RegisterClass("BABYLON.ParticleMathBlock", ParticleMathBlock);
 }
 
@@ -272794,12 +275053,12 @@ class BoxShapeBlock extends NodeParticleBlock {
     this.output._storedValue = system;
   }
 }
-var _Registered541 = false;
+var _Registered542 = false;
 function RegisterBoxShapeBlock() {
-  if (_Registered541) {
+  if (_Registered542) {
     return;
   }
-  _Registered541 = true;
+  _Registered542 = true;
   RegisterClass("BABYLON.BoxShapeBlock", BoxShapeBlock);
 }
 
@@ -272895,12 +275154,12 @@ class CreateParticleBlock extends NodeParticleBlock {
     this.particle._storedValue = system;
   }
 }
-var _Registered542 = false;
+var _Registered543 = false;
 function RegisterCreateParticleBlock() {
-  if (_Registered542) {
+  if (_Registered543) {
     return;
   }
-  _Registered542 = true;
+  _Registered543 = true;
   RegisterClass("BABYLON.CreateParticleBlock", CreateParticleBlock);
 }
 // ../../node_modules/@babylonjs/core/Particles/Node/Blocks/particleConverterBlock.pure.js
@@ -273109,12 +275368,12 @@ class ParticleConverterBlock extends NodeParticleBlock {
     wOutput._storedFunction = (state) => getData(state).a;
   }
 }
-var _Registered543 = false;
+var _Registered544 = false;
 function RegisterParticleConverterBlock() {
-  if (_Registered543) {
+  if (_Registered544) {
     return;
   }
-  _Registered543 = true;
+  _Registered544 = true;
   RegisterClass("BABYLON.ParticleConverterBlock", ParticleConverterBlock);
 }
 
@@ -273220,12 +275479,12 @@ var ParticleFloatToIntBlock = (() => {
       Object.defineProperty(_a, Symbol.metadata, { enumerable: true, configurable: true, writable: true, value: _metadata });
   })(), _a;
 })();
-var _Registered544 = false;
+var _Registered545 = false;
 function RegisterParticleFloatToIntBlock() {
-  if (_Registered544) {
+  if (_Registered545) {
     return;
   }
-  _Registered544 = true;
+  _Registered545 = true;
   RegisterClass("BABYLON.ParticleFloatToIntBlock", ParticleFloatToIntBlock);
 }
 
@@ -273356,12 +275615,12 @@ class ParticleGradientBlock extends NodeParticleBlock {
     }
   }
 }
-var _Registered545 = false;
+var _Registered546 = false;
 function RegisterParticleGradientBlock() {
-  if (_Registered545) {
+  if (_Registered546) {
     return;
   }
-  _Registered545 = true;
+  _Registered546 = true;
   RegisterClass("BABYLON.ParticleGradientBlock", ParticleGradientBlock);
 }
 
@@ -273430,12 +275689,12 @@ var ParticleGradientValueBlock = (() => {
       Object.defineProperty(_a, Symbol.metadata, { enumerable: true, configurable: true, writable: true, value: _metadata });
   })(), _a;
 })();
-var _Registered546 = false;
+var _Registered547 = false;
 function RegisterParticleGradientValueBlock() {
-  if (_Registered546) {
+  if (_Registered547) {
     return;
   }
-  _Registered546 = true;
+  _Registered547 = true;
   RegisterClass("BABYLON.ParticleGradientValueBlock", ParticleGradientValueBlock);
 }
 
@@ -273584,12 +275843,12 @@ var ParticleRandomBlock = (() => {
       Object.defineProperty(_a, Symbol.metadata, { enumerable: true, configurable: true, writable: true, value: _metadata });
   })(), _a;
 })();
-var _Registered547 = false;
+var _Registered548 = false;
 function RegisterParticleRandomBlock() {
-  if (_Registered547) {
+  if (_Registered548) {
     return;
   }
-  _Registered547 = true;
+  _Registered548 = true;
   RegisterClass("BABYLON.ParticleRandomBlock", ParticleRandomBlock);
 }
 
@@ -273656,12 +275915,12 @@ class ParticleLerpBlock extends NodeParticleBlock {
     };
   }
 }
-var _Registered548 = false;
+var _Registered549 = false;
 function RegisterParticleLerpBlock() {
-  if (_Registered548) {
+  if (_Registered549) {
     return;
   }
-  _Registered548 = true;
+  _Registered549 = true;
   RegisterClass("BABYLON.ParticleLerpBlock", ParticleLerpBlock);
 }
 
@@ -273696,12 +275955,12 @@ class ParticleVectorLengthBlock extends NodeParticleBlock {
     };
   }
 }
-var _Registered549 = false;
+var _Registered550 = false;
 function RegisterParticleVectorLengthBlock() {
-  if (_Registered549) {
+  if (_Registered550) {
     return;
   }
-  _Registered549 = true;
+  _Registered550 = true;
   RegisterClass("BABYLON.ParticleVectorLengthBlock", ParticleVectorLengthBlock);
 }
 
@@ -273850,12 +276109,12 @@ var ParticleConditionBlock = (() => {
       Object.defineProperty(_a, Symbol.metadata, { enumerable: true, configurable: true, writable: true, value: _metadata });
   })(), _a;
 })();
-var _Registered550 = false;
+var _Registered551 = false;
 function RegisterParticleConditionBlock() {
-  if (_Registered550) {
+  if (_Registered551) {
     return;
   }
-  _Registered550 = true;
+  _Registered551 = true;
   RegisterClass("BABYLON.ParticleConditionBlock", ParticleConditionBlock);
 }
 
@@ -274003,12 +276262,12 @@ var ConeShapeBlock = (() => {
       Object.defineProperty(_a, Symbol.metadata, { enumerable: true, configurable: true, writable: true, value: _metadata });
   })(), _a;
 })();
-var _Registered551 = false;
+var _Registered552 = false;
 function RegisterConeShapeBlock() {
-  if (_Registered551) {
+  if (_Registered552) {
     return;
   }
-  _Registered551 = true;
+  _Registered552 = true;
   RegisterClass("BABYLON.ConeShapeBlock", ConeShapeBlock);
 }
 // ../../node_modules/@babylonjs/core/Particles/Node/Blocks/Emitters/cylinderShapeBlock.pure.js
@@ -274115,12 +276374,12 @@ class CylinderShapeBlock extends NodeParticleBlock {
     this.output._storedValue = system;
   }
 }
-var _Registered552 = false;
+var _Registered553 = false;
 function RegisterCylinderShapeBlock() {
-  if (_Registered552) {
+  if (_Registered553) {
     return;
   }
-  _Registered552 = true;
+  _Registered553 = true;
   RegisterClass("BABYLON.CylinderShapeBlock", CylinderShapeBlock);
 }
 
@@ -274188,12 +276447,12 @@ class CustomShapeBlock extends NodeParticleBlock {
     this.output._storedValue = system;
   }
 }
-var _Registered553 = false;
+var _Registered554 = false;
 function RegisterCustomShapeBlock() {
-  if (_Registered553) {
+  if (_Registered554) {
     return;
   }
-  _Registered553 = true;
+  _Registered554 = true;
   RegisterClass("BABYLON.CustomShapeBlock", CustomShapeBlock);
 }
 
@@ -274402,12 +276661,12 @@ var MeshShapeBlock = (() => {
       Object.defineProperty(_a, Symbol.metadata, { enumerable: true, configurable: true, writable: true, value: _metadata });
   })(), _a;
 })();
-var _Registered554 = false;
+var _Registered555 = false;
 function RegisterMeshShapeBlock() {
-  if (_Registered554) {
+  if (_Registered555) {
     return;
   }
-  _Registered554 = true;
+  _Registered555 = true;
   RegisterClass("BABYLON.MeshShapeBlock", MeshShapeBlock);
 }
 
@@ -274467,12 +276726,12 @@ class PointShapeBlock extends NodeParticleBlock {
     this.output._storedValue = system;
   }
 }
-var _Registered555 = false;
+var _Registered556 = false;
 function RegisterPointShapeBlock() {
-  if (_Registered555) {
+  if (_Registered556) {
     return;
   }
-  _Registered555 = true;
+  _Registered556 = true;
   RegisterClass("BABYLON.PointShapeBlock", PointShapeBlock);
 }
 
@@ -274595,12 +276854,12 @@ var SetupSpriteSheetBlock = (() => {
       Object.defineProperty(_a, Symbol.metadata, { enumerable: true, configurable: true, writable: true, value: _metadata });
   })(), _a;
 })();
-var _Registered556 = false;
+var _Registered557 = false;
 function RegisterSetupSpriteSheetBlock() {
-  if (_Registered556) {
+  if (_Registered557) {
     return;
   }
-  _Registered556 = true;
+  _Registered557 = true;
   RegisterClass("BABYLON.SetupSpriteSheetBlock", SetupSpriteSheetBlock);
 }
 
@@ -274728,12 +276987,12 @@ var SphereShapeBlock = (() => {
       Object.defineProperty(_a, Symbol.metadata, { enumerable: true, configurable: true, writable: true, value: _metadata });
   })(), _a;
 })();
-var _Registered557 = false;
+var _Registered558 = false;
 function RegisterSphereShapeBlock() {
-  if (_Registered557) {
+  if (_Registered558) {
     return;
   }
-  _Registered557 = true;
+  _Registered558 = true;
   RegisterClass("BABYLON.SphereShapeBlock", SphereShapeBlock);
 }
 
@@ -274782,12 +277041,12 @@ class UpdateAngleBlock extends NodeParticleBlock {
     }
   }
 }
-var _Registered558 = false;
+var _Registered559 = false;
 function RegisterUpdateAngleBlock() {
-  if (_Registered558) {
+  if (_Registered559) {
     return;
   }
-  _Registered558 = true;
+  _Registered559 = true;
   RegisterClass("BABYLON.UpdateAngleBlock", UpdateAngleBlock);
 }
 
@@ -274829,12 +277088,12 @@ class BasicSpriteUpdateBlock extends NodeParticleBlock {
     this.output._storedValue = system;
   }
 }
-var _Registered559 = false;
+var _Registered560 = false;
 function RegisterBasicSpriteUpdateBlock() {
-  if (_Registered559) {
+  if (_Registered560) {
     return;
   }
-  _Registered559 = true;
+  _Registered560 = true;
   RegisterClass("BABYLON.BasicSpriteUpdateBlock", BasicSpriteUpdateBlock);
 }
 
@@ -274892,12 +277151,12 @@ class UpdateAttractorBlock extends NodeParticleBlock {
     this.output._storedValue = system;
   }
 }
-var _Registered560 = false;
+var _Registered561 = false;
 function RegisterUpdateAttractorBlock() {
-  if (_Registered560) {
+  if (_Registered561) {
     return;
   }
-  _Registered560 = true;
+  _Registered561 = true;
   RegisterClass("BABYLON.UpdateAttractorBlock", UpdateAttractorBlock);
 }
 
@@ -274946,12 +277205,12 @@ class UpdateColorBlock extends NodeParticleBlock {
     }
   }
 }
-var _Registered561 = false;
+var _Registered562 = false;
 function RegisterUpdateColorBlock() {
-  if (_Registered561) {
+  if (_Registered562) {
     return;
   }
-  _Registered561 = true;
+  _Registered562 = true;
   RegisterClass("BABYLON.UpdateColorBlock", UpdateColorBlock);
 }
 
@@ -275000,12 +277259,12 @@ class UpdateDirectionBlock extends NodeParticleBlock {
     }
   }
 }
-var _Registered562 = false;
+var _Registered563 = false;
 function RegisterUpdateDirectionBlock() {
-  if (_Registered562) {
+  if (_Registered563) {
     return;
   }
-  _Registered562 = true;
+  _Registered563 = true;
   RegisterClass("BABYLON.UpdateDirectionBlock", UpdateDirectionBlock);
 }
 
@@ -275075,12 +277334,12 @@ class UpdateFlowMapBlock extends NodeParticleBlock {
     this.output._storedValue = system;
   }
 }
-var _Registered563 = false;
+var _Registered564 = false;
 function RegisterUpdateFlowMapBlock() {
-  if (_Registered563) {
+  if (_Registered564) {
     return;
   }
-  _Registered563 = true;
+  _Registered564 = true;
   RegisterClass("BABYLON.UpdateFlowMapBlock", UpdateFlowMapBlock);
 }
 
@@ -275191,12 +277450,12 @@ class UpdateNoiseBlock extends NodeParticleBlock {
     this.output._storedValue = system;
   }
 }
-var _Registered564 = false;
+var _Registered565 = false;
 function RegisterUpdateNoiseBlock() {
-  if (_Registered564) {
+  if (_Registered565) {
     return;
   }
-  _Registered564 = true;
+  _Registered565 = true;
   RegisterClass("BABYLON.UpdateNoiseBlock", UpdateNoiseBlock);
 }
 
@@ -275245,12 +277504,12 @@ class UpdateSizeBlock extends NodeParticleBlock {
     }
   }
 }
-var _Registered565 = false;
+var _Registered566 = false;
 function RegisterUpdateSizeBlock() {
-  if (_Registered565) {
+  if (_Registered566) {
     return;
   }
-  _Registered565 = true;
+  _Registered566 = true;
   RegisterClass("BABYLON.UpdateSizeBlock", UpdateSizeBlock);
 }
 // ../../node_modules/@babylonjs/core/Particles/Node/Blocks/systemBlock.js
@@ -275316,12 +277575,12 @@ class UpdateScaleBlock extends NodeParticleBlock {
     }
   }
 }
-var _Registered566 = false;
+var _Registered567 = false;
 function RegisterUpdateScaleBlock() {
-  if (_Registered566) {
+  if (_Registered567) {
     return;
   }
-  _Registered566 = true;
+  _Registered567 = true;
   RegisterClass("BABYLON.UpdateScaleBlock", UpdateScaleBlock);
 }
 // ../../node_modules/@babylonjs/core/Particles/Node/Blocks/Update/updateScaleBlock.js
@@ -275375,12 +277634,12 @@ class UpdateAgeBlock extends NodeParticleBlock {
     }
   }
 }
-var _Registered567 = false;
+var _Registered568 = false;
 function RegisterUpdateAgeBlock() {
-  if (_Registered567) {
+  if (_Registered568) {
     return;
   }
-  _Registered567 = true;
+  _Registered568 = true;
   RegisterClass("BABYLON.UpdateAgeBlock", UpdateAgeBlock);
 }
 // ../../node_modules/@babylonjs/core/Particles/Node/Blocks/Update/updateAgeBlock.js
@@ -275424,12 +277683,12 @@ class BasicPositionUpdateBlock extends NodeParticleBlock {
     this.output._storedValue = system;
   }
 }
-var _Registered568 = false;
+var _Registered569 = false;
 function RegisterBasicPositionUpdateBlock() {
-  if (_Registered568) {
+  if (_Registered569) {
     return;
   }
-  _Registered568 = true;
+  _Registered569 = true;
   RegisterClass("BABYLON.BasicPositionUpdateBlock", BasicPositionUpdateBlock);
 }
 // ../../node_modules/@babylonjs/core/Particles/Node/Blocks/Update/basicPositionUpdateBlock.js
@@ -275478,12 +277737,12 @@ class BasicColorUpdateBlock extends NodeParticleBlock {
     this.output._storedValue = system;
   }
 }
-var _Registered569 = false;
+var _Registered570 = false;
 function RegisterBasicColorUpdateBlock() {
-  if (_Registered569) {
+  if (_Registered570) {
     return;
   }
-  _Registered569 = true;
+  _Registered570 = true;
   RegisterClass("BABYLON.BasicColorUpdateBlock", BasicColorUpdateBlock);
 }
 // ../../node_modules/@babylonjs/core/Particles/Node/Blocks/Update/basicColorUpdateBlock.js
@@ -275534,12 +277793,12 @@ class UpdateSpriteCellIndexBlock extends NodeParticleBlock {
     }
   }
 }
-var _Registered570 = false;
+var _Registered571 = false;
 function RegisterUpdateSpriteCellIndexBlock() {
-  if (_Registered570) {
+  if (_Registered571) {
     return;
   }
-  _Registered570 = true;
+  _Registered571 = true;
   RegisterClass("BABYLON.UpdateSpriteCellIndexBlock", UpdateSpriteCellIndexBlock);
 }
 // ../../node_modules/@babylonjs/core/Particles/Node/Blocks/Update/updateSpriteCellIndexBlock.js
@@ -275624,12 +277883,12 @@ var AlignAngleBlock = (() => {
       Object.defineProperty(_a, Symbol.metadata, { enumerable: true, configurable: true, writable: true, value: _metadata });
   })(), _a;
 })();
-var _Registered571 = false;
+var _Registered572 = false;
 function RegisterAlignAngleBlock() {
-  if (_Registered571) {
+  if (_Registered572) {
     return;
   }
-  _Registered571 = true;
+  _Registered572 = true;
   RegisterClass("BABYLON.AlignAngleBlock", AlignAngleBlock);
 }
 // ../../node_modules/@babylonjs/core/Particles/Node/Blocks/Update/alignAngleBlock.js
@@ -275890,12 +278149,12 @@ var ParticleTrigonometryBlock = (() => {
       Object.defineProperty(_a, Symbol.metadata, { enumerable: true, configurable: true, writable: true, value: _metadata });
   })(), _a;
 })();
-var _Registered572 = false;
+var _Registered573 = false;
 function RegisterParticleTrigonometryBlock() {
-  if (_Registered572) {
+  if (_Registered573) {
     return;
   }
-  _Registered572 = true;
+  _Registered573 = true;
   RegisterClass("BABYLON.ParticleTrigonometryBlock", ParticleTrigonometryBlock);
 }
 // ../../node_modules/@babylonjs/core/Particles/Node/Blocks/particleTrigonometryBlock.js
@@ -276001,12 +278260,12 @@ var ParticleDebugBlock = (() => {
       Object.defineProperty(_a, Symbol.metadata, { enumerable: true, configurable: true, writable: true, value: _metadata });
   })(), _a;
 })();
-var _Registered573 = false;
+var _Registered574 = false;
 function RegisterParticleDebugBlock() {
-  if (_Registered573) {
+  if (_Registered574) {
     return;
   }
-  _Registered573 = true;
+  _Registered574 = true;
   RegisterClass("BABYLON.ParticleDebugBlock", ParticleDebugBlock);
 }
 // ../../node_modules/@babylonjs/core/Particles/Node/Blocks/particleDebugBlock.js
@@ -276039,12 +278298,12 @@ class ParticleElbowBlock extends NodeParticleBlock {
     };
   }
 }
-var _Registered574 = false;
+var _Registered575 = false;
 function RegisterParticleElbowBlock() {
-  if (_Registered574) {
+  if (_Registered575) {
     return;
   }
-  _Registered574 = true;
+  _Registered575 = true;
   RegisterClass("BABYLON.ParticleElbowBlock", ParticleElbowBlock);
 }
 // ../../node_modules/@babylonjs/core/Particles/Node/Blocks/particleElbowBlock.js
@@ -276114,12 +278373,12 @@ class ParticleTeleportInBlock extends NodeParticleBlock {
     }
   }
 }
-var _Registered575 = false;
+var _Registered576 = false;
 function RegisterParticleTeleportInBlock() {
-  if (_Registered575) {
+  if (_Registered576) {
     return;
   }
-  _Registered575 = true;
+  _Registered576 = true;
   RegisterClass("BABYLON.ParticleTeleportInBlock", ParticleTeleportInBlock);
 }
 // ../../node_modules/@babylonjs/core/Particles/Node/Blocks/Teleport/particleTeleportInBlock.js
@@ -276173,12 +278432,12 @@ class ParticleTeleportOutBlock extends NodeParticleBlock {
     this._tempEntryPointUniqueId = serializationObject.entryPoint;
   }
 }
-var _Registered576 = false;
+var _Registered577 = false;
 function RegisterParticleTeleportOutBlock() {
-  if (_Registered576) {
+  if (_Registered577) {
     return;
   }
-  _Registered576 = true;
+  _Registered577 = true;
   RegisterClass("BABYLON.ParticleTeleportOutBlock", ParticleTeleportOutBlock);
 }
 // ../../node_modules/@babylonjs/core/Particles/Node/Blocks/Teleport/particleTeleportOutBlock.js
@@ -276296,12 +278555,12 @@ var ParticleTriggerBlock = (() => {
       Object.defineProperty(_a, Symbol.metadata, { enumerable: true, configurable: true, writable: true, value: _metadata });
   })(), _a;
 })();
-var _Registered577 = false;
+var _Registered578 = false;
 function RegisterParticleTriggerBlock() {
-  if (_Registered577) {
+  if (_Registered578) {
     return;
   }
-  _Registered577 = true;
+  _Registered578 = true;
   RegisterClass("BABYLON.ParticleTriggerBlock", ParticleTriggerBlock);
 }
 // ../../node_modules/@babylonjs/core/Particles/Node/Blocks/Triggers/particleTriggerBlock.js
@@ -276412,12 +278671,12 @@ var ParticleLocalVariableBlock = (() => {
       Object.defineProperty(_a, Symbol.metadata, { enumerable: true, configurable: true, writable: true, value: _metadata });
   })(), _a;
 })();
-var _Registered578 = false;
+var _Registered579 = false;
 function RegisterParticleLocalVariableBlock() {
-  if (_Registered578) {
+  if (_Registered579) {
     return;
   }
-  _Registered578 = true;
+  _Registered579 = true;
   RegisterClass("BABYLON.ParticleLocalVariableBlock", ParticleLocalVariableBlock);
 }
 // ../../node_modules/@babylonjs/core/Particles/Node/Blocks/particleLocalVariableBlock.js
@@ -276556,12 +278815,12 @@ var ParticleNumberMathBlock = (() => {
       Object.defineProperty(_a, Symbol.metadata, { enumerable: true, configurable: true, writable: true, value: _metadata });
   })(), _a;
 })();
-var _Registered579 = false;
+var _Registered580 = false;
 function RegisterParticleNumberMathBlock() {
-  if (_Registered579) {
+  if (_Registered580) {
     return;
   }
-  _Registered579 = true;
+  _Registered580 = true;
   RegisterClass("BABYLON.ParticleNumberMathBlock", ParticleNumberMathBlock);
 }
 // ../../node_modules/@babylonjs/core/Particles/Node/Blocks/particleNumberMathBlock.js
@@ -276655,12 +278914,12 @@ var ParticleVectorMathBlock = (() => {
       Object.defineProperty(_a, Symbol.metadata, { enumerable: true, configurable: true, writable: true, value: _metadata });
   })(), _a;
 })();
-var _Registered580 = false;
+var _Registered581 = false;
 function RegisterParticleVectorMathBlock() {
-  if (_Registered580) {
+  if (_Registered581) {
     return;
   }
-  _Registered580 = true;
+  _Registered581 = true;
   RegisterClass("BABYLON.ParticleVectorMathBlock", ParticleVectorMathBlock);
 }
 // ../../node_modules/@babylonjs/core/Particles/Node/Blocks/particleVectorMathBlock.js
@@ -276747,12 +279006,12 @@ class ParticleClampBlock extends NodeParticleBlock {
     return this;
   }
 }
-var _Registered581 = false;
+var _Registered582 = false;
 function RegisterParticleClampBlock() {
-  if (_Registered581) {
+  if (_Registered582) {
     return;
   }
-  _Registered581 = true;
+  _Registered582 = true;
   RegisterClass("BABYLON.ParticleClampBlock", ParticleClampBlock);
 }
 // ../../node_modules/@babylonjs/core/Particles/Node/Blocks/particleClampBlock.js
@@ -276832,12 +279091,12 @@ class ParticleNLerpBlock extends NodeParticleBlock {
     return this;
   }
 }
-var _Registered582 = false;
+var _Registered583 = false;
 function RegisterParticleNLerpBlock() {
-  if (_Registered582) {
+  if (_Registered583) {
     return;
   }
-  _Registered582 = true;
+  _Registered583 = true;
   RegisterClass("BABYLON.ParticleNLerpBlock", ParticleNLerpBlock);
 }
 // ../../node_modules/@babylonjs/core/Particles/Node/Blocks/particleNLerpBlock.js
@@ -276908,12 +279167,12 @@ class ParticleSmoothStepBlock extends NodeParticleBlock {
     return this;
   }
 }
-var _Registered583 = false;
+var _Registered584 = false;
 function RegisterParticleSmoothStepBlock() {
-  if (_Registered583) {
+  if (_Registered584) {
     return;
   }
-  _Registered583 = true;
+  _Registered584 = true;
   RegisterClass("BABYLON.ParticleSmoothStepBlock", ParticleSmoothStepBlock);
 }
 // ../../node_modules/@babylonjs/core/Particles/Node/Blocks/particleSmoothStepBlock.js
@@ -276981,12 +279240,12 @@ class ParticleStepBlock extends NodeParticleBlock {
     return this;
   }
 }
-var _Registered584 = false;
+var _Registered585 = false;
 function RegisterParticleStepBlock() {
-  if (_Registered584) {
+  if (_Registered585) {
     return;
   }
-  _Registered584 = true;
+  _Registered585 = true;
   RegisterClass("BABYLON.ParticleStepBlock", ParticleStepBlock);
 }
 // ../../node_modules/@babylonjs/core/Particles/Node/Blocks/particleStepBlock.js
@@ -276997,12 +279256,12 @@ init_particles_vertex2();
 init_particles_fragment();
 init_particles_vertex();
 // ../../node_modules/@babylonjs/core/Physics/v1/physicsEngineComponent.pure.js
-var _Registered585 = false;
+var _Registered586 = false;
 function RegisterPhysicsV1PhysicsEngineComponent() {
-  if (_Registered585) {
+  if (_Registered586) {
     return;
   }
-  _Registered585 = true;
+  _Registered586 = true;
   Object.defineProperty(AbstractMesh.prototype, "physicsImpostor", {
     get: function() {
       return this._physicsImpostor;
@@ -277057,12 +279316,12 @@ RegisterPhysicsImpostor();
 // ../../node_modules/@babylonjs/core/Physics/v1/Plugins/cannonJSPlugin.js
 RegisterCannonJSPlugin();
 // ../../node_modules/@babylonjs/core/Physics/v2/physicsEngineComponent.pure.js
-var _Registered586 = false;
+var _Registered587 = false;
 function RegisterPhysicsV2PhysicsEngineComponent() {
-  if (_Registered586) {
+  if (_Registered587) {
     return;
   }
-  _Registered586 = true;
+  _Registered587 = true;
   Object.defineProperty(TransformNode.prototype, "physicsBody", {
     get: function() {
       return this._physicsBody;
@@ -277167,12 +279426,12 @@ var BlackAndWhitePostProcess = (() => {
       Object.defineProperty(_a, Symbol.metadata, { enumerable: true, configurable: true, writable: true, value: _metadata });
   })(), _a;
 })();
-var _Registered587 = false;
+var _Registered588 = false;
 function RegisterBlackAndWhitePostProcess() {
-  if (_Registered587) {
+  if (_Registered588) {
     return;
   }
-  _Registered587 = true;
+  _Registered588 = true;
   RegisterClass("BABYLON.BlackAndWhitePostProcess", BlackAndWhitePostProcess);
 }
 // ../../node_modules/@babylonjs/core/PostProcesses/blackAndWhitePostProcess.js
@@ -277361,12 +279620,12 @@ var ExtractHighlightsPostProcess = (() => {
       Object.defineProperty(_a, Symbol.metadata, { enumerable: true, configurable: true, writable: true, value: _metadata });
   })(), _a;
 })();
-var _Registered588 = false;
+var _Registered589 = false;
 function RegisterExtractHighlightsPostProcess() {
-  if (_Registered588) {
+  if (_Registered589) {
     return;
   }
-  _Registered588 = true;
+  _Registered589 = true;
   RegisterClass("BABYLON.ExtractHighlightsPostProcess", ExtractHighlightsPostProcess);
 }
 
@@ -277427,12 +279686,12 @@ var BloomMergePostProcess = (() => {
       Object.defineProperty(_a, Symbol.metadata, { enumerable: true, configurable: true, writable: true, value: _metadata });
   })(), _a;
 })();
-var _Registered589 = false;
+var _Registered590 = false;
 function RegisterBloomMergePostProcess() {
-  if (_Registered589) {
+  if (_Registered590) {
     return;
   }
-  _Registered589 = true;
+  _Registered590 = true;
   RegisterClass("BABYLON.BloomMergePostProcess", BloomMergePostProcess);
 }
 
@@ -277625,12 +279884,12 @@ var ChromaticAberrationPostProcess = (() => {
       Object.defineProperty(_a, Symbol.metadata, { enumerable: true, configurable: true, writable: true, value: _metadata });
   })(), _a;
 })();
-var _Registered590 = false;
+var _Registered591 = false;
 function RegisterChromaticAberrationPostProcess() {
-  if (_Registered590) {
+  if (_Registered591) {
     return;
   }
-  _Registered590 = true;
+  _Registered591 = true;
   RegisterClass("BABYLON.ChromaticAberrationPostProcess", ChromaticAberrationPostProcess);
 }
 // ../../node_modules/@babylonjs/core/PostProcesses/chromaticAberrationPostProcess.js
@@ -277723,12 +279982,12 @@ var CircleOfConfusionPostProcess = (() => {
       Object.defineProperty(_a, Symbol.metadata, { enumerable: true, configurable: true, writable: true, value: _metadata });
   })(), _a;
 })();
-var _Registered591 = false;
+var _Registered592 = false;
 function RegisterCircleOfConfusionPostProcess() {
-  if (_Registered591) {
+  if (_Registered592) {
     return;
   }
-  _Registered591 = true;
+  _Registered592 = true;
   RegisterClass("BABYLON.CircleOfConfusionPostProcess", CircleOfConfusionPostProcess);
 }
 // ../../node_modules/@babylonjs/core/PostProcesses/circleOfConfusionPostProcess.js
@@ -277781,12 +280040,12 @@ var ColorCorrectionPostProcess = (() => {
       Object.defineProperty(_a, Symbol.metadata, { enumerable: true, configurable: true, writable: true, value: _metadata });
   })(), _a;
 })();
-var _Registered592 = false;
+var _Registered593 = false;
 function RegisterColorCorrectionPostProcess() {
-  if (_Registered592) {
+  if (_Registered593) {
     return;
   }
-  _Registered592 = true;
+  _Registered593 = true;
   RegisterClass("BABYLON.ColorCorrectionPostProcess", ColorCorrectionPostProcess);
 }
 // ../../node_modules/@babylonjs/core/PostProcesses/colorCorrectionPostProcess.js
@@ -277846,12 +280105,12 @@ var ConvolutionPostProcess = (() => {
       Object.defineProperty(_a, Symbol.metadata, { enumerable: true, configurable: true, writable: true, value: _metadata });
   })(), _a.EdgeDetect0Kernel = ThinConvolutionPostProcess.EdgeDetect0Kernel, _a.EdgeDetect1Kernel = ThinConvolutionPostProcess.EdgeDetect1Kernel, _a.EdgeDetect2Kernel = ThinConvolutionPostProcess.EdgeDetect2Kernel, _a.SharpenKernel = ThinConvolutionPostProcess.SharpenKernel, _a.EmbossKernel = ThinConvolutionPostProcess.EmbossKernel, _a.GaussianKernel = ThinConvolutionPostProcess.GaussianKernel, _a;
 })();
-var _Registered593 = false;
+var _Registered594 = false;
 function RegisterConvolutionPostProcess() {
-  if (_Registered593) {
+  if (_Registered594) {
     return;
   }
-  _Registered593 = true;
+  _Registered594 = true;
   RegisterClass("BABYLON.ConvolutionPostProcess", ConvolutionPostProcess);
 }
 // ../../node_modules/@babylonjs/core/PostProcesses/convolutionPostProcess.js
@@ -277891,12 +280150,12 @@ class DepthOfFieldBlurPostProcess extends BlurPostProcess {
     });
   }
 }
-var _Registered594 = false;
+var _Registered595 = false;
 function RegisterDepthOfFieldBlurPostProcess() {
-  if (_Registered594) {
+  if (_Registered595) {
     return;
   }
-  _Registered594 = true;
+  _Registered595 = true;
   RegisterClass("BABYLON.DepthOfFieldBlurPostProcess", DepthOfFieldBlurPostProcess);
 }
 // ../../node_modules/@babylonjs/core/PostProcesses/depthOfFieldBlurPostProcess.js
@@ -278092,12 +280351,12 @@ class DisplayPassPostProcess extends PostProcess {
     }, parsedPostProcess, scene, rootUrl);
   }
 }
-var _Registered595 = false;
+var _Registered596 = false;
 function RegisterDisplayPassPostProcess() {
-  if (_Registered595) {
+  if (_Registered596) {
     return;
   }
-  _Registered595 = true;
+  _Registered596 = true;
   RegisterClass("BABYLON.DisplayPassPostProcess", DisplayPassPostProcess);
 }
 // ../../node_modules/@babylonjs/core/PostProcesses/displayPassPostProcess.js
@@ -278155,12 +280414,12 @@ var FilterPostProcess = (() => {
       Object.defineProperty(_a, Symbol.metadata, { enumerable: true, configurable: true, writable: true, value: _metadata });
   })(), _a;
 })();
-var _Registered596 = false;
+var _Registered597 = false;
 function RegisterFilterPostProcess() {
-  if (_Registered596) {
+  if (_Registered597) {
     return;
   }
-  _Registered596 = true;
+  _Registered597 = true;
   RegisterClass("BABYLON.FilterPostProcess", FilterPostProcess);
 }
 // ../../node_modules/@babylonjs/core/PostProcesses/filterPostProcess.js
@@ -278228,12 +280487,12 @@ var GrainPostProcess = (() => {
       Object.defineProperty(_a, Symbol.metadata, { enumerable: true, configurable: true, writable: true, value: _metadata });
   })(), _a;
 })();
-var _Registered597 = false;
+var _Registered598 = false;
 function RegisterGrainPostProcess() {
-  if (_Registered597) {
+  if (_Registered598) {
     return;
   }
-  _Registered597 = true;
+  _Registered598 = true;
   RegisterClass("BABYLON.GrainPostProcess", GrainPostProcess);
 }
 // ../../node_modules/@babylonjs/core/PostProcesses/grainPostProcess.js
@@ -278649,12 +280908,12 @@ var MotionBlurPostProcess = (() => {
       Object.defineProperty(_a, Symbol.metadata, { enumerable: true, configurable: true, writable: true, value: _metadata });
   })(), _a;
 })();
-var _Registered598 = false;
+var _Registered599 = false;
 function RegisterMotionBlurPostProcess() {
-  if (_Registered598) {
+  if (_Registered599) {
     return;
   }
-  _Registered598 = true;
+  _Registered599 = true;
   RegisterClass("BABYLON.MotionBlurPostProcess", MotionBlurPostProcess);
 }
 // ../../node_modules/@babylonjs/core/PostProcesses/motionBlurPostProcess.js
@@ -278763,12 +281022,12 @@ var RefractionPostProcess = (() => {
       Object.defineProperty(_a, Symbol.metadata, { enumerable: true, configurable: true, writable: true, value: _metadata });
   })(), _a;
 })();
-var _Registered599 = false;
+var _Registered600 = false;
 function RegisterRefractionPostProcess() {
-  if (_Registered599) {
+  if (_Registered600) {
     return;
   }
-  _Registered599 = true;
+  _Registered600 = true;
   RegisterClass("BABYLON.RefractionPostProcess", RefractionPostProcess);
 }
 // ../../node_modules/@babylonjs/core/Shaders/refraction.fragment.js
@@ -278854,12 +281113,12 @@ var SharpenPostProcess = (() => {
       Object.defineProperty(_a, Symbol.metadata, { enumerable: true, configurable: true, writable: true, value: _metadata });
   })(), _a;
 })();
-var _Registered600 = false;
+var _Registered601 = false;
 function RegisterSharpenPostProcess() {
-  if (_Registered600) {
+  if (_Registered601) {
     return;
   }
-  _Registered600 = true;
+  _Registered601 = true;
   RegisterClass("BABYLON.SharpenPostProcess", SharpenPostProcess);
 }
 
@@ -278898,15 +281157,15 @@ class PostProcessRenderPipelineManagerSceneComponent {
     }
   }
 }
-var _Registered601 = false;
+var _Registered602 = false;
 function RegisterPostProcessRenderPipelineManagerSceneComponent(pipelineManagerClass) {
   if (pipelineManagerClass) {
     _PostProcessRenderPipelineManagerClass = pipelineManagerClass;
   }
-  if (_Registered601) {
+  if (_Registered602) {
     return;
   }
-  _Registered601 = true;
+  _Registered602 = true;
   Object.defineProperty(Scene.prototype, "postProcessRenderPipelineManager", {
     get: function() {
       if (!this._postProcessRenderPipelineManager) {
@@ -279736,15 +281995,15 @@ var DefaultRenderingPipeline = (() => {
       Object.defineProperty(_a, Symbol.metadata, { enumerable: true, configurable: true, writable: true, value: _metadata });
   })(), _a;
 })();
-var _Registered602 = false;
+var _Registered603 = false;
 function DefaultRenderingPipelineParse(source, scene, rootUrl) {
   return SerializationHelper.Parse(() => new DefaultRenderingPipeline(source._name, source._hdr, scene), source, scene, rootUrl);
 }
 function RegisterDefaultRenderingPipeline() {
-  if (_Registered602) {
+  if (_Registered603) {
     return;
   }
-  _Registered602 = true;
+  _Registered603 = true;
   DefaultRenderingPipeline.Parse = DefaultRenderingPipelineParse;
   RegisterClass("BABYLON.DefaultRenderingPipeline", DefaultRenderingPipeline);
 }
@@ -279967,12 +282226,12 @@ class PrePassRendererSceneComponent {
     this.scene.disablePrePassRenderer();
   }
 }
-var _Registered603 = false;
+var _Registered604 = false;
 function RegisterPrePassRendererSceneComponent(prePassRendererClass) {
-  if (_Registered603) {
+  if (_Registered604) {
     return;
   }
-  _Registered603 = true;
+  _Registered604 = true;
   Object.defineProperty(Scene.prototype, "prePassRenderer", {
     get: function() {
       return this._prePassRenderer;
@@ -281062,15 +283321,15 @@ var SSAO2RenderingPipeline = (() => {
       Object.defineProperty(_a, Symbol.metadata, { enumerable: true, configurable: true, writable: true, value: _metadata });
   })(), _a;
 })();
-var _Registered604 = false;
+var _Registered605 = false;
 function SSAO2RenderingPipelineParse(source, scene, rootUrl) {
   return SerializationHelper.Parse(() => new SSAO2RenderingPipeline(source._name, scene, source._ratio, undefined, source._forceGeometryBuffer, source._textureType), source, scene, rootUrl);
 }
 function RegisterSsao2RenderingPipeline() {
-  if (_Registered604) {
+  if (_Registered605) {
     return;
   }
-  _Registered604 = true;
+  _Registered605 = true;
   RegisterPostProcessRenderPipelineManagerSceneComponent(PostProcessRenderPipelineManager);
   SSAO2RenderingPipeline.Parse = SSAO2RenderingPipelineParse;
   RegisterClass("BABYLON.SSAO2RenderingPipeline", SSAO2RenderingPipeline);
@@ -281315,12 +283574,12 @@ var ScreenSpaceReflectionPostProcess = (() => {
       Object.defineProperty(_a, Symbol.metadata, { enumerable: true, configurable: true, writable: true, value: _metadata });
   })(), _a;
 })();
-var _Registered605 = false;
+var _Registered606 = false;
 function RegisterScreenSpaceReflectionPostProcess() {
-  if (_Registered605) {
+  if (_Registered606) {
     return;
   }
-  _Registered605 = true;
+  _Registered606 = true;
   RegisterClass("BABYLON.ScreenSpaceReflectionPostProcess", ScreenSpaceReflectionPostProcess);
 }
 
@@ -282263,7 +284522,7 @@ var StandardRenderingPipeline = (() => {
       Object.defineProperty(_a, Symbol.metadata, { enumerable: true, configurable: true, writable: true, value: _metadata });
   })(), _a.LuminanceSteps = 6, _a;
 })();
-var _Registered606 = false;
+var _Registered607 = false;
 function StandardRenderingPipelineParse(source, scene, rootUrl) {
   const p = SerializationHelper.Parse(() => new StandardRenderingPipeline(source._name, scene, source._ratio), source, scene, rootUrl);
   if (source.sourceLightId) {
@@ -282275,10 +284534,10 @@ function StandardRenderingPipelineParse(source, scene, rootUrl) {
   return p;
 }
 function RegisterStandardRenderingPipeline() {
-  if (_Registered606) {
+  if (_Registered607) {
     return;
   }
-  _Registered606 = true;
+  _Registered607 = true;
   StandardRenderingPipeline.Parse = StandardRenderingPipelineParse;
   RegisterClass("BABYLON.StandardRenderingPipeline", StandardRenderingPipeline);
 }
@@ -282411,8 +284670,8 @@ gl_FragColor=result/float(nSamples);}
 if (!ShaderStore.ShadersStore[name591]) {
   ShaderStore.ShadersStore[name591] = shader591;
 }
-var includes124 = [packingFunctions];
-for (const inc of includes124) {
+var includes130 = [packingFunctions];
+for (const inc of includes130) {
   if (!ShaderStore.IncludesShadersStore[inc.name]) {
     ShaderStore.IncludesShadersStore[inc.name] = inc.shader;
   }
@@ -283127,15 +285386,15 @@ var SSRRenderingPipeline = (() => {
       Object.defineProperty(_a, Symbol.metadata, { enumerable: true, configurable: true, writable: true, value: _metadata });
   })(), _a;
 })();
-var _Registered607 = false;
+var _Registered608 = false;
 function SSRRenderingPipelineParse(source, scene, rootUrl) {
   return SerializationHelper.Parse(() => new SSRRenderingPipeline(source._name, scene, source._ratio), source, scene, rootUrl);
 }
 function RegisterSsrRenderingPipeline() {
-  if (_Registered607) {
+  if (_Registered608) {
     return;
   }
-  _Registered607 = true;
+  _Registered608 = true;
   SSRRenderingPipeline.Parse = SSRRenderingPipelineParse;
   RegisterClass("BABYLON.SSRRenderingPipeline", SSRRenderingPipeline);
 }
@@ -283425,15 +285684,15 @@ var TAARenderingPipeline = (() => {
       Object.defineProperty(_a, Symbol.metadata, { enumerable: true, configurable: true, writable: true, value: _metadata });
   })(), _a;
 })();
-var _Registered608 = false;
+var _Registered609 = false;
 function TAARenderingPipelineParse(source, scene, rootUrl) {
   return SerializationHelper.Parse(() => new TAARenderingPipeline(source._name, scene, source._ratio), source, scene, rootUrl);
 }
 function RegisterTaaRenderingPipeline() {
-  if (_Registered608) {
+  if (_Registered609) {
     return;
   }
-  _Registered608 = true;
+  _Registered609 = true;
   TAARenderingPipeline.Parse = TAARenderingPipelineParse;
   RegisterClass("BABYLON.TAARenderingPipeline", TAARenderingPipeline);
 }
@@ -283545,12 +285804,12 @@ var TonemapPostProcess = (() => {
       Object.defineProperty(_a, Symbol.metadata, { enumerable: true, configurable: true, writable: true, value: _metadata });
   })(), _a;
 })();
-var _Registered609 = false;
+var _Registered610 = false;
 function RegisterTonemapPostProcess() {
-  if (_Registered609) {
+  if (_Registered610) {
     return;
   }
-  _Registered609 = true;
+  _Registered610 = true;
   RegisterClass("BABYLON.TonemapPostProcess", TonemapPostProcess);
 }
 // ../../node_modules/@babylonjs/core/PostProcesses/tonemapPostProcess.js
@@ -283608,10 +285867,10 @@ var VolumetricLightScatteringPostProcess = (() => {
     set useDiffuseColor(useDiffuseColor) {
       Logger.Warn("VolumetricLightScatteringPostProcess.useDiffuseColor is no longer used, use the mesh material directly instead");
     }
-    constructor(name, ratio, camera, mesh, samples = 100, samplingMode = Texture.BILINEAR_SAMPLINGMODE, engine, reusable, scene) {
+    constructor(name, ratio, camera, mesh, samples = 100, samplingMode = Texture.BILINEAR_SAMPLINGMODE, engine, reusable, scene, textureType = 0) {
       const selectedEngine = engine ?? camera?.getScene().getEngine() ?? scene?.getEngine();
       const shaderLanguage = selectedEngine?.isWebGPU && !PostProcess.ForceGLSL ? 1 : 0;
-      super(name, "volumetricLightScattering", ["decay", "exposure", "weight", "meshPositionOnScreen", "density"], ["lightScatteringSampler"], ratio.postProcessRatio || ratio, camera, samplingMode, selectedEngine, reusable, "#define NUM_SAMPLES " + samples, undefined, undefined, undefined, undefined, undefined, shaderLanguage);
+      super(name, "volumetricLightScattering", ["decay", "exposure", "weight", "meshPositionOnScreen", "density"], ["lightScatteringSampler"], ratio.postProcessRatio || ratio, camera, samplingMode, selectedEngine, reusable, "#define NUM_SAMPLES " + samples, textureType, undefined, undefined, undefined, undefined, shaderLanguage);
       this._screenCoordinates = Vector2.Zero();
       this.customMeshPosition = __runInitializers(this, _customMeshPosition_initializers, Vector3.Zero());
       this.useCustomMeshPosition = (__runInitializers(this, _customMeshPosition_extraInitializers), __runInitializers(this, _useCustomMeshPosition_initializers, false));
@@ -283628,7 +285887,7 @@ var VolumetricLightScatteringPostProcess = (() => {
       engine = scene.getEngine();
       this._viewPort = new Viewport(0, 0, 1, 1).toGlobal(engine.getRenderWidth(), engine.getRenderHeight());
       this.mesh = mesh ?? _a.CreateDefaultMesh("VolumetricLightScatteringMesh", scene);
-      this._createPass(scene, ratio.passRatio || ratio);
+      this._createPass(scene, ratio.passRatio || ratio, textureType);
       this.onActivate = (camera) => {
         if (!this.isSupported) {
           this.dispose(camera);
@@ -283792,9 +286051,9 @@ var VolumetricLightScatteringPostProcess = (() => {
       }
       return false;
     }
-    _createPass(scene, ratio) {
+    _createPass(scene, ratio, textureType) {
       const engine = scene.getEngine();
-      this._volumetricLightScatteringRTT = new RenderTargetTexture("volumetricLightScatteringMap", { width: engine.getRenderWidth() * ratio, height: engine.getRenderHeight() * ratio }, scene, false, true, 0);
+      this._volumetricLightScatteringRTT = new RenderTargetTexture("volumetricLightScatteringMap", { width: engine.getRenderWidth() * ratio, height: engine.getRenderHeight() * ratio }, scene, false, true, textureType);
       this._volumetricLightScatteringRTT.wrapU = Texture.CLAMP_ADDRESSMODE;
       this._volumetricLightScatteringRTT.wrapV = Texture.CLAMP_ADDRESSMODE;
       this._volumetricLightScatteringRTT.renderList = null;
@@ -284019,12 +286278,12 @@ var VolumetricLightScatteringPostProcess = (() => {
       Object.defineProperty(_a, Symbol.metadata, { enumerable: true, configurable: true, writable: true, value: _metadata });
   })(), _a;
 })();
-var _Registered610 = false;
+var _Registered611 = false;
 function RegisterVolumetricLightScatteringPostProcess() {
-  if (_Registered610) {
+  if (_Registered611) {
     return;
   }
-  _Registered610 = true;
+  _Registered611 = true;
   RegisterClass("BABYLON.VolumetricLightScatteringPostProcess", VolumetricLightScatteringPostProcess);
 }
 
@@ -284196,12 +286455,12 @@ var ScreenSpaceCurvaturePostProcess = (() => {
       Object.defineProperty(_a, Symbol.metadata, { enumerable: true, configurable: true, writable: true, value: _metadata });
   })(), _a;
 })();
-var _Registered611 = false;
+var _Registered612 = false;
 function RegisterScreenSpaceCurvaturePostProcess() {
-  if (_Registered611) {
+  if (_Registered612) {
     return;
   }
-  _Registered611 = true;
+  _Registered612 = true;
   RegisterClass("BABYLON.ScreenSpaceCurvaturePostProcess", ScreenSpaceCurvaturePostProcess);
 }
 
@@ -284279,7 +286538,6 @@ var TempMatrix = /* @__PURE__ */ Matrix.Identity();
 var TempMatrix2 = /* @__PURE__ */ new Matrix;
 var TempVec1 = /* @__PURE__ */ new Vector3;
 var TempVec2 = /* @__PURE__ */ new Vector3;
-var TempMatrixArray = /* @__PURE__ */ TempMatrix.asArray();
 var DummyBoundingBox = /* @__PURE__ */ new BoundingBox(TempVec1, TempVec1);
 
 class BoundingBoxRenderer {
@@ -284590,7 +286848,7 @@ class BoundingBoxRenderer {
       const max = boundingBox.maximum;
       const diff = max.subtractToRef(min, TempVec2);
       const median = min.addToRef(diff.scaleToRef(0.5, TempVec1), TempVec1);
-      const m = TempMatrixArray;
+      const m = TempMatrix.asArray();
       m[0] = diff._x;
       m[5] = diff._y;
       m[10] = diff._z;
@@ -284728,12 +286986,12 @@ class BoundingBoxRenderer {
     this._cleanupInstances();
   }
 }
-var _Registered612 = false;
+var _Registered613 = false;
 function RegisterBoundingBoxRenderer() {
-  if (_Registered612) {
+  if (_Registered613) {
     return;
   }
-  _Registered612 = true;
+  _Registered613 = true;
   Object.defineProperty(Scene.prototype, "forceShowBoundingBoxes", {
     get: function() {
       return this._forceShowBoundingBoxes || false;
@@ -284799,13 +287057,13 @@ class DepthPeelingSceneComponent {
     this.scene.depthPeelingRenderer = null;
   }
 }
-var _Registered613 = false;
+var _Registered614 = false;
 function RegisterDepthPeelingSceneComponent(depthPeelingRendererClass) {
   _DepthPeelingRendererClass = depthPeelingRendererClass;
-  if (_Registered613) {
+  if (_Registered614) {
     return;
   }
-  _Registered613 = true;
+  _Registered614 = true;
   Object.defineProperty(Scene.prototype, "depthPeelingRenderer", {
     get: function() {
       if (!this._depthPeelingRenderer) {
@@ -285525,12 +287783,12 @@ class LineEdgesRenderer extends EdgesRenderer {
     this._indicesCount = this._linesIndices.length;
   }
 }
-var _Registered614 = false;
+var _Registered615 = false;
 function RegisterEdgesRenderer() {
-  if (_Registered614) {
+  if (_Registered615) {
     return;
   }
-  _Registered614 = true;
+  _Registered615 = true;
   AbstractMesh.prototype.disableEdgesRendering = function() {
     if (this._edgesRenderer) {
       this._edgesRenderer.dispose();
@@ -285606,12 +287864,12 @@ class SubSurfaceSceneComponent {
   rebuild() {}
   dispose() {}
 }
-var _Registered615 = false;
+var _Registered616 = false;
 function RegisterSubSurfaceSceneComponent(subSurfaceConfigClass) {
-  if (_Registered615) {
+  if (_Registered616) {
     return;
   }
-  _Registered615 = true;
+  _Registered616 = true;
   AddParser(SceneComponentConstants.NAME_SUBSURFACE, (parsedData, scene) => {
     if (parsedData.ssDiffusionProfileColors !== undefined && parsedData.ssDiffusionProfileColors !== null) {
       scene.enableSubSurfaceForPrePass();
@@ -286075,12 +288333,12 @@ class OutlineRenderer {
   }
 }
 OutlineRenderer._StencilReference = 4;
-var _Registered616 = false;
+var _Registered617 = false;
 function RegisterOutlineRenderer() {
-  if (_Registered616) {
+  if (_Registered617) {
     return;
   }
-  _Registered616 = true;
+  _Registered617 = true;
   Scene.prototype.getOutlineRenderer = function() {
     if (!this._outlineRenderer) {
       this._outlineRenderer = new OutlineRenderer(this);
@@ -287726,12 +289984,12 @@ class FluidRenderer {
     this._cameras.clear();
   }
 }
-var _Registered617 = false;
+var _Registered618 = false;
 function RegisterFluidRenderer() {
-  if (_Registered617) {
+  if (_Registered618) {
     return;
   }
-  _Registered617 = true;
+  _Registered618 = true;
   RegisterAbstractEngineTexture();
   Object.defineProperty(Scene.prototype, "fluidRenderer", {
     get: function() {
@@ -288015,12 +290273,12 @@ var RSMCreatePluginMaterial = (() => {
       Object.defineProperty(_a, Symbol.metadata, { enumerable: true, configurable: true, writable: true, value: _metadata });
   })(), _a.Name = "RSMCreate", _a;
 })();
-var _Registered618 = false;
+var _Registered619 = false;
 function RegisterReflectiveShadowMap() {
-  if (_Registered618) {
+  if (_Registered619) {
     return;
   }
-  _Registered618 = true;
+  _Registered619 = true;
   RegisterClass(`BABYLON.RSMCreatePluginMaterial`, RSMCreatePluginMaterial);
 }
 // ../../node_modules/@babylonjs/core/Rendering/reflectiveShadowMap.js
@@ -288733,12 +290991,12 @@ var GIRSMRenderPluginMaterial = (() => {
       Object.defineProperty(_a, Symbol.metadata, { enumerable: true, configurable: true, writable: true, value: _metadata });
   })(), _a.Name = "GIRSMRender", _a;
 })();
-var _Registered619 = false;
+var _Registered620 = false;
 function RegisterGiRSMManager() {
-  if (_Registered619) {
+  if (_Registered620) {
     return;
   }
-  _Registered619 = true;
+  _Registered620 = true;
   RegisterClass(`BABYLON.GIRSMRenderPluginMaterial`, GIRSMRenderPluginMaterial);
 }
 // ../../node_modules/@babylonjs/core/Rendering/GlobalIllumination/giRSMManager.js
@@ -288936,8 +291194,8 @@ gl_FragColor=color;}`;
 if (!ShaderStore.ShadersStore[name668]) {
   ShaderStore.ShadersStore[name668] = shader668;
 }
-var includes143 = [fogFragmentDeclaration, logDepthDeclaration, logDepthFragment, fogFragment];
-for (const inc of includes143) {
+var includes149 = [fogFragmentDeclaration, logDepthDeclaration, logDepthFragment, fogFragment];
+for (const inc of includes149) {
   if (!ShaderStore.IncludesShadersStore[inc.name]) {
     ShaderStore.IncludesShadersStore[inc.name] = inc.shader;
   }
@@ -288963,8 +291221,8 @@ vFogDistance=viewPos;
 if (!ShaderStore.ShadersStore[name669]) {
   ShaderStore.ShadersStore[name669] = shader669;
 }
-var includes144 = [fogVertexDeclaration, logDepthDeclaration, logDepthVertex];
-for (const inc of includes144) {
+var includes150 = [fogVertexDeclaration, logDepthDeclaration, logDepthVertex];
+for (const inc of includes150) {
   if (!ShaderStore.IncludesShadersStore[inc.name]) {
     ShaderStore.IncludesShadersStore[inc.name] = inc.shader;
   }
@@ -289292,12 +291550,12 @@ class WebXRAnchorSystem extends WebXRAbstractFeature {
 }
 WebXRAnchorSystem.Name = WebXRFeatureName.ANCHOR_SYSTEM;
 WebXRAnchorSystem.Version = 1;
-var _Registered620 = false;
+var _Registered621 = false;
 function RegisterWebXRAnchorSystem() {
-  if (_Registered620) {
+  if (_Registered621) {
     return;
   }
-  _Registered620 = true;
+  _Registered621 = true;
   WebXRFeaturesManager.AddWebXRFeature(WebXRAnchorSystem.Name, (xrSessionManager, options) => {
     return () => new WebXRAnchorSystem(xrSessionManager, options);
   }, WebXRAnchorSystem.Version);
@@ -289444,12 +291702,12 @@ class WebXRPlaneDetector extends WebXRAbstractFeature {
 }
 WebXRPlaneDetector.Name = WebXRFeatureName.PLANE_DETECTION;
 WebXRPlaneDetector.Version = 1;
-var _Registered621 = false;
+var _Registered622 = false;
 function RegisterWebXRPlaneDetector() {
-  if (_Registered621) {
+  if (_Registered622) {
     return;
   }
-  _Registered621 = true;
+  _Registered622 = true;
   WebXRFeaturesManager.AddWebXRFeature(WebXRPlaneDetector.Name, (xrSessionManager, options) => {
     return () => new WebXRPlaneDetector(xrSessionManager, options);
   }, WebXRPlaneDetector.Version);
@@ -289510,12 +291768,12 @@ class WebXRBackgroundRemover extends WebXRAbstractFeature {
 }
 WebXRBackgroundRemover.Name = WebXRFeatureName.BACKGROUND_REMOVER;
 WebXRBackgroundRemover.Version = 1;
-var _Registered622 = false;
+var _Registered623 = false;
 function RegisterWebXRBackgroundRemover() {
-  if (_Registered622) {
+  if (_Registered623) {
     return;
   }
-  _Registered622 = true;
+  _Registered623 = true;
   WebXRFeaturesManager.AddWebXRFeature(WebXRBackgroundRemover.Name, (xrSessionManager, options) => {
     return () => new WebXRBackgroundRemover(xrSessionManager, options);
   }, WebXRBackgroundRemover.Version, true);
@@ -289962,12 +292220,12 @@ class WebXRControllerPhysics extends WebXRAbstractFeature {
 }
 WebXRControllerPhysics.Name = WebXRFeatureName.PHYSICS_CONTROLLERS;
 WebXRControllerPhysics.Version = 2;
-var _Registered623 = false;
+var _Registered624 = false;
 function RegisterWebXRControllerPhysics() {
-  if (_Registered623) {
+  if (_Registered624) {
     return;
   }
-  _Registered623 = true;
+  _Registered624 = true;
   WebXRFeaturesManager.AddWebXRFeature(WebXRControllerPhysics.Name, (xrSessionManager, options) => {
     return () => new WebXRControllerPhysics(xrSessionManager, options);
   }, WebXRControllerPhysics.Version, true);
@@ -290107,12 +292365,12 @@ class WebXRHitTest extends WebXRAbstractFeature {
 }
 WebXRHitTest.Name = WebXRFeatureName.HIT_TEST;
 WebXRHitTest.Version = 2;
-var _Registered624 = false;
+var _Registered625 = false;
 function RegisterWebXRHitTest() {
-  if (_Registered624) {
+  if (_Registered625) {
     return;
   }
-  _Registered624 = true;
+  _Registered625 = true;
   WebXRFeaturesManager.AddWebXRFeature(WebXRHitTest.Name, (xrSessionManager, options) => {
     return () => new WebXRHitTest(xrSessionManager, options);
   }, WebXRHitTest.Version, false);
@@ -290199,12 +292457,12 @@ class WebXRFeaturePointSystem extends WebXRAbstractFeature {
 }
 WebXRFeaturePointSystem.Name = WebXRFeatureName.FEATURE_POINTS;
 WebXRFeaturePointSystem.Version = 1;
-var _Registered625 = false;
+var _Registered626 = false;
 function RegisterWebXRFeaturePointSystem() {
-  if (_Registered625) {
+  if (_Registered626) {
     return;
   }
-  _Registered625 = true;
+  _Registered626 = true;
   WebXRFeaturesManager.AddWebXRFeature(WebXRFeaturePointSystem.Name, (xrSessionManager) => {
     return () => new WebXRFeaturePointSystem(xrSessionManager);
   }, WebXRFeaturePointSystem.Version);
@@ -290383,12 +292641,12 @@ class WebXRMeshDetector extends WebXRAbstractFeature {
 }
 WebXRMeshDetector.Name = WebXRFeatureName.MESH_DETECTION;
 WebXRMeshDetector.Version = 1;
-var _Registered626 = false;
+var _Registered627 = false;
 function RegisterWebXRMeshDetector() {
-  if (_Registered626) {
+  if (_Registered627) {
     return;
   }
-  _Registered626 = true;
+  _Registered627 = true;
   WebXRFeaturesManager.AddWebXRFeature(WebXRMeshDetector.Name, (xrSessionManager, options) => {
     return () => new WebXRMeshDetector(xrSessionManager, options);
   }, WebXRMeshDetector.Version, false);
@@ -290534,12 +292792,12 @@ class WebXRImageTracking extends WebXRAbstractFeature {
 }
 WebXRImageTracking.Name = WebXRFeatureName.IMAGE_TRACKING;
 WebXRImageTracking.Version = 1;
-var _Registered627 = false;
+var _Registered628 = false;
 function RegisterWebXRImageTracking() {
-  if (_Registered627) {
+  if (_Registered628) {
     return;
   }
-  _Registered627 = true;
+  _Registered628 = true;
   WebXRFeaturesManager.AddWebXRFeature(WebXRImageTracking.Name, (xrSessionManager, options) => {
     return () => new WebXRImageTracking(xrSessionManager, options);
   }, WebXRImageTracking.Version, false);
@@ -290609,12 +292867,12 @@ class WebXRDomOverlay extends WebXRAbstractFeature {
 }
 WebXRDomOverlay.Name = WebXRFeatureName.DOM_OVERLAY;
 WebXRDomOverlay.Version = 1;
-var _Registered628 = false;
+var _Registered629 = false;
 function RegisterWebXRDOMOverlay() {
-  if (_Registered628) {
+  if (_Registered629) {
     return;
   }
-  _Registered628 = true;
+  _Registered629 = true;
   WebXRFeaturesManager.AddWebXRFeature(WebXRDomOverlay.Name, (xrSessionManager, options) => {
     return () => new WebXRDomOverlay(xrSessionManager, options);
   }, WebXRDomOverlay.Version, false);
@@ -290878,12 +293136,12 @@ WebXRControllerMovement.REGISTRATIONS = {
   ]
 };
 WebXRControllerMovement.Version = 1;
-var _Registered629 = false;
+var _Registered630 = false;
 function RegisterWebXRControllerMovement() {
-  if (_Registered629) {
+  if (_Registered630) {
     return;
   }
-  _Registered629 = true;
+  _Registered630 = true;
   WebXRFeaturesManager.AddWebXRFeature(WebXRControllerMovement.Name, (xrSessionManager, options) => {
     return () => new WebXRControllerMovement(xrSessionManager, options);
   }, WebXRControllerMovement.Version, true);
@@ -291095,12 +293353,12 @@ class WebXRLightEstimation extends WebXRAbstractFeature {
 }
 WebXRLightEstimation.Name = WebXRFeatureName.LIGHT_ESTIMATION;
 WebXRLightEstimation.Version = 1;
-var _Registered630 = false;
+var _Registered631 = false;
 function RegisterWebXRLightEstimation() {
-  if (_Registered630) {
+  if (_Registered631) {
     return;
   }
-  _Registered630 = true;
+  _Registered631 = true;
   WebXRFeaturesManager.AddWebXRFeature(WebXRLightEstimation.Name, (xrSessionManager, options) => {
     return () => new WebXRLightEstimation(xrSessionManager, options);
   }, WebXRLightEstimation.Version, false);
@@ -291180,12 +293438,12 @@ class WebXREyeTracking extends WebXRAbstractFeature {
 }
 WebXREyeTracking.Name = WebXRFeatureName.EYE_TRACKING;
 WebXREyeTracking.Version = 1;
-var _Registered631 = false;
+var _Registered632 = false;
 function RegisterWebXREyeTracking() {
-  if (_Registered631) {
+  if (_Registered632) {
     return;
   }
-  _Registered631 = true;
+  _Registered632 = true;
   WebXRFeaturesManager.AddWebXRFeature(WebXREyeTracking.Name, (xrSessionManager) => {
     return () => new WebXREyeTracking(xrSessionManager);
   }, WebXREyeTracking.Version, false);
@@ -291517,12 +293775,12 @@ class WebXRWalkingLocomotion extends WebXRAbstractFeature {
     this.locomotionTarget.position.addInPlace(this._movement);
   }
 }
-var _Registered632 = false;
+var _Registered633 = false;
 function RegisterWebXRWalkingLocomotion() {
-  if (_Registered632) {
+  if (_Registered633) {
     return;
   }
-  _Registered632 = true;
+  _Registered633 = true;
   WebXRFeaturesManager.AddWebXRFeature(WebXRWalkingLocomotion.Name, (xrSessionManager, options) => {
     return () => new WebXRWalkingLocomotion(xrSessionManager, options);
   }, WebXRWalkingLocomotion.Version, false);
@@ -292675,12 +294933,12 @@ class WebXRLayers extends WebXRAbstractFeature {
 }
 WebXRLayers.Name = WebXRFeatureName.LAYERS;
 WebXRLayers.Version = 1;
-var _Registered633 = false;
+var _Registered634 = false;
 function RegisterWebXRLayers() {
-  if (_Registered633) {
+  if (_Registered634) {
     return;
   }
-  _Registered633 = true;
+  _Registered634 = true;
   WebXRFeaturesManager.AddWebXRFeature(WebXRLayers.Name, (xrSessionManager, options) => {
     return () => new WebXRLayers(xrSessionManager, options);
   }, WebXRLayers.Version, false);
@@ -293460,12 +295718,12 @@ class WebXRDepthSensing extends WebXRAbstractFeature {
 }
 WebXRDepthSensing.Name = WebXRFeatureName.DEPTH_SENSING;
 WebXRDepthSensing.Version = 1;
-var _Registered634 = false;
+var _Registered635 = false;
 function RegisterWebXRDepthSensing() {
-  if (_Registered634) {
+  if (_Registered635) {
     return;
   }
-  _Registered634 = true;
+  _Registered635 = true;
   RegisterClass(`BABYLON.DepthSensingMaterialPlugin`, WebXRDepthSensingMaterialPlugin);
   WebXRFeaturesManager.AddWebXRFeature(WebXRDepthSensing.Name, (xrSessionManager, options) => {
     return () => new WebXRDepthSensing(xrSessionManager, options);
@@ -293685,12 +295943,12 @@ class WebXRSpaceWarp extends WebXRAbstractFeature {
 }
 WebXRSpaceWarp.Name = WebXRFeatureName.SPACE_WARP;
 WebXRSpaceWarp.Version = 1;
-var _Registered635 = false;
+var _Registered636 = false;
 function RegisterWebXRSpaceWarp() {
-  if (_Registered635) {
+  if (_Registered636) {
     return;
   }
-  _Registered635 = true;
+  _Registered636 = true;
   WebXRFeaturesManager.AddWebXRFeature(WebXRSpaceWarp.Name, (xrSessionManager) => {
     return () => new WebXRSpaceWarp(xrSessionManager);
   }, WebXRSpaceWarp.Version, false);
@@ -293741,8 +295999,8 @@ clipPos=viewProjection*worldPos;previousClipPos=previousViewProjection*previousW
 if (!ShaderStore.ShadersStore[name671]) {
   ShaderStore.ShadersStore[name671] = shader671;
 }
-var includes145 = [instancesDeclaration, instancesVertex];
-for (const inc of includes145) {
+var includes151 = [instancesDeclaration, instancesVertex];
+for (const inc of includes151) {
   if (!ShaderStore.IncludesShadersStore[inc.name]) {
     ShaderStore.IncludesShadersStore[inc.name] = inc.shader;
   }
@@ -293876,12 +296134,12 @@ class WebXRRawCameraAccess extends WebXRAbstractFeature {
 }
 WebXRRawCameraAccess.Name = WebXRFeatureName.RAW_CAMERA_ACCESS;
 WebXRRawCameraAccess.Version = 1;
-var _Registered636 = false;
+var _Registered637 = false;
 function RegisterWebXRRawCameraAccess() {
-  if (_Registered636) {
+  if (_Registered637) {
     return;
   }
-  _Registered636 = true;
+  _Registered637 = true;
   WebXRFeaturesManager.AddWebXRFeature(WebXRRawCameraAccess.Name, (xrSessionManager, options) => {
     return () => new WebXRRawCameraAccess(xrSessionManager, options);
   }, WebXRRawCameraAccess.Version, false);
@@ -295301,12 +297559,12 @@ class WebXRBodyTracking extends WebXRAbstractFeature {
 }
 WebXRBodyTracking.Name = WebXRFeatureName.BODY_TRACKING;
 WebXRBodyTracking.Version = 1;
-var _Registered637 = false;
+var _Registered638 = false;
 function RegisterWebXRBodyTracking() {
-  if (_Registered637) {
+  if (_Registered638) {
     return;
   }
-  _Registered637 = true;
+  _Registered638 = true;
   WebXRFeaturesManager.AddWebXRFeature(WebXRBodyTracking.Name, (xrSessionManager, options) => {
     return () => new WebXRBodyTracking(xrSessionManager, options);
   }, WebXRBodyTracking.Version, false);
@@ -295405,12 +297663,12 @@ class WebXRTrackedSources extends WebXRAbstractFeature {
 }
 WebXRTrackedSources.Name = WebXRFeatureName.TRACKED_SOURCES;
 WebXRTrackedSources.Version = 1;
-var _Registered638 = false;
+var _Registered639 = false;
 function RegisterWebXRTrackedSources() {
-  if (_Registered638) {
+  if (_Registered639) {
     return;
   }
-  _Registered638 = true;
+  _Registered639 = true;
   WebXRFeaturesManager.AddWebXRFeature(WebXRTrackedSources.Name, (xrSessionManager) => {
     return () => new WebXRTrackedSources(xrSessionManager);
   }, WebXRTrackedSources.Version);
@@ -295510,12 +297768,12 @@ var GenericHandSelectGraspProfile = {
     assetPath: "none.glb"
   }
 };
-var _Registered639 = false;
+var _Registered640 = false;
 function RegisterWebXRGenericHandController() {
-  if (_Registered639) {
+  if (_Registered640) {
     return;
   }
-  _Registered639 = true;
+  _Registered640 = true;
   WebXRMotionControllerManager.RegisterController("generic-hand-select-grasp", (xrInput, scene) => {
     return new WebXRGenericHandController(scene, xrInput.gamepad, xrInput.handedness);
   });
@@ -295967,12 +298225,12 @@ var MixedRealityProfile = {
     assetPath: "right.glb"
   }
 };
-var _Registered640 = false;
+var _Registered641 = false;
 function RegisterWebXRMicrosoftMixedRealityController() {
-  if (_Registered640) {
+  if (_Registered641) {
     return;
   }
-  _Registered640 = true;
+  _Registered641 = true;
   WebXRMotionControllerManager.RegisterController("windows-mixed-reality", (xrInput, scene) => {
     return new WebXRMicrosoftMixedRealityController(scene, xrInput.gamepad, xrInput.handedness);
   });
@@ -296200,12 +298458,12 @@ var OculusTouchLayouts = {
     assetPath: "right.glb"
   }
 };
-var _Registered641 = false;
+var _Registered642 = false;
 function RegisterWebXROculusTouchMotionController() {
-  if (_Registered641) {
+  if (_Registered642) {
     return;
   }
-  _Registered641 = true;
+  _Registered642 = true;
   WebXRMotionControllerManager.RegisterController("oculus-touch", (xrInput, scene) => {
     return new WebXROculusTouchMotionController(scene, xrInput.gamepad, xrInput.handedness);
   });
@@ -296420,12 +298678,12 @@ var OculusHandProfile = {
     assetPath: "none.glb"
   }
 };
-var _Registered642 = false;
+var _Registered643 = false;
 function RegisterWebXROculusHandController() {
-  if (_Registered642) {
+  if (_Registered643) {
     return;
   }
-  _Registered642 = true;
+  _Registered643 = true;
   WebXRMotionControllerManager.RegisterController("oculus-hand", (xrInput, scene) => {
     return new WebXROculusHandController(scene, xrInput.gamepad, xrInput.handedness);
   });
@@ -296615,12 +298873,12 @@ var HTCViveLayout = {
     assetPath: "none.glb"
   }
 };
-var _Registered643 = false;
+var _Registered644 = false;
 function RegisterWebXRHTCViveMotionController() {
-  if (_Registered643) {
+  if (_Registered644) {
     return;
   }
-  _Registered643 = true;
+  _Registered644 = true;
   WebXRMotionControllerManager.RegisterController("htc-vive", (xrInput, scene) => {
     return new WebXRHTCViveMotionController(scene, xrInput.gamepad, xrInput.handedness);
   });
@@ -296688,12 +298946,12 @@ class NativeXRFrame {
     throw new Error("This function is not available in Babylon Native");
   }
 }
-var _Registered644 = false;
+var _Registered645 = false;
 function RegisterNativeXRFrame() {
-  if (_Registered644) {
+  if (_Registered645) {
     return;
   }
-  _Registered644 = true;
+  _Registered645 = true;
   RegisterNativeTypeAsync("NativeXRFrame", NativeXRFrame);
 }
 // ../../node_modules/@babylonjs/core/XR/native/nativeXRFrame.js
@@ -298631,11 +300889,14 @@ var Control = (() => {
         return prop;
       }
     }
+    _getFont() {
+      return this._getStyleProperty("fontStyle", "") + " " + this._getStyleProperty("fontWeight", "") + " " + this.fontSizeInPixels + "px " + this._getStyleProperty("fontFamily", "Arial");
+    }
     _prepareFont() {
       if (!this._font && !this._fontSet) {
         return;
       }
-      this._font = this._getStyleProperty("fontStyle", "") + " " + this._getStyleProperty("fontWeight", "") + " " + this.fontSizeInPixels + "px " + this._getStyleProperty("fontFamily", "Arial");
+      this._font = this._getFont();
       this._fontOffset = _a._GetFontOffset(this._font, this._host?.getScene()?.getEngine());
       const descendants = this.getDescendants();
       for (const child of descendants) {
@@ -298671,40 +300932,42 @@ var Control = (() => {
       if (!this.isSerializable && !force) {
         return;
       }
-      let idealWidth = 0;
-      let idealHeight = 0;
-      if (this.host) {
-        idealHeight = this.host.idealHeight;
-        idealWidth = this.host.idealWidth;
-        this.host.idealWidth = 0;
-        this.host.idealHeight = 0;
+      const host = this._host;
+      const idealWidth = host?.idealWidth ?? 0;
+      const idealHeight = host?.idealHeight ?? 0;
+      if (host) {
+        host._idealWidth = 0;
+        host._idealHeight = 0;
       }
-      SerializationHelper.Serialize(this, serializationObject);
-      serializationObject.name = this.name;
-      serializationObject.className = this.getClassName();
-      if (allowCanvas) {
-        this._prepareFont();
-      }
-      if (this._fontFamily) {
-        serializationObject.fontFamily = this._fontFamily;
-      }
-      if (this.fontSize) {
-        serializationObject.fontSize = this.fontSize;
-      }
-      if (this.fontWeight) {
-        serializationObject.fontWeight = this.fontWeight;
-      }
-      if (this.fontStyle) {
-        serializationObject.fontStyle = this.fontStyle;
-      }
-      if (this._gradient) {
-        serializationObject.gradient = {};
-        this._gradient.serialize(serializationObject.gradient);
-      }
-      SerializationHelper.AppendSerializedAnimations(this, serializationObject);
-      if (this.host) {
-        this.host.idealWidth = idealWidth;
-        this.host.idealHeight = idealHeight;
+      try {
+        SerializationHelper.Serialize(this, serializationObject);
+        serializationObject.name = this.name;
+        serializationObject.className = this.getClassName();
+        if (allowCanvas && (this._font || this._fontSet)) {
+          serializationObject.fontOffset = _a._GetFontOffset(this._getFont(), host?.getScene()?.getEngine());
+        }
+        if (this._fontFamily) {
+          serializationObject.fontFamily = this._fontFamily;
+        }
+        if (this.fontSize) {
+          serializationObject.fontSize = this.fontSize;
+        }
+        if (this.fontWeight) {
+          serializationObject.fontWeight = this.fontWeight;
+        }
+        if (this.fontStyle) {
+          serializationObject.fontStyle = this.fontStyle;
+        }
+        if (this._gradient) {
+          serializationObject.gradient = {};
+          this._gradient.serialize(serializationObject.gradient);
+        }
+        SerializationHelper.AppendSerializedAnimations(this, serializationObject);
+      } finally {
+        if (host) {
+          host._idealWidth = idealWidth;
+          host._idealHeight = idealHeight;
+        }
       }
     }
     _parseFromContent(serializedObject, host, urlRewriter) {
@@ -298946,12 +301209,12 @@ var Control = (() => {
       Object.defineProperty(_a, Symbol.metadata, { enumerable: true, configurable: true, writable: true, value: _metadata });
   })(), _a.AllowAlphaInheritance = false, _a._DefaultFontSize = new ValueAndUnit(18), _a._ClipMeasure = new Measure(0, 0, 0, 0), _a._HORIZONTAL_ALIGNMENT_LEFT = 0, _a._HORIZONTAL_ALIGNMENT_RIGHT = 1, _a._HORIZONTAL_ALIGNMENT_CENTER = 2, _a._VERTICAL_ALIGNMENT_TOP = 0, _a._VERTICAL_ALIGNMENT_BOTTOM = 1, _a._VERTICAL_ALIGNMENT_CENTER = 2, _a._FontHeightSizes = {}, _a.AddHeader = () => {}, _a;
 })();
-var _Registered645 = false;
+var _Registered646 = false;
 function RegisterControl() {
-  if (_Registered645) {
+  if (_Registered646) {
     return;
   }
-  _Registered645 = true;
+  _Registered646 = true;
   RegisterClass("BABYLON.GUI.Control", Control);
 }
 
@@ -299466,12 +301729,12 @@ var Container = (() => {
       Object.defineProperty(_a, Symbol.metadata, { enumerable: true, configurable: true, writable: true, value: _metadata });
   })(), _a;
 })();
-var _Registered646 = false;
+var _Registered647 = false;
 function RegisterContainer() {
-  if (_Registered646) {
+  if (_Registered647) {
     return;
   }
-  _Registered646 = true;
+  _Registered647 = true;
   RegisterClass("BABYLON.GUI.Container", Container);
 }
 
@@ -299669,12 +301932,12 @@ var Rectangle = (() => {
       Object.defineProperty(_a, Symbol.metadata, { enumerable: true, configurable: true, writable: true, value: _metadata });
   })(), _a;
 })();
-var _Registered647 = false;
+var _Registered648 = false;
 function RegisterRectangle() {
-  if (_Registered647) {
+  if (_Registered648) {
     return;
   }
-  _Registered647 = true;
+  _Registered648 = true;
   RegisterClass("BABYLON.GUI.Rectangle", Rectangle);
 }
 
@@ -300217,12 +302480,12 @@ var TextBlock = (() => {
       Object.defineProperty(_a, Symbol.metadata, { enumerable: true, configurable: true, writable: true, value: _metadata });
   })(), _a;
 })();
-var _Registered648 = false;
+var _Registered649 = false;
 function RegisterTextBlock() {
-  if (_Registered648) {
+  if (_Registered649) {
     return;
   }
-  _Registered648 = true;
+  _Registered649 = true;
   RegisterClass("BABYLON.GUI.TextBlock", TextBlock);
 }
 
@@ -300989,12 +303252,12 @@ var Image2 = (() => {
       Object.defineProperty(_a, Symbol.metadata, { enumerable: true, configurable: true, writable: true, value: _metadata });
   })(), _a.SourceImgCache = new Map, _a.STRETCH_NONE = 0, _a.STRETCH_FILL = 1, _a.STRETCH_UNIFORM = 2, _a.STRETCH_EXTEND = 3, _a.STRETCH_NINE_PATCH = 4, _a;
 })();
-var _Registered649 = false;
+var _Registered650 = false;
 function RegisterImage() {
-  if (_Registered649) {
+  if (_Registered650) {
     return;
   }
-  _Registered649 = true;
+  _Registered650 = true;
   RegisterClass("BABYLON.GUI.Image", Image2);
 }
 
@@ -301164,12 +303427,12 @@ class Button extends Rectangle {
     return result;
   }
 }
-var _Registered650 = false;
+var _Registered651 = false;
 function RegisterButton() {
-  if (_Registered650) {
+  if (_Registered651) {
     return;
   }
-  _Registered650 = true;
+  _Registered651 = true;
   RegisterClass("BABYLON.GUI.Button", Button);
 }
 // ../../node_modules/@babylonjs/gui/2D/controls/button.js
@@ -301396,12 +303659,12 @@ var StackPanel = (() => {
       Object.defineProperty(_a, Symbol.metadata, { enumerable: true, configurable: true, writable: true, value: _metadata });
   })(), _a;
 })();
-var _Registered651 = false;
+var _Registered652 = false;
 function RegisterStackPanel() {
-  if (_Registered651) {
+  if (_Registered652) {
     return;
   }
-  _Registered651 = true;
+  _Registered652 = true;
   RegisterClass("BABYLON.GUI.StackPanel", StackPanel);
 }
 
@@ -301544,12 +303807,12 @@ var Checkbox = (() => {
       Object.defineProperty(_a, Symbol.metadata, { enumerable: true, configurable: true, writable: true, value: _metadata });
   })(), _a;
 })();
-var _Registered652 = false;
+var _Registered653 = false;
 function RegisterCheckbox() {
-  if (_Registered652) {
+  if (_Registered653) {
     return;
   }
-  _Registered652 = true;
+  _Registered653 = true;
   RegisterClass("BABYLON.GUI.Checkbox", Checkbox);
 }
 // ../../node_modules/@babylonjs/gui/2D/controls/checkbox.js
@@ -302560,12 +304823,12 @@ var InputText = (() => {
       Object.defineProperty(_a, Symbol.metadata, { enumerable: true, configurable: true, writable: true, value: _metadata });
   })(), _a;
 })();
-var _Registered653 = false;
+var _Registered654 = false;
 function RegisterInputText() {
-  if (_Registered653) {
+  if (_Registered654) {
     return;
   }
-  _Registered653 = true;
+  _Registered654 = true;
   RegisterClass("BABYLON.GUI.InputText", InputText);
 }
 
@@ -302987,12 +305250,12 @@ var Grid = (() => {
       Object.defineProperty(_a, Symbol.metadata, { enumerable: true, configurable: true, writable: true, value: _metadata });
   })(), _a;
 })();
-var _Registered654 = false;
+var _Registered655 = false;
 function RegisterGrid() {
-  if (_Registered654) {
+  if (_Registered655) {
     return;
   }
-  _Registered654 = true;
+  _Registered655 = true;
   RegisterClass("BABYLON.GUI.Grid", Grid);
 }
 
@@ -304248,12 +306511,12 @@ var ColorPicker = (() => {
       Object.defineProperty(_a, Symbol.metadata, { enumerable: true, configurable: true, writable: true, value: _metadata });
   })(), _a._Epsilon = 0.000001, _a;
 })();
-var _Registered655 = false;
+var _Registered656 = false;
 function RegisterColorPicker() {
-  if (_Registered655) {
+  if (_Registered656) {
     return;
   }
-  _Registered655 = true;
+  _Registered656 = true;
   RegisterClass("BABYLON.GUI.ColorPicker", ColorPicker);
 }
 // ../../node_modules/@babylonjs/gui/2D/controls/colorpicker.js
@@ -304354,12 +306617,12 @@ var Ellipse = (() => {
       Object.defineProperty(_a, Symbol.metadata, { enumerable: true, configurable: true, writable: true, value: _metadata });
   })(), _a;
 })();
-var _Registered656 = false;
+var _Registered657 = false;
 function RegisterEllipse() {
-  if (_Registered656) {
+  if (_Registered657) {
     return;
   }
-  _Registered656 = true;
+  _Registered657 = true;
   RegisterClass("BABYLON.GUI.Ellipse", Ellipse);
 }
 // ../../node_modules/@babylonjs/gui/2D/controls/ellipse.js
@@ -304380,12 +306643,12 @@ class FocusableButton extends Button {
     return super._onPointerDown(target, coordinates, pointerId, buttonIndex, pi);
   }
 }
-var _Registered657 = false;
+var _Registered658 = false;
 function RegisterFocusableButton() {
-  if (_Registered657) {
+  if (_Registered658) {
     return;
   }
-  _Registered657 = true;
+  _Registered658 = true;
   RegisterClass("BABYLON.GUI.FocusableButton", FocusableButton);
 }
 // ../../node_modules/@babylonjs/gui/2D/controls/focusableButton.js
@@ -304658,12 +306921,12 @@ var FlexPanel = (() => {
       Object.defineProperty(_a, Symbol.metadata, { enumerable: true, configurable: true, writable: true, value: _metadata });
   })(), _a;
 })();
-var _Registered658 = false;
+var _Registered659 = false;
 function RegisterFlexPanel() {
-  if (_Registered658) {
+  if (_Registered659) {
     return;
   }
-  _Registered658 = true;
+  _Registered659 = true;
   RegisterClass("BABYLON.GUI.FlexPanel", FlexPanel);
 }
 // ../../node_modules/@babylonjs/gui/2D/controls/flexPanel.js
@@ -305551,12 +307814,12 @@ var InputTextArea = (() => {
       Object.defineProperty(_a, Symbol.metadata, { enumerable: true, configurable: true, writable: true, value: _metadata });
   })(), _a;
 })();
-var _Registered659 = false;
+var _Registered660 = false;
 function RegisterInputTextArea() {
-  if (_Registered659) {
+  if (_Registered660) {
     return;
   }
-  _Registered659 = true;
+  _Registered660 = true;
   RegisterClass("BABYLON.GUI.InputTextArea", InputTextArea);
 }
 // ../../node_modules/@babylonjs/gui/2D/controls/inputTextArea.js
@@ -305577,12 +307840,12 @@ class InputPassword extends InputText {
     return pwdTextWrapper;
   }
 }
-var _Registered660 = false;
+var _Registered661 = false;
 function RegisterInputPassword() {
-  if (_Registered660) {
+  if (_Registered661) {
     return;
   }
-  _Registered660 = true;
+  _Registered661 = true;
   RegisterClass("BABYLON.GUI.InputPassword", InputPassword);
 }
 // ../../node_modules/@babylonjs/gui/2D/controls/inputPassword.js
@@ -305796,12 +308059,12 @@ var Line = (() => {
       Object.defineProperty(_a, Symbol.metadata, { enumerable: true, configurable: true, writable: true, value: _metadata });
   })(), _a;
 })();
-var _Registered661 = false;
+var _Registered662 = false;
 function RegisterLine() {
-  if (_Registered661) {
+  if (_Registered662) {
     return;
   }
-  _Registered661 = true;
+  _Registered662 = true;
   RegisterClass("BABYLON.GUI.Line", Line);
 }
 // ../../node_modules/@babylonjs/gui/2D/controls/line.js
@@ -306100,12 +308363,12 @@ var MultiLine = (() => {
       Object.defineProperty(_a, Symbol.metadata, { enumerable: true, configurable: true, writable: true, value: _metadata });
   })(), _a;
 })();
-var _Registered662 = false;
+var _Registered663 = false;
 function RegisterMultiLine() {
-  if (_Registered662) {
+  if (_Registered663) {
     return;
   }
-  _Registered662 = true;
+  _Registered663 = true;
   RegisterClass("BABYLON.GUI.MultiLine", MultiLine);
 }
 // ../../node_modules/@babylonjs/gui/2D/controls/multiLine.js
@@ -306279,12 +308542,12 @@ var RadioButton = (() => {
       Object.defineProperty(_a, Symbol.metadata, { enumerable: true, configurable: true, writable: true, value: _metadata });
   })(), _a;
 })();
-var _Registered663 = false;
+var _Registered664 = false;
 function RegisterRadioButton() {
-  if (_Registered663) {
+  if (_Registered664) {
     return;
   }
-  _Registered663 = true;
+  _Registered664 = true;
   RegisterClass("BABYLON.GUI.RadioButton", RadioButton);
 }
 // ../../node_modules/@babylonjs/gui/2D/controls/radioButton.js
@@ -306822,12 +309085,12 @@ var Slider = (() => {
       Object.defineProperty(_a, Symbol.metadata, { enumerable: true, configurable: true, writable: true, value: _metadata });
   })(), _a;
 })();
-var _Registered664 = false;
+var _Registered665 = false;
 function RegisterSlider() {
-  if (_Registered664) {
+  if (_Registered665) {
     return;
   }
-  _Registered664 = true;
+  _Registered665 = true;
   RegisterClass("BABYLON.GUI.Slider", Slider);
 }
 // ../../node_modules/@babylonjs/gui/2D/controls/scrollViewers/scrollViewer.pure.js
@@ -307215,12 +309478,12 @@ var ScrollBar = (() => {
       Object.defineProperty(_a, Symbol.metadata, { enumerable: true, configurable: true, writable: true, value: _metadata });
   })(), _a;
 })();
-var _Registered665 = false;
+var _Registered666 = false;
 function RegisterScrollBar() {
-  if (_Registered665) {
+  if (_Registered666) {
     return;
   }
-  _Registered665 = true;
+  _Registered666 = true;
   RegisterClass("BABYLON.GUI.Scrollbar", ScrollBar);
 }
 
@@ -307948,12 +310211,12 @@ var ScrollViewer = (() => {
       Object.defineProperty(_a, Symbol.metadata, { enumerable: true, configurable: true, writable: true, value: _metadata });
   })(), _a;
 })();
-var _Registered666 = false;
+var _Registered667 = false;
 function RegisterScrollViewer() {
-  if (_Registered666) {
+  if (_Registered667) {
     return;
   }
-  _Registered666 = true;
+  _Registered667 = true;
   RegisterClass("BABYLON.GUI.ScrollViewer", ScrollViewer);
 }
 // ../../node_modules/@babylonjs/gui/2D/controls/scrollViewers/scrollViewer.js
@@ -308145,12 +310408,12 @@ class ToggleButton extends Rectangle {
     super._onPointerUp(target, coordinates, pointerId, buttonIndex, notifyClick, pi);
   }
 }
-var _Registered667 = false;
+var _Registered668 = false;
 function RegisterToggleButton() {
-  if (_Registered667) {
+  if (_Registered668) {
     return;
   }
-  _Registered667 = true;
+  _Registered668 = true;
   RegisterClass("BABYLON.GUI.ToggleButton", ToggleButton);
 }
 // ../../node_modules/@babylonjs/gui/2D/controls/toggleButton.js
@@ -308367,12 +310630,12 @@ class VirtualKeyboard extends StackPanel {
     }
   }
 }
-var _Registered668 = false;
+var _Registered669 = false;
 function RegisterVirtualKeyboard() {
-  if (_Registered668) {
+  if (_Registered669) {
     return;
   }
-  _Registered668 = true;
+  _Registered669 = true;
   RegisterClass("BABYLON.GUI.VirtualKeyboard", VirtualKeyboard);
 }
 // ../../node_modules/@babylonjs/gui/2D/controls/virtualKeyboard.js
@@ -308571,12 +310834,12 @@ var DisplayGrid = (() => {
       Object.defineProperty(_a, Symbol.metadata, { enumerable: true, configurable: true, writable: true, value: _metadata });
   })(), _a;
 })();
-var _Registered669 = false;
+var _Registered670 = false;
 function RegisterDisplayGrid() {
-  if (_Registered669) {
+  if (_Registered670) {
     return;
   }
-  _Registered669 = true;
+  _Registered670 = true;
   RegisterClass("BABYLON.GUI.DisplayGrid", DisplayGrid);
 }
 // ../../node_modules/@babylonjs/gui/2D/controls/displayGrid.js
@@ -308725,12 +310988,12 @@ var ImageBasedSlider = (() => {
       Object.defineProperty(_a, Symbol.metadata, { enumerable: true, configurable: true, writable: true, value: _metadata });
   })(), _a;
 })();
-var _Registered670 = false;
+var _Registered671 = false;
 function RegisterImageBasedSlider() {
-  if (_Registered670) {
+  if (_Registered671) {
     return;
   }
-  _Registered670 = true;
+  _Registered671 = true;
   RegisterClass("BABYLON.GUI.ImageBasedSlider", ImageBasedSlider);
 }
 // ../../node_modules/@babylonjs/gui/2D/controls/sliders/imageBasedSlider.js
@@ -308738,12 +311001,12 @@ RegisterImageBasedSlider();
 // ../../node_modules/@babylonjs/gui/2D/controls/sliders/scrollBar.js
 RegisterScrollBar();
 // ../../node_modules/@babylonjs/gui/2D/controls/statics.pure.js
-var _Registered671 = false;
+var _Registered672 = false;
 function RegisterGUIStatics() {
-  if (_Registered671) {
+  if (_Registered672) {
     return;
   }
-  _Registered671 = true;
+  _Registered672 = true;
   Control.AddHeader = function(control, text, size, options) {
     const panel = new StackPanel("panel");
     const isHorizontal = options ? options.isHorizontal : true;
@@ -308865,12 +311128,12 @@ class LinearGradient extends BaseGradient {
     this._y1 = serializationObject.y1;
   }
 }
-var _Registered672 = false;
+var _Registered673 = false;
 function RegisterLinearGradient() {
-  if (_Registered672) {
+  if (_Registered673) {
     return;
   }
-  _Registered672 = true;
+  _Registered673 = true;
   RegisterClass("BABYLON.GUI.LinearGradient", LinearGradient);
 }
 // ../../node_modules/@babylonjs/gui/2D/controls/gradient/LinearGradient.js
@@ -308931,12 +311194,12 @@ class RadialGradient extends BaseGradient {
     this._r1 = serializationObject.r1;
   }
 }
-var _Registered673 = false;
+var _Registered674 = false;
 function RegisterRadialGradient() {
-  if (_Registered673) {
+  if (_Registered674) {
     return;
   }
-  _Registered673 = true;
+  _Registered674 = true;
   RegisterClass("BABYLON.GUI.RadialGradient", RadialGradient);
 }
 // ../../node_modules/@babylonjs/gui/2D/controls/gradient/RadialGradient.js
@@ -310165,12 +312428,12 @@ class NodeRenderGraphGUIBlock extends NodeRenderGraphBlock {
     this._frameGraphTask.targetTexture = this.target.connectedPoint?.value;
   }
 }
-var _Registered674 = false;
+var _Registered675 = false;
 function RegisterNodeRenderGraphGUIBlock() {
-  if (_Registered674) {
+  if (_Registered675) {
     return;
   }
-  _Registered674 = true;
+  _Registered675 = true;
   RegisterClass("BABYLON.GUI.NodeRenderGraphGUIBlock", NodeRenderGraphGUIBlock);
 }
 // ../../node_modules/@babylonjs/gui/2D/FrameGraph/renderGraphGUIBlock.js
@@ -310496,12 +312759,12 @@ var FluentMaterial = (() => {
       Object.defineProperty(_a, Symbol.metadata, { enumerable: true, configurable: true, writable: true, value: _metadata });
   })(), _a._ShaderLoader = new _ShaderImportLoader(() => [Promise.resolve().then(() => (init_fluent_vertex(), exports_fluent_vertex)), Promise.resolve().then(() => (init_fluent_fragment(), exports_fluent_fragment))], () => [Promise.resolve().then(() => (init_fluent_vertex2(), exports_fluent_vertex2)), Promise.resolve().then(() => (init_fluent_fragment2(), exports_fluent_fragment2))]), _a;
 })();
-var _Registered675 = false;
+var _Registered676 = false;
 function RegisterFluentMaterial() {
-  if (_Registered675) {
+  if (_Registered676) {
     return;
   }
-  _Registered675 = true;
+  _Registered676 = true;
   RegisterClass("BABYLON.GUI.FluentMaterial", FluentMaterial);
 }
 // ../../node_modules/@babylonjs/gui/3D/materials/fluentBackplate/fluentBackplateMaterial.pure.js
@@ -310952,12 +313215,12 @@ var FluentBackplateMaterial = (() => {
       Object.defineProperty(_a, Symbol.metadata, { enumerable: true, configurable: true, writable: true, value: _metadata });
   })(), _a._ShaderLoader = new _ShaderImportLoader(() => [Promise.resolve().then(() => (init_fluentBackplate_vertex(), exports_fluentBackplate_vertex)), Promise.resolve().then(() => (init_fluentBackplate_fragment(), exports_fluentBackplate_fragment))], () => [Promise.resolve().then(() => (init_fluentBackplate_vertex2(), exports_fluentBackplate_vertex2)), Promise.resolve().then(() => (init_fluentBackplate_fragment2(), exports_fluentBackplate_fragment2))]), _a.BLOB_TEXTURE_URL = "https://assets.babylonjs.com/core/MRTK/mrtk-fluent-backplate-blob.png", _a.IM_TEXTURE_URL = "https://assets.babylonjs.com/core/MRTK/mrtk-fluent-backplate-iridescence.png", _a;
 })();
-var _Registered676 = false;
+var _Registered677 = false;
 function RegisterFluentBackplateMaterial() {
-  if (_Registered676) {
+  if (_Registered677) {
     return;
   }
-  _Registered676 = true;
+  _Registered677 = true;
   RegisterClass("BABYLON.GUI.FluentBackplateMaterial", FluentBackplateMaterial);
 }
 // ../../node_modules/@babylonjs/gui/3D/materials/fluentButton/fluentButtonMaterial.pure.js
@@ -311507,12 +313770,12 @@ var FluentButtonMaterial = (() => {
       Object.defineProperty(_a, Symbol.metadata, { enumerable: true, configurable: true, writable: true, value: _metadata });
   })(), _a._ShaderLoader = new _ShaderImportLoader(() => [Promise.resolve().then(() => (init_fluentButton_vertex(), exports_fluentButton_vertex)), Promise.resolve().then(() => (init_fluentButton_fragment(), exports_fluentButton_fragment))], () => [Promise.resolve().then(() => (init_fluentButton_vertex2(), exports_fluentButton_vertex2)), Promise.resolve().then(() => (init_fluentButton_fragment2(), exports_fluentButton_fragment2))]), _a.BLOB_TEXTURE_URL = "https://assets.babylonjs.com/core/MRTK/mrtk-fluent-button-blob.png", _a;
 })();
-var _Registered677 = false;
+var _Registered678 = false;
 function RegisterFluentButtonMaterial() {
-  if (_Registered677) {
+  if (_Registered678) {
     return;
   }
-  _Registered677 = true;
+  _Registered678 = true;
   RegisterClass("BABYLON.GUI.FluentButtonMaterial", FluentButtonMaterial);
 }
 // ../../node_modules/@babylonjs/gui/3D/materials/mrdl/mrdlSliderBarMaterial.pure.js
@@ -312360,12 +314623,12 @@ var MRDLSliderBarMaterial = (() => {
       Object.defineProperty(_a, Symbol.metadata, { enumerable: true, configurable: true, writable: true, value: _metadata });
   })(), _a.BLUE_GRADIENT_TEXTURE_URL = "https://assets.babylonjs.com/core/MRTK/MRDL/mrtk-mrdl-blue-gradient.png", _a;
 })();
-var _Registered678 = false;
+var _Registered679 = false;
 function RegisterMRDLSliderBarMaterial() {
-  if (_Registered678) {
+  if (_Registered679) {
     return;
   }
-  _Registered678 = true;
+  _Registered679 = true;
   RegisterClass("BABYLON.GUI.MRDLSliderBarMaterial", MRDLSliderBarMaterial);
 }
 
@@ -313214,12 +315477,12 @@ var MRDLSliderThumbMaterial = (() => {
       Object.defineProperty(_a, Symbol.metadata, { enumerable: true, configurable: true, writable: true, value: _metadata });
   })(), _a.BLUE_GRADIENT_TEXTURE_URL = "https://assets.babylonjs.com/core/MRTK/MRDL/mrtk-mrdl-blue-gradient.png", _a;
 })();
-var _Registered679 = false;
+var _Registered680 = false;
 function RegisterMRDLSliderThumbMaterial() {
-  if (_Registered679) {
+  if (_Registered680) {
     return;
   }
-  _Registered679 = true;
+  _Registered680 = true;
   RegisterClass("BABYLON.GUI.MRDLSliderThumbMaterial", MRDLSliderThumbMaterial);
 }
 
@@ -313646,12 +315909,12 @@ var MRDLBackplateMaterial = (() => {
       Object.defineProperty(_a, Symbol.metadata, { enumerable: true, configurable: true, writable: true, value: _metadata });
   })(), _a.IRIDESCENT_MAP_TEXTURE_URL = "https://assets.babylonjs.com/core/MRTK/MRDL/mrtk-mrdl-backplate-iridescence.png", _a;
 })();
-var _Registered680 = false;
+var _Registered681 = false;
 function RegisterMRDLBackplateMaterial() {
-  if (_Registered680) {
+  if (_Registered681) {
     return;
   }
-  _Registered680 = true;
+  _Registered681 = true;
   RegisterClass("BABYLON.GUI.MRDLBackplateMaterial", MRDLBackplateMaterial);
 }
 // ../../node_modules/@babylonjs/gui/3D/materials/fluent/fluentMaterial.js
