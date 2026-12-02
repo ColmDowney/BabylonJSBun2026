@@ -32649,10 +32649,6 @@ function CreateSoundAsync(name, source, options = {}, engine = null) {
   engine = _GetAudioEngine(engine);
   return engine.createSoundAsync(name, source, options);
 }
-function CreateStreamingSoundAsync(name, source, options = {}, engine = null) {
-  engine = _GetAudioEngine(engine);
-  return engine.createStreamingSoundAsync(name, source, options);
-}
 var Instances, OnAudioEngineV2CreatedObservable;
 var init_audioEngineV2 = __esm(() => {
   init_observable();
@@ -315972,10 +315968,9 @@ function createSky(scene) {
   const skybox = MeshBuilder.CreateBox("skyBox", { size: 150 }, scene);
   const skyboxMaterial = new StandardMaterial("skyBox", scene);
   skyboxMaterial.backFaceCulling = false;
-  skyboxMaterial.reflectionTexture = new CubeTexture("./assets/textures/skybox/skybox", scene);
-  skyboxMaterial.reflectionTexture.coordinatesMode = Texture.SKYBOX_MODE;
   skyboxMaterial.diffuseColor = new Color3(0, 0, 0);
   skyboxMaterial.specularColor = new Color3(0, 0, 0);
+  skyboxMaterial.emissiveColor = new Color3(0.06, 0.09, 0.22);
   skybox.material = skyboxMaterial;
   return skybox;
 }
@@ -316075,31 +316070,37 @@ function createHouses(scene, style) {
 }
 function createTrees(scene) {
   const spriteManagerTrees = new SpriteManager("treesManager", "./assets/sprites/tree.png", 2000, { width: 512, height: 1024 }, scene);
-  for (let i = 0;i < 500; i++) {
+  for (let i = 0;i < 350; i++) {
     const tree = new Sprite("tree", spriteManagerTrees);
-    tree.position.x = Math.random() * -30;
+    tree.position.x = Math.random() * -25 - 2;
     tree.position.z = Math.random() * 20 + 8;
-    tree.position.y = 0.2;
+    tree.position.y = 0.6;
+    tree.height = 1.6;
+    tree.width = 1.2;
+    tree.color = new Color4(0.25, 0.3, 0.45, 1);
   }
-  for (let i = 0;i < 500; i++) {
+  for (let i = 0;i < 350; i++) {
     const tree = new Sprite("tree", spriteManagerTrees);
-    tree.position.x = Math.random() * 25 + 7;
-    tree.position.z = Math.random() * -35 + 8;
-    tree.position.y = 0.2;
+    tree.position.x = Math.random() * -25 - 4;
+    tree.position.z = Math.random() * -22 - 5;
+    tree.position.y = 0.6;
+    tree.height = 1.6;
+    tree.width = 1.2;
+    tree.color = new Color4(0.25, 0.3, 0.45, 1);
   }
 }
 function createHemisphericLight(scene) {
   const light = new HemisphericLight("light", new Vector3(2, 1, 0), scene);
-  light.intensity = 0.8;
-  light.diffuse = new Color3(1, 1, 1);
-  light.specular = new Color3(1, 0.8, 0.8);
-  light.groundColor = new Color3(0, 0.2, 0.7);
+  light.intensity = 0.55;
+  light.diffuse = new Color3(0.55, 0.68, 1);
+  light.specular = new Color3(0.4, 0.5, 0.8);
+  light.groundColor = new Color3(0.15, 0.18, 0.3);
   return light;
 }
 async function initializeAudio() {
   const audioEngine = await CreateAudioEngineAsync();
   await audioEngine.unlockAsync();
-  return CreateStreamingSoundAsync("birds", "assets/audio/AMBBird.wav", { loop: true }, audioEngine);
+  return CreateSoundAsync("nightAudio", "./assets/audio/nightAudio.wav", { loop: true }, audioEngine);
 }
 function createAudioButton(scene) {
   const gui = AdvancedDynamicTexture.CreateFullscreenUI("audioUI", true, scene);

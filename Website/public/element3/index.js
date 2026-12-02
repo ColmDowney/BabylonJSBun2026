@@ -309485,7 +309485,10 @@ function createLight(scene) {
 }
 function createGround(scene) {
   let ground = MeshBuilder.CreateGround("ground", { width: 16, height: 16 }, scene);
-  let groundAggregate = new PhysicsAggregate(ground, PhysicsShapeType.BOX, { mass: 0 }, scene);
+  const groundMat = new StandardMaterial("groundMat", scene);
+  groundMat.diffuseColor = new Color3(0.25, 0.55, 0.25);
+  ground.material = groundMat;
+  let groundAggregate = new PhysicsAggregate(ground, PhysicsShapeType.BOX, { mass: 0, restitution: 0.7 }, scene);
   return groundAggregate;
 }
 function createArcRotateCamera(scene) {
@@ -309500,10 +309503,10 @@ function createBox1(scene) {
   box.position.y = 3;
   box.position.z = 1;
   var texture = new StandardMaterial("reflective", scene);
-  texture.ambientTexture = new Texture("./assets/textures/wood.jpg", scene);
+  texture.diffuseTexture = new Texture("./assets/textures/rock.png", scene);
   texture.diffuseColor = new Color3(1, 1, 1);
   box.material = texture;
-  new PhysicsAggregate(box, PhysicsShapeType.BOX, { mass: 0.2, restitution: 0.1, friction: 0.4 }, scene);
+  new PhysicsAggregate(box, PhysicsShapeType.BOX, { mass: 0.2, restitution: 0.85, friction: 0.4 }, scene);
   return box;
 }
 function createBox2(scene) {
@@ -309512,10 +309515,10 @@ function createBox2(scene) {
   box.position.y = 5;
   box.position.z = 1;
   var texture = new StandardMaterial("reflective", scene);
-  texture.ambientTexture = new Texture("./assets/textures/wood.jpg", scene);
+  texture.diffuseTexture = new Texture("./assets/textures/rock.png", scene);
   texture.diffuseColor = new Color3(1, 1, 1);
   box.material = texture;
-  new PhysicsAggregate(box, PhysicsShapeType.BOX, { mass: 0.2, restitution: 0.1, friction: 0.4 }, scene);
+  new PhysicsAggregate(box, PhysicsShapeType.BOX, { mass: 0.2, restitution: 0.85, friction: 0.4 }, scene);
   return box;
 }
 function mergeAndAggregate(mesh, scene) {
@@ -309533,10 +309536,10 @@ function addAssets(scene, sceneData) {
   tree1.onSuccess = function(task) {
     const root = task.loadedMeshes[0];
     const tree1Clone = root.clone("tree1_clone", null);
-    root.position = new Vector3(5, 0, 2);
+    root.position = new Vector3(6, 0, -4);
     root.scaling = new Vector3(0.9, 0.9, 0.9);
     mergeAndAggregate(task.loadedMeshes, scene);
-    tree1Clone.position = new Vector3(0, 0, 6);
+    tree1Clone.position = new Vector3(-3, 0, 6);
     tree1Clone.scaling = new Vector3(0.8, 0.8, 0.8);
     const cloneMeshes = [tree1Clone, ...tree1Clone.getChildMeshes()];
     mergeAndAggregate(cloneMeshes, scene);
@@ -309545,10 +309548,10 @@ function addAssets(scene, sceneData) {
   tree2.onSuccess = function(task) {
     const root = task.loadedMeshes[0];
     const tree2Clone = root.clone("tree1_clone", null);
-    root.position = new Vector3(0, 0, 2);
+    root.position = new Vector3(3, 0, 5);
     root.scaling = new Vector3(0.85, 0.85, 0.85);
     mergeAndAggregate(task.loadedMeshes, scene);
-    tree2Clone.position = new Vector3(-5, 0, 6);
+    tree2Clone.position = new Vector3(-6, 0, 4);
     tree2Clone.scaling = new Vector3(0.9, 0.9, 0.9);
     const cloneMeshes = [tree2Clone, ...tree2Clone.getChildMeshes()];
     mergeAndAggregate(cloneMeshes, scene);
@@ -309557,7 +309560,7 @@ function addAssets(scene, sceneData) {
   tree3.onSuccess = function(task) {
     const root = task.loadedMeshes[0];
     const tree3Clone = root.clone("tree3_clone", null);
-    root.position = new Vector3(-5, 0, 2);
+    root.position = new Vector3(-6, 0, -5);
     root.scaling = new Vector3(0.9, 0.9, 0.9);
     mergeAndAggregate(task.loadedMeshes, scene);
     tree3Clone.position = new Vector3(5, 0, 6);

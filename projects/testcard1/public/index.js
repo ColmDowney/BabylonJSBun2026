@@ -535218,6 +535218,9 @@ init_core();
 function createBox(scene) {
   let box = MeshBuilder.CreateBox("box", { size: 1 }, scene);
   box.position.y = 3;
+  const boxMat = new StandardMaterial("boxMat", scene);
+  boxMat.diffuseColor = new Color3(0.1, 0.4, 1);
+  box.material = boxMat;
   return box;
 }
 function createLight(scene) {
@@ -535228,6 +535231,9 @@ function createLight(scene) {
 function createSphere(scene) {
   let sphere = MeshBuilder.CreateSphere("sphere", { diameter: 2, segments: 32 }, scene);
   sphere.position.y = 1;
+  const sphereMat = new StandardMaterial("sphereMat", scene);
+  sphereMat.diffuseColor = new Color3(0.15, 0.55, 1);
+  sphere.material = sphereMat;
   return sphere;
 }
 function createGround(scene) {
@@ -535242,11 +535248,15 @@ function createArcRotateCamera(scene) {
 }
 function createStartScene(engine) {
   let myscene = new Scene(engine);
-  createBox(myscene);
+  let box = createBox(myscene);
   createLight(myscene);
   createSphere(myscene);
   createGround(myscene);
   createArcRotateCamera(myscene);
+  myscene.registerBeforeRender(() => {
+    box.rotation.y += 0.02;
+    box.rotation.x += 0.01;
+  });
   return myscene;
 }
 

@@ -535217,7 +535217,6 @@ init_core();
 init_core();
 function createBox(scene) {
   let box = MeshBuilder.CreateBox("box", { size: 1 }, scene);
-  box.position.y = 0;
   box.position.y = 0.501;
   return box;
 }
@@ -535287,9 +535286,9 @@ function createSphere(scene) {
   let sphere = MeshBuilder.CreateSphere("sphere", { diameter: 2, segments: 32 }, scene);
   sphere.position.y = 2;
   const sphereMat = new PBRMaterial("sphereMat", scene);
-  sphereMat.metallic = 0;
-  sphereMat.roughness = 0.2;
-  sphereMat.albedoColor = Color3.White();
+  sphereMat.metallic = 0.9;
+  sphereMat.roughness = 0.15;
+  sphereMat.albedoColor = new Color3(1, 0.84, 0);
   sphere.material = sphereMat;
   return sphere;
 }
@@ -535320,6 +535319,9 @@ function createStartScene(engine) {
   createGround(myscene);
   createArcRotateCamera(myscene);
   createShadows(dl, sphere, box);
+  myscene.registerBeforeRender(() => {
+    box.rotation.y += 0.01;
+  });
   return myscene;
 }
 

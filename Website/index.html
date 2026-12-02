@@ -6,6 +6,7 @@
     <title>BabylonJS Demonstrator</title>
     <link rel="stylesheet" href="./public/CSS/bootstrap.min.css">
     <script src="./public/JS/bootstrap.bundle.min.js"></script>
+    <script src="./public/JS/marked.min.js"></script>
   </head>
   <body>
     <div class="container-fluid py-5 text-start text-sm-center" style="background-color: #bfa6bf;">
@@ -15,25 +16,25 @@
 
     <nav class="navbar navbar-expand-lg bg-dark border-bottom border-body" data-bs-theme="dark">
       <div class="container-fluid">
-        <a class="navbar-brand" href="#">BabylonJS</a>
+        <a class="navbar-brand" href="#" onclick="loadScene(1)">BabylonJS</a>
         <button class="navbar-toggler" type="button" data-bs-toggle="collapse" data-bs-target="#navbarNavDropdown" aria-controls="navbarNavDropdown" aria-expanded="false" aria-label="Toggle navigation">
           <span class="navbar-toggler-icon"></span>
         </button>
         <div class="collapse navbar-collapse" id="navbarNavDropdown">
           <ul class="navbar-nav">
             <li class="nav-item">
-              <a class="nav-link active" aria-current="page" href="#" onclick="loadScene('./public/element1/index.html')">Home</a>
+              <a class="nav-link active" aria-current="page" href="#" onclick="loadScene(1)">Home</a>
             </li>
             <li class="nav-item dropdown">
               <a class="nav-link dropdown-toggle" href="#" role="button" data-bs-toggle="dropdown" aria-expanded="false">
                 Elements
               </a>
               <ul class="dropdown-menu">
-                <li><a class="dropdown-item" href="#" onclick="loadScene('./public/element1/index.html')">Element 1: Lighting & Textures</a></li>
-                <li><a class="dropdown-item" href="#" onclick="loadScene('./public/element2/index.html')">Element 2: Village</a></li>
-                <li><a class="dropdown-item" href="#" onclick="loadScene('./public/element3/index.html')">Element 3: Player</a></li>
-                <li><a class="dropdown-item" href="#" onclick="loadScene('./public/element4/index.html')">Element 4: Multi-Scene</a></li>
-                <li><a class="dropdown-item" href="#" onclick="loadScene('./public/element5/index.html')">Element 5: Testcard</a></li>
+                <li><a class="dropdown-item" href="#" onclick="loadScene(1)">Element 1: Lighting &amp; Materials</a></li>
+                <li><a class="dropdown-item" href="#" onclick="loadScene(2)">Element 2: Night Village</a></li>
+                <li><a class="dropdown-item" href="#" onclick="loadScene(3)">Element 3: Player &amp; Physics</a></li>
+                <li><a class="dropdown-item" href="#" onclick="loadScene(4)">Element 4: Multi-Scene</a></li>
+                <li><a class="dropdown-item" href="#" onclick="loadScene(5)">Element 5: Spinning Testcard</a></li>
               </ul>
             </li>
           </ul>
@@ -42,13 +43,24 @@
     </nav>
 
     <div class="container my-4">
-      <iframe id="sceneFrame" src="./public/element1/index.html" width="100%" height="600px" style="border:none;"></iframe>
+      <div class="ratio ratio-16x9 shadow-sm rounded overflow-hidden">
+        <iframe id="sceneFrame" src="./public/element1/index.html" style="border:none;"></iframe>
+      </div>
+      <div id="markdownOutput" class="card p-4 mt-4 shadow-sm"></div>
     </div>
 
     <script>
-      function loadScene(url) {
-        document.getElementById('sceneFrame').src = url;
+      async function loadScene(num) {
+        document.getElementById('sceneFrame').src = `./public/element${num}/index.html`;
+        try {
+          const res = await fetch(`./public/element${num}.md`);
+          const mdText = await res.text();
+          document.getElementById('markdownOutput').innerHTML = marked.parse(mdText);
+        } catch (err) {
+          document.getElementById('markdownOutput').innerHTML = "<p>Could not load description.</p>";
+        }
       }
+      loadScene(1);
     </script>
   </body>
 </html>
