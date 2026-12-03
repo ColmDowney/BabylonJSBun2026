@@ -34,12 +34,15 @@ function createGround(scene: Scene) {
     { width: 16, height: 16 },
     scene,
   );
+  const groundMat = new StandardMaterial("groundMat", scene);
+  groundMat.diffuseColor = new Color3(0.35, 0.42, 0.55); // Cool slate ground
+  ground.material = groundMat;
 
   // Create a static box shape.
   let groundAggregate = new PhysicsAggregate(
     ground,
     PhysicsShapeType.BOX,
-    { mass: 0 },
+    { mass: 0, restitution: 0.7 },
     scene,
   );
   return groundAggregate;
@@ -63,43 +66,43 @@ function createArcRotateCamera(scene: Scene) {
 }
 
 function createBox1(scene: Scene) {
-  let box = MeshBuilder.CreateBox("box", { width: 1, height: 1 }, scene);
-  box.position.x = -1;
-  box.position.y = 3;
-  box.position.z = 1;
+  let sphere = MeshBuilder.CreateSphere("ball", { diameter: 1, segments: 24 }, scene);
+  sphere.position.x = -1;
+  sphere.position.y = 3;
+  sphere.position.z = 1;
 
-  var texture = new StandardMaterial("reflective", scene);
-  texture.ambientTexture = new Texture("./assets/textures/crate.png", scene);
+  var texture = new StandardMaterial("ballMat1", scene);
+  texture.diffuseTexture = new Texture("./assets/textures/ball.png", scene);
   texture.diffuseColor = new Color3(1, 1, 1);
-  box.material = texture;
-  let box1Aggregate = new PhysicsAggregate(
-    box,
-    PhysicsShapeType.BOX,
-    { mass: 0.2, restitution: 0.1, friction: 0.4 },
+  sphere.material = texture;
+  let ball1Aggregate = new PhysicsAggregate(
+    sphere,
+    PhysicsShapeType.SPHERE,
+    { mass: 0.2, restitution: 0.85, friction: 0.4 },
     scene,
   );
-  box1Aggregate.body.setCollisionCallbackEnabled(true);
-  return box1Aggregate;
+  ball1Aggregate.body.setCollisionCallbackEnabled(true);
+  return ball1Aggregate;
 }
 
 function createBox2(scene: Scene) {
-  let box = MeshBuilder.CreateBox("box", { width: 1, height: 1 }, scene);
-  box.position.x = -0.7;
-  box.position.y = 5;
-  box.position.z = 1;
+  let sphere = MeshBuilder.CreateSphere("ball", { diameter: 1, segments: 24 }, scene);
+  sphere.position.x = -0.7;
+  sphere.position.y = 5;
+  sphere.position.z = 1;
 
-  var texture = new StandardMaterial("reflective", scene);
-  texture.ambientTexture = new Texture("./assets/textures/crate.png", scene);
+  var texture = new StandardMaterial("ballMat2", scene);
+  texture.diffuseTexture = new Texture("./assets/textures/ball.png", scene);
   texture.diffuseColor = new Color3(1, 1, 1);
-  box.material = texture;
-  let box2Aggregate = new PhysicsAggregate(
-    box,
-    PhysicsShapeType.BOX,
-    { mass: 0.2, restitution: 0.1, friction: 0.4 },
+  sphere.material = texture;
+  let ball2Aggregate = new PhysicsAggregate(
+    sphere,
+    PhysicsShapeType.SPHERE,
+    { mass: 0.2, restitution: 0.85, friction: 0.4 },
     scene,
   );
-  box2Aggregate.body.setCollisionCallbackEnabled(true);
-  return box2Aggregate;
+  ball2Aggregate.body.setCollisionCallbackEnabled(true);
+  return ball2Aggregate;
 }
 
 function mergeAndAggregate(mesh: AbstractMesh[], scene: Scene) {
