@@ -1,11 +1,11 @@
-## Element 5: Testcard Primitives & Animation
+## Element 4: Multi-Scene & GUI Switching
 
-This scene serves as a foundational BabylonJS testcard, combining basic 3D primitives (a cube, a sphere, and a ground plane) with a hemispheric light and an arc-rotate camera.
+This scene demonstrates how to manage multiple interactive 3D scenes and user interface controls within a single BabylonJS application, letting the user switch views or trigger scene states on the fly.
 
 ### What I Changed
-To make the testcard more visually engaging, I applied bright blue `StandardMaterial` finishes to both the sphere and the floating cube above it, and added a render-loop animation so the cube spins continuously on both its X and Y axes.
+I customized the layout by repositioning objects within the scene and updating their surface textures so the visual contrast between elements is clearer when switching between views.
 
 ### Controls
-* **Left-click & drag:** Orbit around the spinning cube and sphere
-* **Right-click & drag:** Pan the view
+* **On-screen GUI buttons:** Switch between scenes or trigger scene actions
+* **Left-click & drag:** Orbit the camera
 * **Scroll wheel:** Zoom in and out

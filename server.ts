@@ -14,8 +14,8 @@ const mimeTypes: Record<string, string> = {
   ".gif": "image/gif",
   ".svg": "image/svg+xml",
   ".wasm": "application/wasm",
-  ".gltf": "model/gltf+json",
-  ".wav": "audio/wav"
+  ".gltf": "model/gltf+json", //added by me
+  ".wav": "audio/wav"  //added by me
 };
 
 Bun.serve({
