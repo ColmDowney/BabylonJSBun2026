@@ -309563,7 +309563,7 @@ function mergeAndAggregate(mesh, scene) {
 }
 function addAssets(scene, sceneData) {
   const assetsManager = new AssetsManager(scene);
-  const tree1 = assetsManager.addMeshTask("tree1 task", "", "./assets/nature/gltf/", "CommonTree_1.gltf");
+  const tree1 = assetsManager.addMeshTask("tree1 task", "", "./assets/nature/glTF/", "CommonTree_1.gltf");
   tree1.onSuccess = function(task) {
     const root = task.loadedMeshes[0];
     const tree1Clone = root.clone("tree1_clone", null);
@@ -309575,7 +309575,7 @@ function addAssets(scene, sceneData) {
     const cloneMeshes = [tree1Clone, ...tree1Clone.getChildMeshes()];
     mergeAndAggregate(cloneMeshes, scene);
   };
-  const tree2 = assetsManager.addMeshTask("tree2 task", "", "./assets/nature/gltf/", "CommonTree_2.gltf");
+  const tree2 = assetsManager.addMeshTask("tree2 task", "", "./assets/nature/glTF/", "CommonTree_2.gltf");
   tree2.onSuccess = function(task) {
     const root = task.loadedMeshes[0];
     const tree2Clone = root.clone("tree1_clone", null);
@@ -309587,7 +309587,7 @@ function addAssets(scene, sceneData) {
     const cloneMeshes = [tree2Clone, ...tree2Clone.getChildMeshes()];
     mergeAndAggregate(cloneMeshes, scene);
   };
-  const tree3 = assetsManager.addMeshTask("tree3 task", "", "./assets/nature/gltf/", "CommonTree_3.gltf");
+  const tree3 = assetsManager.addMeshTask("tree3 task", "", "./assets/nature/glTF/", "CommonTree_3.gltf");
   tree3.onSuccess = function(task) {
     const root = task.loadedMeshes[0];
     const tree3Clone = root.clone("tree3_clone", null);
