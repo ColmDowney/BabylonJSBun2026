@@ -1,5 +1,4 @@
-## Element 4: Multi-Scene & GUI Switching
-
+## Element 4: GUI Switching
 
 ### What I Changed
 
