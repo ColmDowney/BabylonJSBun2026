@@ -9,6 +9,8 @@ import * as GUI from "@babylonjs/gui";
 import { type GuiData } from "../interfaces";
 import setSceneIndex from "./../index";
 
+let buttons: GUI.Button[] = [];
+
 function createSceneButton(
   scene: Scene,
   name: string,
@@ -21,17 +23,20 @@ function createSceneButton(
   let button = GUI.Button.CreateSimpleButton(name, note);
   button.left = x;
   button.top = y;
-  button.width = "80px";
-  button.height = "30px";
+  button.width = "95px";
+  button.height = "34px";
   button.color = "white";
   button.cornerRadius = 20;
-  button.background = "purple";
+  button.background = index === 1 ? "#8e44ad" : "#4a235a";
 
   button.onPointerUpObservable.add(function () {
-    console.log("Button {index} has been clicked");
+    buttons.forEach((btn, idx) => {
+      btn.background = idx === index - 1 ? "#8e44ad" : "#4a235a";
+    });
     setSceneIndex(index - 1);
   });
   advtex.addControl(button);
+  buttons.push(button);
   return button;
 }
 
@@ -53,47 +58,16 @@ function createArcRotateCamera(scene: Scene) {
 }
 
 export default function createStartGui(engine: Engine) {
+  buttons = [];
   let guiData: GuiData = { scene: new Scene(engine) };
   guiData.advancedTexture = GUI.AdvancedDynamicTexture.CreateFullscreenUI(
     "myUI",
     true,
   );
-  guiData.button1 = createSceneButton(
-    guiData.scene,
-    "but1",
-    "1",
-    1,
-    "-150px",
-    "120px",
-    guiData.advancedTexture,
-  );
-  guiData.button2 = createSceneButton(
-    guiData.scene,
-    "but2",
-    "2",
-    2,
-    "-50px",
-    "120px",
-    guiData.advancedTexture,
-  );
-  guiData.button3 = createSceneButton(
-    guiData.scene,
-    "but3",
-    "3",
-    3,
-    "50px",
-    "120px",
-    guiData.advancedTexture,
-  );
-  guiData.button4 = createSceneButton(
-    guiData.scene,
-    "but4",
-    "4",
-    4,
-    "150px",
-    "120px",
-    guiData.advancedTexture,
-  );
+  guiData.button1 = createSceneButton(guiData.scene, "but1", "Box", 1, "-165px", "120px", guiData.advancedTexture);
+  guiData.button2 = createSceneButton(guiData.scene, "but2", "Cylinder", 2, "-55px", "120px", guiData.advancedTexture);
+  guiData.button3 = createSceneButton(guiData.scene, "but3", "Torus", 3, "55px", "120px", guiData.advancedTexture);
+  guiData.button4 = createSceneButton(guiData.scene, "but4", "Tube", 4, "165px", "120px", guiData.advancedTexture);
   guiData.camera = createArcRotateCamera(guiData.scene);
 
   return guiData;

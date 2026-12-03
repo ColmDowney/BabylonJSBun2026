@@ -1,83 +1,40 @@
 import {
-  Scene,
-  ArcRotateCamera,
-  Vector3,
-  HemisphericLight,
-  MeshBuilder,
-  Engine,
-  StandardMaterial,
-  Texture,
-  Color3,
+  Scene, ArcRotateCamera, Vector3, HemisphericLight,
+  MeshBuilder, Engine, StandardMaterial, Texture, Color3,
 } from "@babylonjs/core";
-
 import { type SceneData } from "../interfaces";
-
-function createCylinder(scene: Scene) {
-  let cylinder = MeshBuilder.CreateCylinder(
-    "cylinder",
-    { height: 1, diameter: 0.7 },
-    scene,
-  );
-  cylinder.position.x = 1;
-  cylinder.position.y = 1;
-  cylinder.position.z = 1;
-
-  var texture = new StandardMaterial("reflective", scene);
-  texture.ambientTexture = new Texture("./assets/reflectivity.png", scene);
-  texture.diffuseColor = new Color3(1, 1, 1);
-  cylinder.material = texture;
-  return cylinder;
-}
-
-function createLight(scene: Scene) {
-  const light = new HemisphericLight("light", new Vector3(0, 1, 0), scene);
-  light.intensity = 0.7;
-  return light;
-}
-
-function createSphere(scene: Scene) {
-  let sphere = MeshBuilder.CreateSphere(
-    "sphere",
-    { diameter: 2, segments: 32 },
-    scene,
-  );
-  sphere.position.y = 1;
-  return sphere;
-}
-
-function createGround(scene: Scene) {
-  let ground = MeshBuilder.CreateGround(
-    "ground",
-    { width: 6, height: 6 },
-    scene,
-  );
-  return ground;
-}
-
-function createArcRotateCamera(scene: Scene) {
-  let camAlpha = -Math.PI / 2,
-    camBeta = Math.PI / 2.5,
-    camDist = 10,
-    camTarget = new Vector3(0, 0, 0);
-  let camera = new ArcRotateCamera(
-    "camera1",
-    camAlpha,
-    camBeta,
-    camDist,
-    camTarget,
-    scene,
-  );
-  camera.attachControl(true);
-  return camera;
-}
 
 export default function createStartScene(engine: Engine) {
   let sceneData: SceneData = { scene: new Scene(engine) };
 
-  sceneData.cylinder = createCylinder(sceneData.scene);
-  sceneData.light = createLight(sceneData.scene);
-  sceneData.sphere = createSphere(sceneData.scene);
-  sceneData.ground = createGround(sceneData.scene);
-  sceneData.camera = createArcRotateCamera(sceneData.scene);
+  const cylinder = MeshBuilder.CreateCylinder("cylinder", { height: 1.2, diameter: 0.8 }, sceneData.scene);
+  cylinder.position = new Vector3(1.5, 2.2, 0.5);
+  const cylMat = new StandardMaterial("reflective", sceneData.scene);
+  cylMat.ambientTexture = new Texture("./assets/reflectivity.png", sceneData.scene);
+  cylinder.material = cylMat;
+
+  const sphere = MeshBuilder.CreateSphere("sphere", { diameter: 2, segments: 32 }, sceneData.scene);
+  sphere.position.y = 1;
+  const sphereMat = new StandardMaterial("royalBlueMat", sceneData.scene);
+  sphereMat.diffuseColor = new Color3(0.2, 0.45, 0.9);
+  sphere.material = sphereMat;
+
+  const ground = MeshBuilder.CreateGround("ground", { width: 6, height: 6 }, sceneData.scene);
+  const light = new HemisphericLight("light", new Vector3(0, 1, 0), sceneData.scene);
+  light.intensity = 0.8;
+
+  const camera = new ArcRotateCamera("camera1", -Math.PI / 2, Math.PI / 2.5, 10, new Vector3(0, 0, 0), sceneData.scene);
+  camera.attachControl(true);
+
+  sceneData.scene.registerBeforeRender(() => {
+    cylinder.rotation.z += 0.025;
+    cylinder.rotation.x += 0.015;
+  });
+
+  sceneData.cylinder = cylinder;
+  sceneData.sphere = sphere;
+  sceneData.ground = ground;
+  sceneData.light = light;
+  sceneData.camera = camera;
   return sceneData;
 }

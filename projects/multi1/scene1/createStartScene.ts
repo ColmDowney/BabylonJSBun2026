@@ -1,79 +1,40 @@
 import {
-Scene,
-ArcRotateCamera,
-Vector3,
-HemisphericLight,
-MeshBuilder,
-Engine,
-StandardMaterial,
-Texture,
-Color3,
+  Scene, ArcRotateCamera, Vector3, HemisphericLight,
+  MeshBuilder, Engine, StandardMaterial, Texture, Color3,
 } from "@babylonjs/core";
-
 import { type SceneData } from "../interfaces";
 
-function createBox(scene: Scene) {
-let box = MeshBuilder.CreateBox("box", { size: 1 }, scene);
-box.position.x = -1.5; // Moved to the left
-box.position.y = 3;
-
-// Applied the texture from your cylinder
-var texture = new StandardMaterial("reflective", scene);
-texture.ambientTexture = new Texture("./assets/reflectivity.png", scene);
-texture.diffuseColor = new Color3(1, 1, 1);
-box.material = texture;
-
-return box;
-}
-
-function createLight(scene: Scene) {
-const light = new HemisphericLight("light", new Vector3(0, 1, 0), scene);
-light.intensity = 0.7;
-return light;
-}
-
-function createSphere(scene: Scene) {
-let sphere = MeshBuilder.CreateSphere(
-"sphere",
-{ diameter: 2, segments: 32 },
-scene,
-);
-sphere.position.y = 1;
-return sphere;
-}
-
-function createGround(scene: Scene) {
-let ground = MeshBuilder.CreateGround(
-"ground",
-{ width: 6, height: 6 },
-scene,
-);
-return ground;
-}
-
-function createArcRotateCamera(scene: Scene) {
-let camAlpha = -Math.PI / 2,
-camBeta = Math.PI / 2.5,
-camDist = 10,
-camTarget = new Vector3(0, 0, 0);
-let camera = new ArcRotateCamera(
-"camera1",
-camAlpha,
-camBeta,
-camDist,
-camTarget,
- scene,
-);
-camera.attachControl(true);
-return camera;
-}
 export default function createStartScene(engine: Engine) {
-let sceneData: SceneData = { scene: new Scene(engine) };
+  let sceneData: SceneData = { scene: new Scene(engine) };
 
-sceneData.box = createBox(sceneData.scene);
-sceneData.light = createLight(sceneData.scene);
-sceneData.sphere = createSphere(sceneData.scene);
-sceneData.ground = createGround(sceneData.scene);
-sceneData.camera = createArcRotateCamera(sceneData.scene);
-return sceneData;
+  const box = MeshBuilder.CreateBox("box", { size: 1.1 }, sceneData.scene);
+  box.position = new Vector3(-1.5, 2.6, 0);
+  const boxMat = new StandardMaterial("reflective", sceneData.scene);
+  boxMat.ambientTexture = new Texture("./assets/reflectivity.png", sceneData.scene);
+  box.material = boxMat;
+
+  const sphere = MeshBuilder.CreateSphere("sphere", { diameter: 2, segments: 32 }, sceneData.scene);
+  sphere.position.y = 1;
+  const sphereMat = new StandardMaterial("crimsonMat", sceneData.scene);
+  sphereMat.diffuseColor = new Color3(0.85, 0.2, 0.3);
+  sphere.material = sphereMat;
+
+  const ground = MeshBuilder.CreateGround("ground", { width: 6, height: 6 }, sceneData.scene);
+  const light = new HemisphericLight("light", new Vector3(0, 1, 0), sceneData.scene);
+  light.intensity = 0.8;
+
+  const camera = new ArcRotateCamera("camera1", -Math.PI / 2, Math.PI / 2.5, 10, new Vector3(0, 0, 0), sceneData.scene);
+  camera.attachControl(true);
+
+  sceneData.scene.registerBeforeRender(() => {
+    box.rotation.x += 0.02;
+    box.rotation.y += 0.03;
+  });
+
+  sceneData.box = box;
+  sceneData.sphere = sphere;
+  sceneData.ground = ground;
+  sceneData.light = light;
+  sceneData.camera = camera;
+  return sceneData;
 }

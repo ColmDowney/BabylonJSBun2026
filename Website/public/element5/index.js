@@ -298956,167 +298956,123 @@ RegisterNativeXRFrame();
 init_sceneFragmentDeclaration();
 
 // scene1/createStartScene.ts
-function createBox(scene) {
-  let box = MeshBuilder.CreateBox("box", { size: 1 }, scene);
-  box.position.x = -1.5;
-  box.position.y = 3;
-  var texture = new StandardMaterial("reflective", scene);
-  texture.ambientTexture = new Texture("./assets/reflectivity.png", scene);
-  texture.diffuseColor = new Color3(1, 1, 1);
-  box.material = texture;
-  return box;
-}
-function createLight(scene) {
-  const light = new HemisphericLight("light", new Vector3(0, 1, 0), scene);
-  light.intensity = 0.7;
-  return light;
-}
-function createSphere(scene) {
-  let sphere = MeshBuilder.CreateSphere("sphere", { diameter: 2, segments: 32 }, scene);
-  sphere.position.y = 1;
-  return sphere;
-}
-function createGround(scene) {
-  let ground = MeshBuilder.CreateGround("ground", { width: 6, height: 6 }, scene);
-  return ground;
-}
-function createArcRotateCamera(scene) {
-  let camAlpha = -Math.PI / 2, camBeta = Math.PI / 2.5, camDist = 10, camTarget = new Vector3(0, 0, 0);
-  let camera = new ArcRotateCamera("camera1", camAlpha, camBeta, camDist, camTarget, scene);
-  camera.attachControl(true);
-  return camera;
-}
 function createStartScene(engine) {
   let sceneData = { scene: new Scene(engine) };
-  sceneData.box = createBox(sceneData.scene);
-  sceneData.light = createLight(sceneData.scene);
-  sceneData.sphere = createSphere(sceneData.scene);
-  sceneData.ground = createGround(sceneData.scene);
-  sceneData.camera = createArcRotateCamera(sceneData.scene);
+  const box = MeshBuilder.CreateBox("box", { size: 1.1 }, sceneData.scene);
+  box.position = new Vector3(-1.5, 2.6, 0);
+  const boxMat = new StandardMaterial("reflective", sceneData.scene);
+  boxMat.ambientTexture = new Texture("./assets/reflectivity.png", sceneData.scene);
+  box.material = boxMat;
+  const sphere = MeshBuilder.CreateSphere("sphere", { diameter: 2, segments: 32 }, sceneData.scene);
+  sphere.position.y = 1;
+  const sphereMat = new StandardMaterial("crimsonMat", sceneData.scene);
+  sphereMat.diffuseColor = new Color3(0.85, 0.2, 0.3);
+  sphere.material = sphereMat;
+  const ground = MeshBuilder.CreateGround("ground", { width: 6, height: 6 }, sceneData.scene);
+  const light = new HemisphericLight("light", new Vector3(0, 1, 0), sceneData.scene);
+  light.intensity = 0.8;
+  const camera = new ArcRotateCamera("camera1", -Math.PI / 2, Math.PI / 2.5, 10, new Vector3(0, 0, 0), sceneData.scene);
+  camera.attachControl(true);
+  sceneData.scene.registerBeforeRender(() => {
+    box.rotation.x += 0.02;
+    box.rotation.y += 0.03;
+  });
+  sceneData.box = box;
+  sceneData.sphere = sphere;
+  sceneData.ground = ground;
+  sceneData.light = light;
+  sceneData.camera = camera;
   return sceneData;
 }
 
 // scene2/createStartScene.ts
-function createCylinder(scene) {
-  let cylinder = MeshBuilder.CreateCylinder("cylinder", { height: 1, diameter: 0.7 }, scene);
-  cylinder.position.x = 1;
-  cylinder.position.y = 1;
-  cylinder.position.z = 1;
-  var texture = new StandardMaterial("reflective", scene);
-  texture.ambientTexture = new Texture("./assets/reflectivity.png", scene);
-  texture.diffuseColor = new Color3(1, 1, 1);
-  cylinder.material = texture;
-  return cylinder;
-}
-function createLight2(scene) {
-  const light = new HemisphericLight("light", new Vector3(0, 1, 0), scene);
-  light.intensity = 0.7;
-  return light;
-}
-function createSphere2(scene) {
-  let sphere = MeshBuilder.CreateSphere("sphere", { diameter: 2, segments: 32 }, scene);
-  sphere.position.y = 1;
-  return sphere;
-}
-function createGround2(scene) {
-  let ground = MeshBuilder.CreateGround("ground", { width: 6, height: 6 }, scene);
-  return ground;
-}
-function createArcRotateCamera2(scene) {
-  let camAlpha = -Math.PI / 2, camBeta = Math.PI / 2.5, camDist = 10, camTarget = new Vector3(0, 0, 0);
-  let camera = new ArcRotateCamera("camera1", camAlpha, camBeta, camDist, camTarget, scene);
-  camera.attachControl(true);
-  return camera;
-}
 function createStartScene2(engine) {
   let sceneData = { scene: new Scene(engine) };
-  sceneData.cylinder = createCylinder(sceneData.scene);
-  sceneData.light = createLight2(sceneData.scene);
-  sceneData.sphere = createSphere2(sceneData.scene);
-  sceneData.ground = createGround2(sceneData.scene);
-  sceneData.camera = createArcRotateCamera2(sceneData.scene);
+  const cylinder = MeshBuilder.CreateCylinder("cylinder", { height: 1.2, diameter: 0.8 }, sceneData.scene);
+  cylinder.position = new Vector3(1.5, 2.2, 0.5);
+  const cylMat = new StandardMaterial("reflective", sceneData.scene);
+  cylMat.ambientTexture = new Texture("./assets/reflectivity.png", sceneData.scene);
+  cylinder.material = cylMat;
+  const sphere = MeshBuilder.CreateSphere("sphere", { diameter: 2, segments: 32 }, sceneData.scene);
+  sphere.position.y = 1;
+  const sphereMat = new StandardMaterial("royalBlueMat", sceneData.scene);
+  sphereMat.diffuseColor = new Color3(0.2, 0.45, 0.9);
+  sphere.material = sphereMat;
+  const ground = MeshBuilder.CreateGround("ground", { width: 6, height: 6 }, sceneData.scene);
+  const light = new HemisphericLight("light", new Vector3(0, 1, 0), sceneData.scene);
+  light.intensity = 0.8;
+  const camera = new ArcRotateCamera("camera1", -Math.PI / 2, Math.PI / 2.5, 10, new Vector3(0, 0, 0), sceneData.scene);
+  camera.attachControl(true);
+  sceneData.scene.registerBeforeRender(() => {
+    cylinder.rotation.z += 0.025;
+    cylinder.rotation.x += 0.015;
+  });
+  sceneData.cylinder = cylinder;
+  sceneData.sphere = sphere;
+  sceneData.ground = ground;
+  sceneData.light = light;
+  sceneData.camera = camera;
   return sceneData;
 }
 
 // scene3/createStartScene.ts
-function createTorus(scene) {
-  let torus = MeshBuilder.CreateTorus("torus", { diameter: 0.7, thickness: 0.6, tessellation: 10 }, scene);
-  torus.position.x = -1;
-  torus.position.y = 2;
-  torus.position.z = 1;
-  var texture = new StandardMaterial("reflective", scene);
-  texture.ambientTexture = new Texture("./assets/reflectivity.png", scene);
-  texture.diffuseColor = new Color3(1, 1, 1);
-  torus.material = texture;
-  return torus;
-}
-function createLight3(scene) {
-  const light = new HemisphericLight("light", new Vector3(0, 1, 0), scene);
-  light.intensity = 0.7;
-  return light;
-}
-function createSphere3(scene) {
-  let sphere = MeshBuilder.CreateSphere("sphere", { diameter: 2, segments: 32 }, scene);
-  sphere.position.y = 1;
-  return sphere;
-}
-function createGround3(scene) {
-  let ground = MeshBuilder.CreateGround("ground", { width: 6, height: 6 }, scene);
-  return ground;
-}
-function createArcRotateCamera3(scene) {
-  let camAlpha = -Math.PI / 2, camBeta = Math.PI / 2.5, camDist = 10, camTarget = new Vector3(0, 0, 0);
-  let camera = new ArcRotateCamera("camera1", camAlpha, camBeta, camDist, camTarget, scene);
-  camera.attachControl(true);
-  return camera;
-}
 function createStartScene3(engine) {
   let sceneData = { scene: new Scene(engine) };
-  sceneData.torus = createTorus(sceneData.scene);
-  sceneData.light = createLight3(sceneData.scene);
-  sceneData.sphere = createSphere3(sceneData.scene);
-  sceneData.ground = createGround3(sceneData.scene);
-  sceneData.camera = createArcRotateCamera3(sceneData.scene);
+  const torus = MeshBuilder.CreateTorus("torus", { diameter: 1, thickness: 0.45, tessellation: 20 }, sceneData.scene);
+  torus.position = new Vector3(-1.2, 2.3, 0.8);
+  const torusMat = new StandardMaterial("reflective", sceneData.scene);
+  torusMat.ambientTexture = new Texture("./assets/reflectivity.png", sceneData.scene);
+  torus.material = torusMat;
+  const sphere = MeshBuilder.CreateSphere("sphere", { diameter: 2, segments: 32 }, sceneData.scene);
+  sphere.position.y = 1;
+  const sphereMat = new StandardMaterial("emeraldMat", sceneData.scene);
+  sphereMat.diffuseColor = new Color3(0.18, 0.75, 0.45);
+  sphere.material = sphereMat;
+  const ground = MeshBuilder.CreateGround("ground", { width: 6, height: 6 }, sceneData.scene);
+  const light = new HemisphericLight("light", new Vector3(0, 1, 0), sceneData.scene);
+  light.intensity = 0.8;
+  const camera = new ArcRotateCamera("camera1", -Math.PI / 2, Math.PI / 2.5, 10, new Vector3(0, 0, 0), sceneData.scene);
+  camera.attachControl(true);
+  sceneData.scene.registerBeforeRender(() => {
+    torus.rotation.y += 0.03;
+    torus.rotation.x += 0.02;
+  });
+  sceneData.torus = torus;
+  sceneData.sphere = sphere;
+  sceneData.ground = ground;
+  sceneData.light = light;
+  sceneData.camera = camera;
   return sceneData;
 }
 
 // scene4/createStartScene.ts
-function createTube(scene) {
-  const myPath = [new Vector3(1.85, 0.85, 0.85), new Vector3(1.35, 0.35, 0.35)];
-  const tube = MeshBuilder.CreateTube("tube", { path: myPath, radius: 0.4, sideOrientation: Mesh.DOUBLESIDE }, scene);
-  var texture = new StandardMaterial("reflective", scene);
-  texture.ambientTexture = new Texture("./assets/reflectivity.png", scene);
-  texture.diffuseColor = new Color3(1, 1, 1);
-  tube.material = texture;
-  return tube;
-}
-function createLight4(scene) {
-  const light = new HemisphericLight("light", new Vector3(0, 1, 0), scene);
-  light.intensity = 0.7;
-  return light;
-}
-function createSphere4(scene) {
-  let sphere = MeshBuilder.CreateSphere("sphere", { diameter: 2, segments: 32 }, scene);
-  sphere.position.y = 1;
-  return sphere;
-}
-function createGround4(scene) {
-  let ground = MeshBuilder.CreateGround("ground", { width: 6, height: 6 }, scene);
-  return ground;
-}
-function createArcRotateCamera4(scene) {
-  let camAlpha = -Math.PI / 2, camBeta = Math.PI / 2.5, camDist = 10, camTarget = new Vector3(0, 0, 0);
-  let camera = new ArcRotateCamera("camera1", camAlpha, camBeta, camDist, camTarget, scene);
-  camera.attachControl(true);
-  return camera;
-}
 function createStartScene4(engine) {
   let sceneData = { scene: new Scene(engine) };
-  sceneData.tube = createTube(sceneData.scene);
-  sceneData.light = createLight4(sceneData.scene);
-  sceneData.sphere = createSphere4(sceneData.scene);
-  sceneData.ground = createGround4(sceneData.scene);
-  sceneData.camera = createArcRotateCamera4(sceneData.scene);
+  const myPath = [new Vector3(-0.4, -0.4, 0), new Vector3(0.4, 0.4, 0)];
+  const tube = MeshBuilder.CreateTube("tube", { path: myPath, radius: 0.4, sideOrientation: Mesh.DOUBLESIDE }, sceneData.scene);
+  tube.position = new Vector3(1.5, 2.2, 0.5);
+  const tubeMat = new StandardMaterial("reflective", sceneData.scene);
+  tubeMat.ambientTexture = new Texture("./assets/reflectivity.png", sceneData.scene);
+  tube.material = tubeMat;
+  const sphere = MeshBuilder.CreateSphere("sphere", { diameter: 2, segments: 32 }, sceneData.scene);
+  sphere.position.y = 1;
+  const sphereMat = new StandardMaterial("amberMat", sceneData.scene);
+  sphereMat.diffuseColor = new Color3(0.95, 0.65, 0.15);
+  sphere.material = sphereMat;
+  const ground = MeshBuilder.CreateGround("ground", { width: 6, height: 6 }, sceneData.scene);
+  const light = new HemisphericLight("light", new Vector3(0, 1, 0), sceneData.scene);
+  light.intensity = 0.8;
+  const camera = new ArcRotateCamera("camera1", -Math.PI / 2, Math.PI / 2.5, 10, new Vector3(0, 0, 0), sceneData.scene);
+  camera.attachControl(true);
+  sceneData.scene.registerBeforeRender(() => {
+    tube.rotation.y += 0.03;
+    tube.rotation.z += 0.02;
+  });
+  sceneData.tube = tube;
+  sceneData.sphere = sphere;
+  sceneData.ground = ground;
+  sceneData.light = light;
+  sceneData.camera = camera;
   return sceneData;
 }
 
@@ -316106,36 +316062,41 @@ init_mrdlBackplate_fragment();
 init_mrdlBackplate_vertex();
 RegisterMRDLBackplateMaterial();
 // gui/createStartGui.ts
+var buttons = [];
 function createSceneButton(scene, name, note, index, x, y, advtex) {
   let button = Button.CreateSimpleButton(name, note);
   button.left = x;
   button.top = y;
-  button.width = "80px";
-  button.height = "30px";
+  button.width = "95px";
+  button.height = "34px";
   button.color = "white";
   button.cornerRadius = 20;
-  button.background = "purple";
+  button.background = index === 1 ? "#8e44ad" : "#4a235a";
   button.onPointerUpObservable.add(function() {
-    console.log("Button {index} has been clicked");
+    buttons.forEach((btn, idx) => {
+      btn.background = idx === index - 1 ? "#8e44ad" : "#4a235a";
+    });
     setSceneIndex(index - 1);
   });
   advtex.addControl(button);
+  buttons.push(button);
   return button;
 }
-function createArcRotateCamera5(scene) {
+function createArcRotateCamera(scene) {
   let camAlpha = -Math.PI / 2, camBeta = Math.PI / 2.5, camDist = 10, camTarget = new Vector3(0, 0, 0);
   let camera = new ArcRotateCamera("camera1", camAlpha, camBeta, camDist, camTarget, scene);
   camera.attachControl(false);
   return camera;
 }
 function createStartGui(engine) {
+  buttons = [];
   let guiData = { scene: new Scene(engine) };
   guiData.advancedTexture = AdvancedDynamicTexture.CreateFullscreenUI("myUI", true);
-  guiData.button1 = createSceneButton(guiData.scene, "but1", "1", 1, "-150px", "120px", guiData.advancedTexture);
-  guiData.button2 = createSceneButton(guiData.scene, "but2", "2", 2, "-50px", "120px", guiData.advancedTexture);
-  guiData.button3 = createSceneButton(guiData.scene, "but3", "3", 3, "50px", "120px", guiData.advancedTexture);
-  guiData.button4 = createSceneButton(guiData.scene, "but4", "4", 4, "150px", "120px", guiData.advancedTexture);
-  guiData.camera = createArcRotateCamera5(guiData.scene);
+  guiData.button1 = createSceneButton(guiData.scene, "but1", "Box", 1, "-165px", "120px", guiData.advancedTexture);
+  guiData.button2 = createSceneButton(guiData.scene, "but2", "Cylinder", 2, "-55px", "120px", guiData.advancedTexture);
+  guiData.button3 = createSceneButton(guiData.scene, "but3", "Torus", 3, "55px", "120px", guiData.advancedTexture);
+  guiData.button4 = createSceneButton(guiData.scene, "but4", "Tube", 4, "165px", "120px", guiData.advancedTexture);
+  guiData.camera = createArcRotateCamera(guiData.scene);
   return guiData;
 }
 
