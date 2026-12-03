@@ -4,8 +4,6 @@ import {
   HemisphericLight,
   Camera,
   PhysicsAggregate,
-  AnimationGroup,
-  TransformNode,
 } from "@babylonjs/core";
 
 export interface SceneData {
@@ -15,7 +13,8 @@ export interface SceneData {
       camera?: Camera;
       box1?:PhysicsAggregate;
       box2?:PhysicsAggregate;
+      farmerIdleAnimation?: animationGroup;
+      farmerWalkAnimation?: animationGroup;
       farmer?: TransformNode;
-      farmerIdleAnimation?: AnimationGroup;
-      farmerWalkAnimation?: AnimationGroup;
+
 }

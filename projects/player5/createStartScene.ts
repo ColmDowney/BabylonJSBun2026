@@ -69,7 +69,7 @@ function createBox1(scene: Scene) {
   box.position.z = 1;
 
   var texture = new StandardMaterial("reflective", scene);
-  texture.ambientTexture = new Texture("./assets/textures/wood.jpg", scene);
+  texture.ambientTexture = new Texture("./assets/textures/crate.png", scene);
   texture.diffuseColor = new Color3(1, 1, 1);
   box.material = texture;
   let box1Aggregate = new PhysicsAggregate(
@@ -89,7 +89,7 @@ function createBox2(scene: Scene) {
   box.position.z = 1;
 
   var texture = new StandardMaterial("reflective", scene);
-  texture.ambientTexture = new Texture("./assets/textures/wood.jpg", scene);
+  texture.ambientTexture = new Texture("./assets/textures/crate.png", scene);
   texture.diffuseColor = new Color3(1, 1, 1);
   box.material = texture;
   let box2Aggregate = new PhysicsAggregate(
@@ -136,7 +136,7 @@ function addAssets(scene: Scene, sceneData: SceneData) {
   const tree1 = assetsManager.addMeshTask(
     "tree1 task",
     "",
-    "./assets/nature/glTF/",
+    "./assets/nature/gltf/",
     "CommonTree_1.gltf",
   );
   tree1.onSuccess = function (task) {
@@ -157,7 +157,7 @@ function addAssets(scene: Scene, sceneData: SceneData) {
   const tree2 = assetsManager.addMeshTask(
     "tree2 task",
     "",
-    "./assets/nature/glTF/",
+    "./assets/nature/gltf/",
     "CommonTree_2.gltf",
   );
   tree2.onSuccess = function (task) {
@@ -177,7 +177,7 @@ function addAssets(scene: Scene, sceneData: SceneData) {
   const tree3 = assetsManager.addMeshTask(
     "tree3 task",
     "",
-    "./assets/nature/glTF/",
+    "./assets/nature/gltf/",
     "CommonTree_3.gltf",
   );
   tree3.onSuccess = function (task) {
@@ -194,7 +194,7 @@ function addAssets(scene: Scene, sceneData: SceneData) {
     mergeAndAggregate(cloneMeshes, scene);
   };
 
- const farmer: MeshAssetTask = assetsManager.addMeshTask(
+  const farmer: MeshAssetTask = assetsManager.addMeshTask(
     "farmer task",
     "",
     "./assets/men/",
@@ -224,24 +224,29 @@ function addAssets(scene: Scene, sceneData: SceneData) {
   return assetsManager;
 }
 
-
 export default async function createStartScene(engine: Engine) {
-  const sceneData: SceneData = { scene: new Scene(engine) };
+  interface SceneData {
+    scene: Scene;
+    light?: HemisphericLight;
+    ground?: PhysicsAggregate;
+    camera?: ArcRotateCamera;
+    box1?: PhysicsAggregate;
+    box2?: PhysicsAggregate;
+  }
+
+  const that: SceneData = { scene: new Scene(engine) };
 
   const hk = await getHavok();
-  sceneData.scene.enablePhysics(
-    new Vector3(0, -9.81, 0),
-    new HavokPlugin(true, hk),
-  );
+  that.scene.enablePhysics(new Vector3(0, -9.81, 0), new HavokPlugin(true, hk));
 
-  //sceneData.scene.debugLayer.show();
+  //that.scene.debugLayer.show();
 
-  sceneData.light = createLight(sceneData.scene);
-  sceneData.ground = createGround(sceneData.scene);
-  sceneData.camera = createArcRotateCamera(sceneData.scene);
-  sceneData.box1 = createBox1(sceneData.scene);
-  sceneData.box2 = createBox2(sceneData.scene);
-  const assetsManager = addAssets(sceneData.scene, sceneData);
+  that.light = createLight(that.scene);
+  that.ground = createGround(that.scene);
+  that.camera = createArcRotateCamera(that.scene);
+  that.box1 = createBox1(that.scene);
+  that.box2 = createBox2(that.scene);
+  const assetsManager = addAssets(that.scene, that);
   assetsManager.load();
-  return sceneData;
+  return that;
 }
