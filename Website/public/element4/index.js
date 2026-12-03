@@ -309513,11 +309513,11 @@ function createLight(scene) {
   return light;
 }
 function createGround(scene) {
-  let ground = MeshBuilder.CreateGround("ground", { width: 16, height: 16 }, scene);
+  let ground = MeshBuilder.CreateGround("floor", { width: 16, height: 16 }, scene);
   const groundMat = new StandardMaterial("groundMat", scene);
   groundMat.diffuseColor = new Color3(0.35, 0.42, 0.55);
   ground.material = groundMat;
-  let groundAggregate = new PhysicsAggregate(ground, PhysicsShapeType.BOX, { mass: 0, restitution: 0.7 }, scene);
+  let groundAggregate = new PhysicsAggregate(ground, PhysicsShapeType.BOX, { mass: 0, restitution: 0.95 }, scene);
   return groundAggregate;
 }
 function createArcRotateCamera(scene) {
@@ -309535,7 +309535,7 @@ function createBox1(scene) {
   texture.diffuseTexture = new Texture("./assets/textures/ball.png", scene);
   texture.diffuseColor = new Color3(1, 1, 1);
   sphere.material = texture;
-  let ball1Aggregate = new PhysicsAggregate(sphere, PhysicsShapeType.SPHERE, { mass: 0.2, restitution: 0.85, friction: 0.4 }, scene);
+  let ball1Aggregate = new PhysicsAggregate(sphere, PhysicsShapeType.SPHERE, { mass: 0.2, restitution: 0.95, friction: 0.4 }, scene);
   ball1Aggregate.body.setCollisionCallbackEnabled(true);
   return ball1Aggregate;
 }
@@ -309548,7 +309548,7 @@ function createBox2(scene) {
   texture.diffuseTexture = new Texture("./assets/textures/ball.png", scene);
   texture.diffuseColor = new Color3(1, 1, 1);
   sphere.material = texture;
-  let ball2Aggregate = new PhysicsAggregate(sphere, PhysicsShapeType.SPHERE, { mass: 0.2, restitution: 0.85, friction: 0.4 }, scene);
+  let ball2Aggregate = new PhysicsAggregate(sphere, PhysicsShapeType.SPHERE, { mass: 0.2, restitution: 0.95, friction: 0.4 }, scene);
   ball2Aggregate.body.setCollisionCallbackEnabled(true);
   return ball2Aggregate;
 }
@@ -334903,7 +334903,7 @@ function createSceneButton(name, index, x, y) {
   button.height = "35px";
   button.color = "white";
   button.cornerRadius = 20;
-  button.background = "green";
+  button.background = "purple";
   button.onPointerClickObservable.add(function() {
     console.log("click event");
     let toggle = button.textBlock.text == "clicked" ? "Click me!" : "clicked";
@@ -334941,7 +334941,9 @@ function gui(sceneData) {
   scene.getEngine().setHardwareScalingLevel(1 / window.devicePixelRatio);
   advancedTexture.rootContainer.scaleX = window.devicePixelRatio;
   advancedTexture.rootContainer.scaleY = window.devicePixelRatio;
-  heading1 = createTextBlock("heading1", "Hello World", "1px", "1px");
+  heading1 = createTextBlock("heading1", "Greetings Earthlings", "1px", "1px");
+  heading1.fontSize = 16;
+  heading1.width = "100%";
   text1 = createTextBlock("text1", "Debug", "1px", "1px");
   text2 = createTextBlock("text2", "Debug", "1px", "1px");
   text3 = createTextBlock("text3", "Debug", "1px", "1px");
@@ -334956,33 +334958,33 @@ function gui(sceneData) {
   grid.addRowDefinition(50, true);
   grid.addRowDefinition(50, true);
   const rect1 = new Rectangle;
-  rect1.background = "#76d56e88";
+  rect1.background = "#9b59b688";
   rect1.thickness = 0;
   rect1.addControl(heading1);
   const rect2 = new Rectangle;
-  rect2.background = "#60955b88";
+  rect2.background = "#6c348388";
   rect2.thickness = 0;
   rect2.addControl(button1);
   const rect3 = new Rectangle;
-  rect3.background = "#76d56e88";
+  rect3.background = "#9b59b688";
   rect3.thickness = 0;
   const rect4 = new Rectangle;
-  rect4.background = "#60955b88";
+  rect4.background = "#6c348388";
   rect4.thickness = 0;
   const rect5 = new Rectangle;
-  rect5.background = "#76d56e88";
+  rect5.background = "#9b59b688";
   rect5.thickness = 0;
   rect5.addControl(text1);
   const rect6 = new Rectangle;
-  rect6.background = "#60955b88";
+  rect6.background = "#6c348388";
   rect6.thickness = 0;
   rect6.addControl(text2);
   const rect7 = new Rectangle;
-  rect7.background = "#76d56e88";
+  rect7.background = "#9b59b688";
   rect7.thickness = 0;
   rect7.addControl(text3);
   const rect8 = new Rectangle;
-  rect8.background = "#60955b88";
+  rect8.background = "#6c348388";
   rect8.thickness = 0;
   rect8.addControl(text4);
   grid.addControl(rect1, 0, 1);
@@ -335011,6 +335013,7 @@ function setText(newtext, index) {
       text4.text = newtext;
       break;
     default:
+      break;
   }
 }
 

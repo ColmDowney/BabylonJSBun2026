@@ -26,7 +26,7 @@ function createSceneButton(
   button.height = "35px";
   button.color = "white";
   button.cornerRadius = 20;
-  button.background = "green";
+  button.background = "purple";
 
   button.onPointerClickObservable.add(function () {
     console.log("click event");
@@ -68,8 +68,6 @@ function createTextBlock(
 }
 
 export function gui(sceneData: SceneData): void {
-  // add a button
-  //https://doc.babylonjs.com/typedoc/modules/BABYLON.GUI  // GUI API
   const scene = sceneData.scene;
   let advancedTexture: AdvancedDynamicTexture =
     AdvancedDynamicTexture.CreateFullscreenUI("myUI", true, scene);
@@ -80,21 +78,18 @@ export function gui(sceneData: SceneData): void {
     "0px",
   );
 
-  //add text block
-  //https://playground.babylonjs.com/#2ARI2W#10 //high resolution text//
   scene.getEngine().setHardwareScalingLevel(1 / window.devicePixelRatio);
   advancedTexture.rootContainer.scaleX = window.devicePixelRatio;
   advancedTexture.rootContainer.scaleY = window.devicePixelRatio;
 
-  heading1 = createTextBlock("heading1", "Hello World", "1px", "1px");
+  heading1 = createTextBlock("heading1", "Greetings Earthlings", "1px", "1px");
+  heading1.fontSize = 16;
+  heading1.width = "100%";
+
   text1 = createTextBlock("text1", "Debug", "1px", "1px");
   text2 = createTextBlock("text2", "Debug", "1px", "1px");
   text3 = createTextBlock("text3", "Debug", "1px", "1px");
   text4 = createTextBlock("text4", "Debug", "1px", "1px");
-
-
-  //https://doc.babylonjs.com/features/featuresDeepDive/gui/gui#grid
-  // Create a grid, Pointer will then only apply to the grid and not the whole screen.
 
   const grid = new Grid();
   grid.addColumnDefinition(100, true);
@@ -106,37 +101,34 @@ export function gui(sceneData: SceneData): void {
   grid.addRowDefinition(50, true);
   grid.addRowDefinition(50, true);
 
-  // This rect will be on first row and second column
   const rect1 = new Rectangle();
-  rect1.background = "#76d56e88"; //rgba
+  rect1.background = "#9b59b688"; // light purple
   rect1.thickness = 0;
-  rect1.addControl(heading1); // rect is a container which can contain other controls
+  rect1.addControl(heading1);
   const rect2 = new Rectangle();
-  rect2.background = "#60955b88";
+  rect2.background = "#6c348388"; // dark purple
   rect2.thickness = 0;
   rect2.addControl(button1);
   const rect3 = new Rectangle();
-  rect3.background = "#76d56e88";
+  rect3.background = "#9b59b688";
   rect3.thickness = 0;
-  //empty rect
   const rect4 = new Rectangle();
-  rect4.background = "#60955b88";
+  rect4.background = "#6c348388";
   rect4.thickness = 0;
-  //empty rect
   const rect5 = new Rectangle();
-  rect5.background = "#76d56e88";
+  rect5.background = "#9b59b688";
   rect5.thickness = 0;
   rect5.addControl(text1);
   const rect6 = new Rectangle();
-  rect6.background = "#60955b88";
+  rect6.background = "#6c348388";
   rect6.thickness = 0;
   rect6.addControl(text2);
   const rect7 = new Rectangle();
-  rect7.background = "#76d56e88";
+  rect7.background = "#9b59b688";
   rect7.thickness = 0;
   rect7.addControl(text3);
   const rect8 = new Rectangle();
-  rect8.background = "#60955b88";
+  rect8.background = "#6c348388";
   rect8.thickness = 0;
   rect8.addControl(text4);
 
@@ -151,7 +143,7 @@ export function gui(sceneData: SceneData): void {
 
   advancedTexture.addControl(grid);
 
-scene.registerBeforeRender(() => {});
+  scene.registerBeforeRender(() => {});
 }
 
 export function setText(newtext: string, index: number) {
@@ -168,8 +160,7 @@ export function setText(newtext: string, index: number) {
     case 4:
       text4.text = newtext;
       break;
-
     default:
-    // code block
+      break;
   }
 }

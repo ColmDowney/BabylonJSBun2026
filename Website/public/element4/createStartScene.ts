@@ -30,7 +30,7 @@ function createLight(scene: Scene) {
 
 function createGround(scene: Scene) {
   let ground = MeshBuilder.CreateGround(
-    "ground",
+    "floor",
     { width: 16, height: 16 },
     scene,
   );
@@ -42,7 +42,7 @@ function createGround(scene: Scene) {
   let groundAggregate = new PhysicsAggregate(
     ground,
     PhysicsShapeType.BOX,
-    { mass: 0, restitution: 0.7 },
+    { mass: 0, restitution: 0.95 },
     scene,
   );
   return groundAggregate;
@@ -78,7 +78,7 @@ function createBox1(scene: Scene) {
   let ball1Aggregate = new PhysicsAggregate(
     sphere,
     PhysicsShapeType.SPHERE,
-    { mass: 0.2, restitution: 0.85, friction: 0.4 },
+    { mass: 0.2, restitution: 0.95, friction: 0.4 },
     scene,
   );
   ball1Aggregate.body.setCollisionCallbackEnabled(true);
@@ -98,7 +98,7 @@ function createBox2(scene: Scene) {
   let ball2Aggregate = new PhysicsAggregate(
     sphere,
     PhysicsShapeType.SPHERE,
-    { mass: 0.2, restitution: 0.85, friction: 0.4 },
+    { mass: 0.2, restitution: 0.95, friction: 0.4 },
     scene,
   );
   ball2Aggregate.body.setCollisionCallbackEnabled(true);
